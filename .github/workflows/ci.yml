@@ -37,7 +37,14 @@ jobs:
       - name: no_std + alloc (bare-metal target without std)
         run: cargo check --target thumbv7em-none-eabihf --no-default-features --features zstd
       - name: package contents
-        run: cargo package --list && cargo package
+        run: |
+          set -euo pipefail
+          cargo package --list
+          cargo package
+          # The tarball must be self-contained: its unit tests must build and pass.
+          dir=$(mktemp -d)
+          tar -xzf target/package/blosc-decode-*.crate -C "$dir"
+          (cd "$dir"/blosc-decode-* && cargo test --lib)
 
   arm64:
     runs-on: ubuntu-24.04-arm
