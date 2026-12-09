@@ -1,0 +1,23 @@
+[package]
+name = "blosc-decode"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/moradology/blosc-decode"
+description = "Pure-Rust, safe Blosc 1.x decoder (blosclz, lz4, zlib, zstd) with shuffle/bitshuffle; WASM-friendly"
+readme = "README.md"
+keywords = ["blosc", "decompression", "zarr", "numcodecs", "wasm"]
+categories = ["compression", "encoding", "wasm"]
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+thiserror = "2"
+
+[dev-dependencies]
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
