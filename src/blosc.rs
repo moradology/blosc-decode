@@ -34,6 +34,11 @@ const ZLIB_WORKSPACE_BYTES: usize = 64 * 1024;
 /// Upper bound on the size-independent part of the zstd decoder state: one 128 KiB block in
 /// flight, ring-buffer growth slack and entropy tables.
 const ZSTD_FIXED_WORKSPACE_BYTES: usize = 1024 * 1024;
+/// Number of window-sized buffers `ruzstd` can hold at once. Its ring buffer reserves
+/// `(window + block - slack).next_power_of_two() + slack + 1` bytes (up to about twice the
+/// window) and allocates that replacement *before* freeing the previous buffer (itself up to
+/// one window plus slack), so peak usage is about three windows.
+const ZSTD_WINDOW_COPIES: usize = 3;
 /// Smallest window a zstd frame can declare (`1 << ZSTD_WINDOWLOG_ABSOLUTEMIN`).
 const ZSTD_MIN_WINDOW: usize = 1 << 10;
 
@@ -54,7 +59,9 @@ fn zstd_window_cap(stream_len: usize) -> usize {
 fn codec_workspace_bytes(compcode: u8, stream_len: usize) -> usize {
     match compcode {
         COMP_ZLIB => ZLIB_WORKSPACE_BYTES,
-        COMP_ZSTD => zstd_window_cap(stream_len).saturating_add(ZSTD_FIXED_WORKSPACE_BYTES),
+        COMP_ZSTD => zstd_window_cap(stream_len)
+            .saturating_mul(ZSTD_WINDOW_COPIES)
+            .saturating_add(ZSTD_FIXED_WORKSPACE_BYTES),
         _ => 0,
     }
 }
