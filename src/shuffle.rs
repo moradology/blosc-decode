@@ -3,6 +3,8 @@
 //!
 //! All code is safe Rust written so LLVM can auto-vectorize it (including on `wasm32`).
 
+use alloc::vec::Vec;
+
 use crate::BloscError;
 
 /// Interleave two byte planes into `dst[..count * 2]`.

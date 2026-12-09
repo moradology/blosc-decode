@@ -1,8 +1,13 @@
 //! Pure-Rust Blosc 1.x container decoder.
 //!
 //! Parses the 16-byte Blosc header and block offset table, decodes each block/stream with
-//! `blosclz` (in-crate), `lz4` (vendored safe decoder), `zlib` (`flate2`/`zlib-rs`) or `zstd`
-//! (`ruzstd`), and applies the header's `shuffle` or `bitshuffle` inverse filter.
+//! `blosclz` (in-crate), `lz4` (vendored safe decoder), `zlib` (`flate2`/`zlib-rs`, feature
+//! `zlib`) or `zstd` (`ruzstd`, feature `zstd`), and applies the header's `shuffle` or `bitshuffle` inverse filter.
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::BloscError;
 use crate::shuffle::{unbitshuffle_in_place_src, unbitshuffle_into, unshuffle_into};
@@ -143,7 +148,23 @@ fn check_supported(version: u8, versionlz: u8, flags: u8, nbytes: usize) -> Resu
         return Ok(());
     }
     match flags >> 5 {
-        COMP_BLOSCLZ | COMP_LZ4 | COMP_ZLIB | COMP_ZSTD => {}
+        COMP_BLOSCLZ | COMP_LZ4 => {}
+        #[cfg(feature = "zlib")]
+        COMP_ZLIB => {}
+        #[cfg(not(feature = "zlib"))]
+        COMP_ZLIB => {
+            return Err(BloscError::Unsupported(
+                "zlib sub-codec (crate built without the `zlib` feature)".into(),
+            ));
+        }
+        #[cfg(feature = "zstd")]
+        COMP_ZSTD => {}
+        #[cfg(not(feature = "zstd"))]
+        COMP_ZSTD => {
+            return Err(BloscError::Unsupported(
+                "zstd sub-codec (crate built without the `zstd` feature)".into(),
+            ));
+        }
         COMP_SNAPPY => {
             return Err(BloscError::Unsupported(
                 "snappy sub-codec (supported: blosclz, lz4, zlib, zstd)".into(),
@@ -922,8 +943,22 @@ fn decompress_blosc_stream(
         COMP_LZ4 => {
             crate::lz4::decompress_into(src, dst).map_err(|e| codec_error("lz4", e.to_string()))?
         }
+        #[cfg(feature = "zlib")]
         COMP_ZLIB => inflate_zlib_into(src, dst).map_err(|e| codec_error("zlib", e))?,
+        #[cfg(feature = "zstd")]
         COMP_ZSTD => zstd_into(src, dst).map_err(|e| codec_error("zstd", e))?,
+        #[cfg(not(feature = "zlib"))]
+        COMP_ZLIB => {
+            return Err(BloscError::Unsupported(
+                "zlib sub-codec (crate built without the `zlib` feature)".into(),
+            ));
+        }
+        #[cfg(not(feature = "zstd"))]
+        COMP_ZSTD => {
+            return Err(BloscError::Unsupported(
+                "zstd sub-codec (crate built without the `zstd` feature)".into(),
+            ));
+        }
         COMP_SNAPPY => {
             return Err(BloscError::Unsupported(
                 "snappy sub-codec (supported: blosclz, lz4, zlib, zstd)".into(),
@@ -951,6 +986,7 @@ fn check_blosc_stream_size(
     Ok(())
 }
 
+#[cfg(feature = "zlib")]
 /// Decode a zlib stream into exactly `dst`, requiring the stream to end at `dst.len()` bytes.
 fn inflate_zlib_into(src: &[u8], dst: &mut [u8]) -> Result<usize, String> {
     if src.len() < 6 {
@@ -967,9 +1003,10 @@ fn inflate_zlib_into(src: &[u8], dst: &mut [u8]) -> Result<usize, String> {
     }
 }
 
+#[cfg(feature = "zstd")]
 /// Decode a single zstd frame into exactly `dst`; extra output beyond `dst.len()` is an error.
 fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, String> {
-    use std::io::Read;
+    use ruzstd::io::Read;
     if src.len() < 4 {
         return Err("truncated zstd frame".into());
     }
@@ -990,6 +1027,7 @@ fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, String> {
     Ok(total)
 }
 
+#[cfg(feature = "zstd")]
 /// Validate the zstd frame header of a stream expected to decode to `expected` bytes.
 ///
 /// Rejects skippable frames, frames whose declared content size differs from `expected`, and

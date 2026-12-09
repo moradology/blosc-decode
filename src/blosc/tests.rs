@@ -79,6 +79,7 @@ fn blosc_trailing_partial_block_is_not_split() {
     assert_eq!(dec.max_block_len(), blocksize);
 }
 
+#[cfg(feature = "zstd")]
 #[test]
 fn blosc_block_decoder_bounds_oversized_blocksize_header() {
     // Crafted header: nbytes=64, blocksize=1 GiB, valid pre-encoded Zstd RLE frame (pure-Rust).
@@ -130,6 +131,7 @@ fn blosc_block_decoder_bounds_oversized_blocksize_header() {
     assert!(decompress_with_limit(&delta_frame, 64).is_err());
 }
 
+#[cfg(feature = "zstd")]
 #[test]
 fn blosc_hostile_streams_error_without_panicking() {
     let lz4 = include_bytes!("../../tests/fixtures/blosc_split/steps_i32.lz4_bitshuffle.blosc");
@@ -222,6 +224,7 @@ fn size_limit_is_enforced_before_allocation() {
 }
 
 /// Single-block, unsplit zstd frame around `zstd_frame` decoding to `nbytes` bytes.
+#[cfg(feature = "zstd")]
 fn zstd_chunk(zstd_frame: &[u8], nbytes: u32, typesize: u8, extra_flags: u8) -> Vec<u8> {
     let bstart = BLOSC_MIN_HEADER_LEN as u32 + 4;
     let frame_size = zstd_frame.len() as u32;
@@ -240,10 +243,12 @@ fn zstd_chunk(zstd_frame: &[u8], nbytes: u32, typesize: u8, extra_flags: u8) -> 
 }
 
 /// Single-segment zstd frame with one RLE block of 64 bytes of `byte`.
+#[cfg(feature = "zstd")]
 fn zstd_rle_64(byte: u8) -> [u8; 10] {
     [0x28, 0xb5, 0x2f, 0xfd, 0x20, 64, 0x03, 0x02, 0, byte]
 }
 
+#[cfg(all(feature = "zlib", feature = "zstd"))]
 fn reference_fixtures() -> Vec<(String, Vec<u8>, Vec<u8>)> {
     let dir =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blosc_reference");
@@ -260,6 +265,7 @@ fn reference_fixtures() -> Vec<(String, Vec<u8>, Vec<u8>)> {
     out
 }
 
+#[cfg(feature = "zstd")]
 #[test]
 fn working_limit_is_enforced_before_allocation() {
     let buf = zstd_chunk(&zstd_rle_64(7), 64, 1, 0);
@@ -301,6 +307,7 @@ fn working_limit_is_enforced_before_allocation() {
 }
 
 #[test]
+#[cfg(all(feature = "zlib", feature = "zstd"))]
 fn working_estimate_bounds_actual_allocations_and_legacy_limit_admits_fixtures() {
     for (name, encoded, raw) in reference_fixtures() {
         // The derived limit for an exact decoded size never rejects a valid frame.
@@ -341,6 +348,7 @@ fn working_estimate_bounds_actual_allocations_and_legacy_limit_admits_fixtures()
     }
 }
 
+#[cfg(feature = "zstd")]
 #[test]
 fn block_table_is_validated_before_output_allocation() {
     // Two 64-byte blocks; block 1's offset points past cbytes. Before the fix the whole output
@@ -373,6 +381,7 @@ fn block_table_is_validated_before_output_allocation() {
     ));
 }
 
+#[cfg(feature = "zstd")]
 #[test]
 fn zstd_window_and_content_size_are_bounded() {
     // Non-single-segment frame declaring a 128 MiB window (exponent 17) for a 64-byte stream:
@@ -414,6 +423,7 @@ fn zstd_window_and_content_size_are_bounded() {
     ));
 }
 
+#[cfg(feature = "zstd")]
 #[test]
 fn version_policy_matches_c_blosc() {
     let good = zstd_chunk(&zstd_rle_64(5), 64, 1, 0);
@@ -470,6 +480,7 @@ fn version_policy_matches_c_blosc() {
     ));
 }
 
+#[cfg(feature = "zstd")]
 #[test]
 fn block_len_is_checked() {
     let buf = zstd_chunk(&zstd_rle_64(5), 64, 1, 0);
@@ -490,4 +501,26 @@ fn block_len_is_checked() {
     let empty = BloscBlockDecoder::open(&empty_frame, 0).unwrap();
     assert_eq!(empty.checked_block_len(0), None);
     assert_eq!(empty.block_len(0), 0);
+}
+
+#[cfg(not(all(feature = "zlib", feature = "zstd")))]
+#[test]
+fn disabled_sub_codecs_are_unsupported_at_open() {
+    for (compcode, enabled) in [
+        (COMP_ZLIB, cfg!(feature = "zlib")),
+        (COMP_ZSTD, cfg!(feature = "zstd")),
+    ] {
+        if enabled {
+            continue;
+        }
+        let mut buf = vec![2, 1, BLOSC_NON_SPLIT | (compcode << 5), 1];
+        for value in [8u32, 8, 32, 20, 8] {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        buf.extend_from_slice(&[0; 8]);
+        assert!(matches!(
+            BloscBlockDecoder::open(&buf, 8),
+            Err(BloscError::Unsupported(m)) if m.contains("feature")
+        ));
+    }
 }

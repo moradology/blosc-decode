@@ -8,12 +8,39 @@ repository = "https://github.com/moradology/blosc-decode"
 description = "Pure-Rust, safe Blosc 1.x decoder (blosclz, lz4, zlib, zstd) with shuffle/bitshuffle; WASM-friendly"
 readme = "README.md"
 keywords = ["blosc", "decompression", "zarr", "numcodecs", "wasm"]
-categories = ["compression", "encoding", "wasm"]
+categories = ["compression", "encoding", "wasm", "no-std"]
+# Ship the library sources, the license and the README only. The reference corpora under
+# `tests/fixtures`, the unit-test modules that embed them (`src/*/tests.rs`) and the `fuzz/`
+# harness stay in the repository.
+include = [
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+    "/src/lib.rs",
+    "/src/blosc.rs",
+    "/src/error.rs",
+    "/src/lz4.rs",
+    "/src/shuffle.rs",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["std", "zlib", "zstd"]
+## Link `std` (implements `std::error::Error` through `core::error::Error` either way).
+## Without it the crate is `no_std + alloc`.
+std = ["thiserror/std", "ruzstd?/std"]
+## `zlib` sub-codec via `flate2`/`zlib-rs` (requires `std`).
+zlib = ["std", "dep:flate2"]
+## `zstd` sub-codec via `ruzstd` (works without `std`).
+zstd = ["dep:ruzstd"]
 
 [dependencies]
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-ruzstd = { version = "0.8", default-features = false, features = ["std"] }
-thiserror = "2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
+ruzstd = { version = "0.9", default-features = false, optional = true }
+thiserror = { version = "2", default-features = false }
 
 [dev-dependencies]
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode"] }
@@ -21,3 +48,6 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std", "saf
 [lints.rust]
 unsafe_code = "forbid"
 unreachable_pub = "warn"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }

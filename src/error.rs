@@ -1,5 +1,7 @@
 //! Error type for Blosc decoding.
 
+use alloc::string::String;
+
 /// Errors returned while decoding a Blosc buffer or applying a shuffle filter.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]

@@ -1,6 +1,5 @@
-#![forbid(unsafe_code)]
-#![warn(unreachable_pub)]
-#![warn(missing_docs)]
+#![cfg_attr(not(any(feature = "std", test)), no_std)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(clippy::chunks_exact_to_as_chunks)] // plain chunk iteration is clearer than `as_chunks` here
 //! Pure-Rust, `unsafe`-free decoder for Blosc 1.x containers (as written by c-blosc,
 //! `numcodecs.Blosc`, Zarr v2 and Zarr v3 `blosc` codecs).
@@ -10,6 +9,17 @@
 //! * Decoded output and total working memory (output + filter scratch + sub-codec workspace)
 //!   are capped by explicit [`DecodeLimits`] that are enforced before allocating, so hostile
 //!   headers cannot force huge allocations.
+//!
+//! # Cargo features
+//!
+//! | Feature | Default | Effect |
+//! |---------|---------|--------|
+//! | `std`   | yes     | Link `std`. Without it the crate is `no_std + alloc`. |
+//! | `zlib`  | yes     | `zlib` sub-codec via `flate2` / `zlib-rs` (implies `std`). |
+//! | `zstd`  | yes     | `zstd` sub-codec via `ruzstd` (works without `std`). |
+//!
+//! `blosclz`, `lz4`/`lz4hc` and both shuffle filters are always available. A buffer that needs
+//! a sub-codec whose feature is disabled fails with [`BloscError::Unsupported`] when opened.
 //!
 //! ```
 //! # let mut buf = vec![2u8, 1, 0x02, 1];
@@ -21,6 +31,8 @@
 //! assert_eq!(bytes, b"abc");
 //! # Ok::<(), blosc_decode::BloscError>(())
 //! ```
+
+extern crate alloc;
 
 mod blosc;
 mod error;

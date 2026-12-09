@@ -12,6 +12,18 @@ Not yet published to crates.io.
 - **c-blosc version policy:** like c-blosc 1.x, non-empty buffers must carry format version 2 and compressed buffers sub-codec version 1; anything else is `BloscError::Unsupported`.
 - **Partial reads:** `BloscBlockDecoder` and `open_prefix` decode individual blocks from a prefix of a chunk.
 
+## Cargo features
+
+| Feature | Default | Effect |
+|---------|---------|--------|
+| `std`   | yes     | Link `std`. Without it the crate is `no_std + alloc`. |
+| `zlib`  | yes     | `zlib` sub-codec via `flate2` / `zlib-rs` (implies `std`). |
+| `zstd`  | yes     | `zstd` sub-codec via `ruzstd` (works without `std`). |
+
+`blosclz`, `lz4`/`lz4hc` and both shuffle filters are always built. A WASM build that only needs `lz4`/`blosclz` can use `default-features = false`. Buffers that need a disabled sub-codec fail with `BloscError::Unsupported`.
+
+MSRV: Rust 1.88. CI covers stable, 1.88, `ubuntu-24.04-arm`, `wasm32-unknown-unknown` and a bare-metal `no_std` target.
+
 ## Example
 
 ```rust

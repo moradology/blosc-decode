@@ -3,6 +3,8 @@
 //! The fixtures are committed, so these tests do not depend on the generated `benches/fixtures`.
 //! `fixtures/blosc_reference/generate.py` lists what each case covers.
 
+#![cfg(all(feature = "zlib", feature = "zstd"))]
+
 use blosc_decode::decompress_with_limit;
 
 macro_rules! reference_cases {
