@@ -336,6 +336,45 @@ pub(crate) fn unbitshuffle_into(
     }
 }
 
+/// Bit-unshuffle `src` into `dst` using `src` itself as the working buffer (its contents are
+/// clobbered), so non-standard element widths need no extra block-sized scratch allocation.
+pub(crate) fn unbitshuffle_in_place_src(src: &mut [u8], dst: &mut [u8], elem_size: usize) {
+    debug_assert_eq!(src.len(), dst.len());
+    debug_assert!(elem_size >= 1);
+    if matches!(elem_size, 1 | 2 | 4 | 8 | 16) {
+        // Scratch-free widths: the empty scratch is never grown.
+        unbitshuffle_into(src, dst, elem_size, &mut Vec::new());
+        return;
+    }
+    let n_groups = src.len() / elem_size / 8;
+    let block_bytes = n_groups * 8 * elem_size;
+    if n_groups > 0 {
+        // Bit-transpose `src -> dst` (leaves byte-shuffled data in `dst`), byte-unshuffle
+        // `dst -> src`, then copy the result back into `dst`.
+        let (block_src, block_dst) = (&mut src[..block_bytes], &mut dst[..block_bytes]);
+        for (byte_planes, byte_dst) in block_src
+            .chunks_exact(8 * n_groups)
+            .zip(block_dst.chunks_exact_mut(8 * n_groups))
+        {
+            let planes = bit_planes(byte_planes, n_groups);
+            transpose_bit_plane_batch32(&planes, byte_dst);
+        }
+        unshuffle_into(block_dst, block_src, elem_size);
+        block_dst.copy_from_slice(block_src);
+    }
+    // Same tail handling as `unbitshuffle_into` (src past `block_bytes` is untouched).
+    let n_elems = src.len() / elem_size;
+    let rem_elems = n_elems - n_groups * 8;
+    if rem_elems > 0 {
+        let tail = block_bytes..block_bytes + rem_elems * elem_size;
+        unshuffle_into(&src[tail.clone()], &mut dst[tail], elem_size);
+    }
+    let covered = n_elems * elem_size;
+    if covered < src.len() {
+        dst[covered..].copy_from_slice(&src[covered..]);
+    }
+}
+
 /// Undo the bit transposition into `tmp` (which leaves byte-shuffled data), then byte-unshuffle
 /// `tmp` into `dst`.
 fn unbitshuffle_aligned(

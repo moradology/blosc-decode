@@ -8,7 +8,8 @@ Not yet published to crates.io.
 
 - **Compressors:** `blosclz` (in-crate), `lz4` / `lz4hc` (vendored safe block decoder matching `lz4` 1.10.0 acceptance rules), `zlib` (`flate2` with `zlib-rs`), and `zstd` (`ruzstd`).
 - **Filters:** byte `shuffle` and `bitshuffle` (split and non-split blocks), also exposed directly in `shuffle::*`.
-- **Hostile-input bounds:** checks the header's declared output size against an explicit cap (default `DEFAULT_MAX_DECODED_BYTES` = 128 MiB) before allocating.
+- **Hostile-input bounds:** before allocating, checks the declared output size (default cap 128 MiB) and an upper-bound estimate of total working memory — output, one block of filter scratch, and sub-codec workspace such as the zstd window (default cap 256 MiB) — against `DecodeLimits`, and validates the whole block-offset/stream table. zstd frames may not declare a window larger than their stream needs.
+- **c-blosc version policy:** like c-blosc 1.x, non-empty buffers must carry format version 2 and compressed buffers sub-codec version 1; anything else is `BloscError::Unsupported`.
 - **Partial reads:** `BloscBlockDecoder` and `open_prefix` decode individual blocks from a prefix of a chunk.
 
 ## Example

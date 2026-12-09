@@ -21,6 +21,18 @@ pub enum BloscError {
         limit: usize,
     },
 
+    /// The estimated total working memory (output + filter scratch + sub-codec workspace)
+    /// exceeds the configured cap (see `DecodeLimits`).
+    #[error(
+        "blosc decode needs ~{required} bytes of working memory, exceeding the limit of {limit}"
+    )]
+    WorkingLimitExceeded {
+        /// Estimated peak working memory for this buffer.
+        required: usize,
+        /// The limit that was in force.
+        limit: usize,
+    },
+
     /// The buffer uses a feature this decoder does not implement (e.g. snappy, delta filter).
     #[error("unsupported blosc feature: {0}")]
     Unsupported(String),

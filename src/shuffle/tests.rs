@@ -236,3 +236,21 @@ fn unshuffle_and_unbitshuffle_bytes_into_reuse_dst_without_stale_bytes() {
         }
     }
 }
+
+#[test]
+fn unbitshuffle_in_place_src_matches_scratch_variant() {
+    for elem_size in [1usize, 2, 3, 4, 5, 7, 8, 12, 16, 17, 24, 255] {
+        for n_elems in [0usize, 1, 7, 8, 9, 16, 63, 64, 257, 1024] {
+            for extra in [0usize, 1] {
+                let len = n_elems * elem_size + extra.min(elem_size - 1);
+                let src: Vec<u8> = (0..len).map(|i| (i * 131 + 7) as u8).collect();
+                let mut expected = vec![0u8; len];
+                super::unbitshuffle_into(&src, &mut expected, elem_size, &mut Vec::new());
+                let mut owned = src.clone();
+                let mut got = vec![0u8; len];
+                super::unbitshuffle_in_place_src(&mut owned, &mut got, elem_size);
+                assert_eq!(got, expected, "elem_size {elem_size} n_elems {n_elems}");
+            }
+        }
+    }
+}

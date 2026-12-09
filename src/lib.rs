@@ -7,8 +7,9 @@
 //!
 //! * Sub-codecs: `blosclz`, `lz4` / `lz4hc`, `zlib` and `zstd`.
 //! * Filters: byte `shuffle` and `bitshuffle` (plus standalone helpers in [`shuffle`]).
-//! * Decoded output is capped by an explicit limit ([`DEFAULT_MAX_DECODED_BYTES`] by default)
-//!   that is enforced before allocating, so hostile headers cannot force huge allocations.
+//! * Decoded output and total working memory (output + filter scratch + sub-codec workspace)
+//!   are capped by explicit [`DecodeLimits`] that are enforced before allocating, so hostile
+//!   headers cannot force huge allocations.
 //!
 //! ```
 //! # let mut buf = vec![2u8, 1, 0x02, 1];
@@ -27,7 +28,8 @@ pub mod lz4;
 pub mod shuffle;
 
 pub use blosc::{
-    BloscBlockDecoder, BloscHeader, BloscScratch, DEFAULT_MAX_DECODED_BYTES, decompress,
-    decompress_with_limit,
+    BloscBlockDecoder, BloscHeader, BloscScratch, DEFAULT_MAX_DECODED_BYTES,
+    DEFAULT_MAX_WORKING_BYTES, DecodeLimits, decompress, decompress_with_limit,
+    decompress_with_limits,
 };
 pub use error::BloscError;

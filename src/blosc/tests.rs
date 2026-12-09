@@ -220,3 +220,274 @@ fn size_limit_is_enforced_before_allocation() {
         Err(BloscError::SizeLimitExceeded { limit: 16, .. })
     ));
 }
+
+/// Single-block, unsplit zstd frame around `zstd_frame` decoding to `nbytes` bytes.
+fn zstd_chunk(zstd_frame: &[u8], nbytes: u32, typesize: u8, extra_flags: u8) -> Vec<u8> {
+    let bstart = BLOSC_MIN_HEADER_LEN as u32 + 4;
+    let frame_size = zstd_frame.len() as u32;
+    let cbytes = bstart + 4 + frame_size;
+    let mut buf = vec![
+        2,
+        1,
+        BLOSC_NON_SPLIT | (COMP_ZSTD << 5) | extra_flags,
+        typesize,
+    ];
+    for value in [nbytes, nbytes, cbytes, bstart, frame_size] {
+        buf.extend_from_slice(&value.to_le_bytes());
+    }
+    buf.extend_from_slice(zstd_frame);
+    buf
+}
+
+/// Single-segment zstd frame with one RLE block of 64 bytes of `byte`.
+fn zstd_rle_64(byte: u8) -> [u8; 10] {
+    [0x28, 0xb5, 0x2f, 0xfd, 0x20, 64, 0x03, 0x02, 0, byte]
+}
+
+fn reference_fixtures() -> Vec<(String, Vec<u8>, Vec<u8>)> {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blosc_reference");
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "blosc") {
+            let raw = std::fs::read(path.with_extension("raw")).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            out.push((name, std::fs::read(&path).unwrap(), raw));
+        }
+    }
+    assert!(out.len() > 40);
+    out
+}
+
+#[test]
+fn working_limit_is_enforced_before_allocation() {
+    let buf = zstd_chunk(&zstd_rle_64(7), 64, 1, 0);
+    let dec = BloscBlockDecoder::open(&buf, 64).unwrap();
+    // 64 output bytes + zstd window cap (1 KiB minimum) + fixed codec state; no filter.
+    let required = 64 + ZSTD_MIN_WINDOW + ZSTD_FIXED_WORKSPACE_BYTES;
+    assert_eq!(dec.working_bytes_estimate(), required);
+
+    let tight = DecodeLimits::new(64).with_max_working_bytes(required - 1);
+    assert_eq!(
+        decompress_with_limits(&buf, tight),
+        Err(BloscError::WorkingLimitExceeded {
+            required,
+            limit: required - 1
+        })
+    );
+    assert!(matches!(
+        BloscBlockDecoder::open_with_limits(&buf, tight),
+        Err(BloscError::WorkingLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        BloscBlockDecoder::open_prefix_with_limits(&buf, buf.len() as u64, tight),
+        Err(BloscError::WorkingLimitExceeded { .. })
+    ));
+    let exact = DecodeLimits::new(64).with_max_working_bytes(required);
+    assert_eq!(decompress_with_limits(&buf, exact).unwrap(), [7u8; 64]);
+
+    // A shuffle filter adds one block of scratch to the estimate.
+    let shuffled = zstd_chunk(&zstd_rle_64(7), 64, 4, BLOSC_DOSHUFFLE);
+    let dec = BloscBlockDecoder::open(&shuffled, 64).unwrap();
+    assert_eq!(dec.working_bytes_estimate(), required + 64);
+
+    // The default working cap is tighter than the derived one.
+    assert_eq!(
+        DecodeLimits::default().max_working_bytes(),
+        DEFAULT_MAX_WORKING_BYTES
+    );
+    assert!(DecodeLimits::new(DEFAULT_MAX_DECODED_BYTES).max_working_bytes() >= 3 * (128 << 20));
+}
+
+#[test]
+fn working_estimate_bounds_actual_allocations_and_legacy_limit_admits_fixtures() {
+    for (name, encoded, raw) in reference_fixtures() {
+        // The derived limit for an exact decoded size never rejects a valid frame.
+        let dec =
+            BloscBlockDecoder::open(&encoded, raw.len()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let estimate = dec.working_bytes_estimate();
+        assert!(
+            estimate <= DecodeLimits::new(raw.len()).max_working_bytes(),
+            "{name}"
+        );
+
+        if let Some(memcpy) = dec.memcpy_slice() {
+            assert_eq!(memcpy, raw, "{name}");
+            assert_eq!(estimate, raw.len(), "{name}");
+            continue;
+        }
+        // Output + scratch actually allocated stays within the estimate.
+        let mut out = vec![0u8; dec.nbytes()];
+        let mut scratch = BloscScratch::default();
+        for j in 0..dec.nblocks() {
+            let start = j * dec.blocksize();
+            let len = dec.block_len(j);
+            dec.decode_block_into(j, &mut out[start..start + len], &mut scratch)
+                .unwrap();
+        }
+        assert_eq!(out, raw, "{name}");
+        assert!(scratch.allocated_bytes() <= dec.max_block_len(), "{name}");
+        assert!(out.len() + scratch.allocated_bytes() <= estimate, "{name}");
+        assert_eq!(
+            decompress_with_limits(
+                &encoded,
+                DecodeLimits::new(raw.len()).with_max_working_bytes(estimate)
+            )
+            .unwrap(),
+            raw,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn block_table_is_validated_before_output_allocation() {
+    // Two 64-byte blocks; block 1's offset points past cbytes. Before the fix the whole output
+    // was allocated and block 0 decoded before the bad offset was noticed.
+    let frame = zstd_rle_64(1);
+    let mut buf = vec![2, 1, BLOSC_NON_SPLIT | (COMP_ZSTD << 5), 1];
+    let bstart = BLOSC_MIN_HEADER_LEN as u32 + 8;
+    let cbytes = bstart + 4 + frame.len() as u32;
+    for value in [128u32, 64, cbytes, bstart, cbytes + 100, frame.len() as u32] {
+        buf.extend_from_slice(&value.to_le_bytes());
+    }
+    buf.extend_from_slice(&frame);
+    let dec = BloscBlockDecoder::open(&buf, 128).unwrap();
+    assert!(dec.block_in_prefix(0));
+    assert!(!dec.block_in_prefix(1));
+    let err = dec.validate_block_table().unwrap_err();
+    assert!(
+        matches!(&err, BloscError::Corrupt(m) if m.starts_with("blosc block 1:")),
+        "{err:?}"
+    );
+    assert_eq!(decompress_with_limit(&buf, 128), Err(err));
+
+    // A stream size that runs past cbytes is caught by the same pre-pass.
+    let mut truncated = zstd_chunk(&frame, 64, 1, 0);
+    let ct_pos = BLOSC_MIN_HEADER_LEN + 4;
+    truncated[ct_pos..ct_pos + 4].copy_from_slice(&1000i32.to_le_bytes());
+    assert!(matches!(
+        BloscBlockDecoder::open(&truncated, 64).unwrap().validate_block_table(),
+        Err(BloscError::Corrupt(m)) if m.contains("truncated stream payload")
+    ));
+}
+
+#[test]
+fn zstd_window_and_content_size_are_bounded() {
+    // Non-single-segment frame declaring a 128 MiB window (exponent 17) for a 64-byte stream:
+    // ruzstd would reserve the full window before decoding a byte.
+    let mut huge_window = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 17 << 3];
+    huge_window.extend_from_slice(&[0x03, 0x02, 0, 9]); // last RLE block of 64 bytes
+    let buf = zstd_chunk(&huge_window, 64, 1, 0);
+    match decompress_with_limit(&buf, 64) {
+        Err(BloscError::Codec {
+            codec: "zstd",
+            detail,
+        }) => {
+            assert!(detail.contains("window"), "{detail}")
+        }
+        other => panic!("expected zstd window error, got {other:?}"),
+    }
+    // The same frame with a 1 KiB window decodes.
+    huge_window[5] = 0;
+    assert_eq!(
+        decompress_with_limit(&zstd_chunk(&huge_window, 64, 1, 0), 64).unwrap(),
+        [9u8; 64]
+    );
+
+    // Declared content size must match the stream's decoded size.
+    let mut wrong_fcs = zstd_rle_64(3);
+    wrong_fcs[5] = 65;
+    assert!(matches!(
+        decompress_with_limit(&zstd_chunk(&wrong_fcs, 64, 1, 0), 64),
+        Err(BloscError::Codec { codec: "zstd", detail }) if detail.contains("content")
+    ));
+
+    // Skippable frames are not zstd data frames.
+    let mut skippable = vec![0x50, 0x2a, 0x4d, 0x18];
+    skippable.extend_from_slice(&4u32.to_le_bytes());
+    skippable.extend_from_slice(&[0; 4]);
+    assert!(matches!(
+        decompress_with_limit(&zstd_chunk(&skippable, 64, 1, 0), 64),
+        Err(BloscError::Codec { codec: "zstd", .. })
+    ));
+}
+
+#[test]
+fn version_policy_matches_c_blosc() {
+    let good = zstd_chunk(&zstd_rle_64(5), 64, 1, 0);
+    assert_eq!(decompress_with_limit(&good, 64).unwrap(), [5u8; 64]);
+
+    for version in [0u8, 1, 3, 0xff] {
+        let mut buf = good.clone();
+        buf[0] = version;
+        assert!(
+            matches!(decompress_with_limit(&buf, 64), Err(BloscError::Unsupported(m)) if m.contains("format version")),
+            "version {version}"
+        );
+        assert!(matches!(
+            BloscBlockDecoder::open_prefix(&buf, buf.len() as u64, 64),
+            Err(BloscError::Unsupported(_))
+        ));
+    }
+    for versionlz in [0u8, 2, 0xff] {
+        let mut buf = good.clone();
+        buf[1] = versionlz;
+        assert!(
+            matches!(decompress_with_limit(&buf, 64), Err(BloscError::Unsupported(m)) if m.contains("sub-codec format version")),
+            "versionlz {versionlz}"
+        );
+    }
+
+    // c-blosc only checks `versionlz` for compressed buffers ...
+    let mut memcpy = vec![2, 0, BLOSC_MEMCPYED, 1];
+    for value in [3u32, 3, 19] {
+        memcpy.extend_from_slice(&value.to_le_bytes());
+    }
+    memcpy.extend_from_slice(b"xyz");
+    assert_eq!(decompress(&memcpy).unwrap(), b"xyz");
+    // ... but the container version for every non-empty buffer.
+    memcpy[0] = 1;
+    assert!(matches!(
+        decompress(&memcpy),
+        Err(BloscError::Unsupported(_))
+    ));
+
+    // An empty buffer returns before any version check, as in c-blosc.
+    let mut empty = vec![9, 9, 0, 1];
+    for value in [0u32, 0, 16] {
+        empty.extend_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(decompress(&empty).unwrap(), b"");
+
+    // Unsupported sub-codecs are rejected when the decoder is opened.
+    let mut snappy = good.clone();
+    snappy[2] = BLOSC_NON_SPLIT | (COMP_SNAPPY << 5);
+    assert!(matches!(
+        BloscBlockDecoder::open(&snappy, 64),
+        Err(BloscError::Unsupported(m)) if m.contains("snappy")
+    ));
+}
+
+#[test]
+fn block_len_is_checked() {
+    let buf = zstd_chunk(&zstd_rle_64(5), 64, 1, 0);
+    let dec = BloscBlockDecoder::open(&buf, 64).unwrap();
+    assert_eq!(dec.checked_block_len(0), Some(64));
+    assert_eq!(dec.checked_block_len(1), None);
+    assert_eq!(dec.checked_block_len(usize::MAX), None);
+    // The infallible form no longer overflows on `j + 1` for an out-of-contract index.
+    assert_eq!(dec.block_len(usize::MAX), 0);
+
+    let empty_frame = {
+        let mut b = vec![2, 1, 0, 1];
+        for value in [0u32, 0, 16] {
+            b.extend_from_slice(&value.to_le_bytes());
+        }
+        b
+    };
+    let empty = BloscBlockDecoder::open(&empty_frame, 0).unwrap();
+    assert_eq!(empty.checked_block_len(0), None);
+    assert_eq!(empty.block_len(0), 0);
+}

@@ -5,12 +5,163 @@
 //! (`ruzstd`), and applies the header's `shuffle` or `bitshuffle` inverse filter.
 
 use crate::BloscError;
-use crate::shuffle::{unbitshuffle_into, unshuffle_into};
+use crate::shuffle::{unbitshuffle_in_place_src, unbitshuffle_into, unshuffle_into};
 
 /// Default cap on the decoded size of a single Blosc buffer: 128 MiB.
 ///
 /// Header-declared sizes above the limit are rejected *before* any allocation happens.
 pub const DEFAULT_MAX_DECODED_BYTES: usize = 128 * 1024 * 1024;
+
+/// Default cap on the total working memory of [`decompress`]: 256 MiB.
+///
+/// Working memory is the decoded output plus filter scratch plus sub-codec workspace; see
+/// [`DecodeLimits`].
+pub const DEFAULT_MAX_WORKING_BYTES: usize = 256 * 1024 * 1024;
+
+/// Blosc 1.x container format version accepted by c-blosc (`BLOSC_VERSION_FORMAT`).
+const BLOSC_VERSION_FORMAT: u8 = 2;
+/// Sub-codec format version c-blosc writes and requires for every supported sub-codec
+/// (`BLOSC_{BLOSCLZ,LZ4,LZ4HC,ZLIB,ZSTD}_VERSION_FORMAT`).
+const BLOSC_CODEC_VERSION_FORMAT: u8 = 1;
+
+/// Upper bound on the zlib inflate state (32 KiB window plus tables).
+const ZLIB_WORKSPACE_BYTES: usize = 64 * 1024;
+/// Upper bound on the size-independent part of the zstd decoder state: one 128 KiB block in
+/// flight, ring-buffer growth slack and entropy tables.
+const ZSTD_FIXED_WORKSPACE_BYTES: usize = 1024 * 1024;
+/// Smallest window a zstd frame can declare (`1 << ZSTD_WINDOWLOG_ABSOLUTEMIN`).
+const ZSTD_MIN_WINDOW: usize = 1 << 10;
+
+/// Largest zstd window accepted for a stream that decodes to `stream_len` bytes.
+///
+/// zstd clamps the window of a frame with a known source size to the next power of two of that
+/// size (and c-blosc frames are single-segment, so window == content size). The decoder
+/// reserves the declared window up front, so anything larger is a memory-amplification vector.
+fn zstd_window_cap(stream_len: usize) -> usize {
+    stream_len
+        .max(ZSTD_MIN_WINDOW)
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX)
+}
+
+/// Upper bound on the transient sub-codec workspace needed to decode one stream of at most
+/// `stream_len` bytes.
+fn codec_workspace_bytes(compcode: u8, stream_len: usize) -> usize {
+    match compcode {
+        COMP_ZLIB => ZLIB_WORKSPACE_BYTES,
+        COMP_ZSTD => zstd_window_cap(stream_len).saturating_add(ZSTD_FIXED_WORKSPACE_BYTES),
+        _ => 0,
+    }
+}
+
+/// Memory limits applied while decoding a Blosc buffer.
+///
+/// * `max_decoded_bytes` caps the header-declared decoded size (`nbytes`).
+/// * `max_working_bytes` caps the estimated *total* working memory of a whole-buffer decode:
+///   the decoded output, one block of filter scratch, and the largest sub-codec workspace
+///   (e.g. the zstd window). Both are checked before anything is allocated.
+///
+/// ```
+/// use blosc_decode::DecodeLimits;
+/// let limits = DecodeLimits::new(1 << 20).with_max_working_bytes(3 << 20);
+/// assert_eq!(limits.max_decoded_bytes(), 1 << 20);
+/// assert_eq!(limits.max_working_bytes(), 3 << 20);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeLimits {
+    max_decoded_bytes: usize,
+    max_working_bytes: usize,
+}
+
+impl DecodeLimits {
+    /// Limits with the given decoded-size cap and a working-memory cap derived from it.
+    ///
+    /// The derived working cap is the largest working set any frame whose decoded size fits
+    /// `max_decoded_bytes` can need (output + one full block of scratch + a zstd window for
+    /// a single-stream block + fixed codec state), so it never rejects a frame that the decoded
+    /// cap admits. Use [`Self::with_max_working_bytes`] for a tighter budget.
+    pub fn new(max_decoded_bytes: usize) -> Self {
+        let max_working_bytes = max_decoded_bytes
+            .saturating_mul(2)
+            .saturating_add(codec_workspace_bytes(COMP_ZSTD, max_decoded_bytes))
+            .max(max_decoded_bytes.saturating_add(ZLIB_WORKSPACE_BYTES));
+        Self {
+            max_decoded_bytes,
+            max_working_bytes,
+        }
+    }
+
+    /// Replace the working-memory cap.
+    #[must_use]
+    pub fn with_max_working_bytes(mut self, max_working_bytes: usize) -> Self {
+        self.max_working_bytes = max_working_bytes;
+        self
+    }
+
+    /// Cap on the header-declared decoded size.
+    pub fn max_decoded_bytes(&self) -> usize {
+        self.max_decoded_bytes
+    }
+
+    /// Cap on the estimated total working memory.
+    pub fn max_working_bytes(&self) -> usize {
+        self.max_working_bytes
+    }
+}
+
+impl Default for DecodeLimits {
+    /// [`DEFAULT_MAX_DECODED_BYTES`] decoded, [`DEFAULT_MAX_WORKING_BYTES`] working.
+    fn default() -> Self {
+        Self {
+            max_decoded_bytes: DEFAULT_MAX_DECODED_BYTES,
+            max_working_bytes: DEFAULT_MAX_WORKING_BYTES,
+        }
+    }
+}
+
+/// Apply c-blosc's version policy (`blosc_run_decompression_with_context`): a non-empty buffer
+/// must carry container format version 2, and a compressed (non-memcpy) buffer must carry
+/// sub-codec format version 1 for a sub-codec this crate implements.
+fn check_supported(version: u8, versionlz: u8, flags: u8, nbytes: usize) -> Result<(), BloscError> {
+    if nbytes == 0 {
+        // c-blosc returns before looking at versions for an empty buffer.
+        return Ok(());
+    }
+    if version != BLOSC_VERSION_FORMAT {
+        return Err(BloscError::Unsupported(format!(
+            "blosc format version {version} (supported: {BLOSC_VERSION_FORMAT})"
+        )));
+    }
+    if (flags & BLOSC_DODELTA) != 0 {
+        // Blosc 1.x reserves bit 0x08 and c-blosc rejects it; reject consistently across
+        // both full and block-level decoding rather than silently applying incompatible math.
+        return Err(BloscError::Unsupported(
+            "delta filter flag (0x08) in Blosc 1.x stream".into(),
+        ));
+    }
+    if (flags & BLOSC_MEMCPYED) != 0 {
+        return Ok(());
+    }
+    match flags >> 5 {
+        COMP_BLOSCLZ | COMP_LZ4 | COMP_ZLIB | COMP_ZSTD => {}
+        COMP_SNAPPY => {
+            return Err(BloscError::Unsupported(
+                "snappy sub-codec (supported: blosclz, lz4, zlib, zstd)".into(),
+            ));
+        }
+        other => {
+            return Err(BloscError::Unsupported(format!(
+                "unknown blosc sub-codec id {other}"
+            )));
+        }
+    }
+    if versionlz != BLOSC_CODEC_VERSION_FORMAT {
+        return Err(BloscError::Unsupported(format!(
+            "sub-codec format version {versionlz} (supported: {BLOSC_CODEC_VERSION_FORMAT})"
+        )));
+    }
+    Ok(())
+}
 
 fn corrupt(detail: impl Into<String>) -> BloscError {
     BloscError::Corrupt(detail.into())
@@ -111,14 +262,22 @@ impl BloscHeader {
 
 /// Reusable scratch buffers for [`BloscBlockDecoder::decode_block_into`], allocated lazily on
 /// the first filtered block and reused across blocks without per-block heap churn.
-#[derive(Default)]
+#[derive(Debug, Default, Clone)]
 pub struct BloscScratch {
     block_scratch: Vec<u8>,
-    bit_scratch: Vec<u8>,
+}
+
+impl BloscScratch {
+    /// Bytes currently allocated for scratch (at most one decoded block,
+    /// [`BloscBlockDecoder::max_block_len`], per decoder this scratch has been used with).
+    pub fn allocated_bytes(&self) -> usize {
+        self.block_scratch.capacity()
+    }
 }
 
 /// Parsed, validated Blosc 1.x chunk handle capable of decoding arbitrary individual blocks
 /// in place (for selective slice decoding and cache-friendly block-streaming).
+#[derive(Debug, Clone)]
 pub struct BloscBlockDecoder<'a> {
     src: &'a [u8],
     hdr: BloscHeader,
@@ -134,8 +293,34 @@ impl<'a> BloscBlockDecoder<'a> {
     /// Validate the header and block index of `src`.
     ///
     /// Fails with [`BloscError::SizeLimitExceeded`] if the header declares more than
-    /// `max_decoded_bytes` decoded bytes.
+    /// `max_decoded_bytes` decoded bytes. Equivalent to
+    /// [`Self::open_with_limits`]`(src, `[`DecodeLimits::new`]`(max_decoded_bytes))`.
     pub fn open(src: &'a [u8], max_decoded_bytes: usize) -> Result<Self, BloscError> {
+        Self::open_with_limits(src, DecodeLimits::new(max_decoded_bytes))
+    }
+
+    /// Validate the header and block index of `src` against `limits`.
+    ///
+    /// Fails with [`BloscError::SizeLimitExceeded`] if the header declares more decoded bytes
+    /// than allowed, with [`BloscError::WorkingLimitExceeded`] if
+    /// [`Self::working_bytes_estimate`] exceeds the working-memory cap, and with
+    /// [`BloscError::Unsupported`] for format/sub-codec versions or sub-codecs c-blosc 1.x
+    /// would not decode.
+    pub fn open_with_limits(src: &'a [u8], limits: DecodeLimits) -> Result<Self, BloscError> {
+        let dec = Self::open_unchecked_limits(src, limits.max_decoded_bytes)?;
+        dec.check_working_limit(limits.max_working_bytes)?;
+        Ok(dec)
+    }
+
+    fn check_working_limit(&self, limit: usize) -> Result<(), BloscError> {
+        let required = self.working_bytes_estimate();
+        if required > limit {
+            return Err(BloscError::WorkingLimitExceeded { required, limit });
+        }
+        Ok(())
+    }
+
+    fn open_unchecked_limits(src: &'a [u8], max_decoded_bytes: usize) -> Result<Self, BloscError> {
         let hdr = BloscHeader::parse(src)?;
         if hdr.nbytes > max_decoded_bytes {
             return Err(BloscError::SizeLimitExceeded {
@@ -143,13 +328,7 @@ impl<'a> BloscBlockDecoder<'a> {
                 limit: max_decoded_bytes,
             });
         }
-        if (hdr.flags & BLOSC_DODELTA) != 0 {
-            // Blosc 1.x reserves bit 0x08 and c-blosc rejects it; reject consistently across
-            // both full and block-level decoding rather than silently applying incompatible math.
-            return Err(BloscError::Unsupported(
-                "delta filter flag (0x08) in Blosc 1.x stream".into(),
-            ));
-        }
+        check_supported(hdr.version, hdr.versionlz, hdr.flags, hdr.nbytes)?;
         if hdr.nbytes == 0 || (hdr.flags & BLOSC_MEMCPYED) != 0 {
             if (hdr.flags & BLOSC_MEMCPYED) != 0 {
                 let end = BLOSC_MIN_HEADER_LEN
@@ -216,11 +395,26 @@ impl<'a> BloscBlockDecoder<'a> {
     /// Open a Blosc 1.x decoder on a compressed prefix `src` of a chunk whose full on-disk length
     /// is `full_cbytes`. Returns `Ok(None)` when the prefix is too short for the block offset
     /// table or the chunk uses delta/memcpy/empty encoding (caller falls back to full fetch).
+    ///
+    /// Equivalent to [`Self::open_prefix_with_limits`] with [`DecodeLimits::new`].
     pub fn open_prefix(
         src: &'a [u8],
         full_cbytes: u64,
         max_decoded_bytes: usize,
     ) -> Result<Option<Self>, BloscError> {
+        Self::open_prefix_with_limits(src, full_cbytes, DecodeLimits::new(max_decoded_bytes))
+    }
+
+    /// [`Self::open_prefix`] with explicit decoded-size and working-memory limits.
+    ///
+    /// Unsupported format or sub-codec versions are reported as [`BloscError::Unsupported`]
+    /// (a full fetch would fail the same way).
+    pub fn open_prefix_with_limits(
+        src: &'a [u8],
+        full_cbytes: u64,
+        limits: DecodeLimits,
+    ) -> Result<Option<Self>, BloscError> {
+        let max_decoded_bytes = limits.max_decoded_bytes;
         let Some((hdr_bytes, _)) = src.split_first_chunk::<BLOSC_MIN_HEADER_LEN>() else {
             return Ok(None);
         };
@@ -251,6 +445,7 @@ impl<'a> BloscBlockDecoder<'a> {
         {
             return Ok(None);
         }
+        check_supported(version, versionlz, flags, nbytes)?;
         let nblocks = nbytes.div_ceil(blocksize);
         let Some(bstarts_end) = nblocks
             .checked_mul(4)
@@ -274,7 +469,7 @@ impl<'a> BloscBlockDecoder<'a> {
         let do_shuffle = (hdr.flags & BLOSC_DOSHUFFLE) != 0 && hdr.typesize > 1;
         let do_bitshuffle = !do_shuffle && (hdr.flags & BLOSC_DOBITSHUFFLE) != 0;
         let split = (hdr.flags & BLOSC_NON_SPLIT) == 0;
-        Ok(Some(Self {
+        let dec = Self {
             src,
             hdr,
             nblocks,
@@ -283,63 +478,108 @@ impl<'a> BloscBlockDecoder<'a> {
             do_shuffle,
             do_bitshuffle,
             split,
-        }))
+        };
+        dec.check_working_limit(limits.max_working_bytes)?;
+        Ok(Some(dec))
+    }
+
+    /// Upper-bound estimate of the peak memory a whole-buffer decode of this chunk allocates:
+    /// the decoded output ([`Self::nbytes`]), one block of filter scratch (when a shuffle filter
+    /// is active) and the transient workspace of the sub-codec for the largest stream.
+    ///
+    /// Decoding block by block with [`Self::decode_block_into`] needs the same amount minus
+    /// whatever output the caller does not allocate.
+    pub fn working_bytes_estimate(&self) -> usize {
+        let block = self.max_block_len();
+        let scratch = if self.do_shuffle || self.do_bitshuffle {
+            block
+        } else {
+            0
+        };
+        let codec = if self.nblocks == 0 {
+            0
+        } else {
+            codec_workspace_bytes(self.compcode, block)
+        };
+        self.hdr
+            .nbytes
+            .saturating_add(scratch)
+            .saturating_add(codec)
+    }
+
+    /// Byte offset just past the last compressed stream of block `j`, after checking that the
+    /// block offset and every stream header/payload lie within `self.src[..self.hdr.cbytes]`.
+    fn block_envelope_end(&self, j: usize) -> Result<usize, &'static str> {
+        let bsize = self
+            .checked_block_len(j)
+            .ok_or("block index out of range")?;
+        let off_pos = j
+            .checked_mul(4)
+            .and_then(|n| BLOSC_MIN_HEADER_LEN.checked_add(n))
+            .ok_or("block offset position overflow")?;
+        let &off_bytes = self
+            .src
+            .get(off_pos..self.hdr.cbytes)
+            .and_then(|s| s.first_chunk::<4>())
+            .ok_or("truncated block offset")?;
+        let bstart = i32::from_le_bytes(off_bytes);
+        if bstart < 0 || (bstart as usize) < self.bstarts_end || (bstart as usize) > self.hdr.cbytes
+        {
+            return Err("block offset outside the compressed payload");
+        }
+        if self.is_split_block(bsize) && !bsize.is_multiple_of(self.hdr.typesize) {
+            return Err("split block is not a multiple of typesize");
+        }
+        let nstreams = if self.is_split_block(bsize) {
+            self.hdr.typesize
+        } else {
+            1
+        };
+        let mut pos = bstart as usize;
+        for _ in 0..nstreams {
+            let &ct_bytes = self
+                .src
+                .get(pos..self.hdr.cbytes)
+                .and_then(|s| s.first_chunk::<4>())
+                .ok_or("truncated stream header")?;
+            let ct = i32::from_le_bytes(ct_bytes);
+            if ct < 0 {
+                return Err("negative stream size");
+            }
+            pos = pos
+                .checked_add(4)
+                .and_then(|p| p.checked_add(ct as usize))
+                .filter(|&next| next <= self.hdr.cbytes)
+                .ok_or("truncated stream payload")?;
+        }
+        Ok(pos)
+    }
+
+    /// Check the block offset table and every stream envelope (cheap; touches no payload).
+    ///
+    /// Run before allocating the whole output so a frame whose block table points outside the
+    /// buffer is rejected without allocating `nbytes`.
+    pub fn validate_block_table(&self) -> Result<(), BloscError> {
+        for j in 0..self.nblocks {
+            self.block_envelope_end(j)
+                .map_err(|e| corrupt(format!("blosc block {j}: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// Whether block `j` of `bsize` bytes was split into `typesize` streams.
+    fn is_split_block(&self, bsize: usize) -> bool {
+        // Blosc 1.x splits a full block into `typesize` independent streams when the no-split
+        // bit is clear; the trailing partial block (`bsize < hdr.blocksize`) is never split.
+        self.split
+            && self.hdr.typesize <= BLOSC_MAX_SPLITS
+            && bsize / self.hdr.typesize >= BLOSC_MIN_BUFFERSIZE
+            && bsize == self.hdr.blocksize
     }
 
     /// True if every compressed stream of block `j` lies completely within `self.src[..self.hdr.cbytes]`.
     pub fn block_in_prefix(&self, j: usize) -> bool {
-        if j >= self.nblocks {
-            return false;
-        }
-        let Some(off_pos) = j
-            .checked_mul(4)
-            .and_then(|n| BLOSC_MIN_HEADER_LEN.checked_add(n))
-        else {
-            return false;
-        };
-        let Some(&off_bytes) = self
-            .src
-            .get(off_pos..self.hdr.cbytes)
-            .and_then(|s| s.first_chunk::<4>())
-        else {
-            return false;
-        };
-        let bstart = i32::from_le_bytes(off_bytes);
-        if bstart < 0 || (bstart as usize) < self.bstarts_end || (bstart as usize) > self.hdr.cbytes
-        {
-            return false;
-        }
-        let bsize = self.block_len(j);
-        let is_split_block = self.split
-            && self.hdr.typesize <= BLOSC_MAX_SPLITS
-            && bsize / self.hdr.typesize >= BLOSC_MIN_BUFFERSIZE
-            && bsize == self.hdr.blocksize;
-        if is_split_block && !bsize.is_multiple_of(self.hdr.typesize) {
-            return false;
-        }
-        let nstreams = if is_split_block { self.hdr.typesize } else { 1 };
-        let mut pos = bstart as usize;
-        for _ in 0..nstreams {
-            let Some(&ct_bytes) = self
-                .src
-                .get(pos..self.hdr.cbytes)
-                .and_then(|s| s.first_chunk::<4>())
-            else {
-                return false;
-            };
-            let ct = i32::from_le_bytes(ct_bytes);
-            if ct < 0 {
-                return false;
-            }
-            let Some(next) = pos.checked_add(4).and_then(|p| p.checked_add(ct as usize)) else {
-                return false;
-            };
-            if next > self.hdr.cbytes {
-                return false;
-            }
-            pos = next;
-        }
-        true
+        self.block_envelope_end(j).is_ok()
     }
 
     #[inline]
@@ -373,12 +613,24 @@ impl<'a> BloscBlockDecoder<'a> {
     }
 
     #[inline]
-    /// Decoded length of block `j` (the last block may be short). `j` must be `< nblocks()`.
+    /// Decoded length of block `j` (the last block may be short).
+    ///
+    /// Returns 0 for an out-of-range `j` (`j >= nblocks()`); use [`Self::checked_block_len`]
+    /// to distinguish that case.
     pub fn block_len(&self, j: usize) -> usize {
-        if j + 1 == self.nblocks {
-            self.hdr.nbytes - j * self.hdr.blocksize
+        self.checked_block_len(j).unwrap_or(0)
+    }
+
+    #[inline]
+    /// Decoded length of block `j` (the last block may be short), or `None` if
+    /// `j >= nblocks()`.
+    pub fn checked_block_len(&self, j: usize) -> Option<usize> {
+        if j >= self.nblocks {
+            None
+        } else if j + 1 == self.nblocks {
+            Some(self.hdr.nbytes - j * self.hdr.blocksize)
         } else {
-            self.hdr.blocksize
+            Some(self.hdr.blocksize)
         }
     }
 
@@ -402,13 +654,12 @@ impl<'a> BloscBlockDecoder<'a> {
         out_block: &mut [u8],
         scratch: &mut BloscScratch,
     ) -> Result<usize, BloscError> {
-        if j >= self.nblocks {
+        let Some(bsize) = self.checked_block_len(j) else {
             return Err(corrupt(format!(
                 "blosc block index {j} out of range (nblocks {})",
                 self.nblocks
             )));
-        }
-        let bsize = self.block_len(j);
+        };
         if out_block.len() < bsize {
             return Err(corrupt(format!(
                 "blosc block {j} output buffer too small (need {bsize}, have {})",
@@ -437,12 +688,7 @@ impl<'a> BloscBlockDecoder<'a> {
 
         let mut pos = bstart as usize;
 
-        // Blosc 1.x splits a full block into `typesize` independent streams when the no-split
-        // bit is clear; the trailing partial block (`bsize < hdr.blocksize`) is never split.
-        let is_split_block = self.split
-            && self.hdr.typesize <= BLOSC_MAX_SPLITS
-            && bsize / self.hdr.typesize >= BLOSC_MIN_BUFFERSIZE
-            && bsize == self.hdr.blocksize;
+        let is_split_block = self.is_split_block(bsize);
         if is_split_block && !bsize.is_multiple_of(self.hdr.typesize) {
             // c-blosc rejects this too: the streams would not cover the block.
             return Err(corrupt(format!(
@@ -485,11 +731,13 @@ impl<'a> BloscBlockDecoder<'a> {
                 if self.do_shuffle {
                     unshuffle_into(comp_slice, out_block, self.hdr.typesize);
                 } else {
+                    // `block_scratch` is otherwise unused on this path, so it doubles as the
+                    // bit-transpose buffer for non-standard element widths.
                     unbitshuffle_into(
                         comp_slice,
                         out_block,
                         self.hdr.typesize,
-                        &mut scratch.bit_scratch,
+                        &mut scratch.block_scratch,
                     );
                 }
                 return Ok(bsize);
@@ -551,15 +799,18 @@ impl<'a> BloscBlockDecoder<'a> {
 
         // Apply inverse filter(s) to the decoded block.
         if filter_block {
-            let block_src = &scratch.block_scratch[..bsize];
             if self.do_shuffle {
-                unshuffle_into(block_src, out_block, self.hdr.typesize);
-            } else {
-                unbitshuffle_into(
-                    block_src,
+                unshuffle_into(
+                    &scratch.block_scratch[..bsize],
                     out_block,
                     self.hdr.typesize,
-                    &mut scratch.bit_scratch,
+                );
+            } else {
+                // Reuses `block_scratch` as the transpose buffer: no second block-sized buffer.
+                unbitshuffle_in_place_src(
+                    &mut scratch.block_scratch[..bsize],
+                    out_block,
+                    self.hdr.typesize,
                 );
             }
         }
@@ -568,12 +819,13 @@ impl<'a> BloscBlockDecoder<'a> {
     }
 }
 
-/// Decompress a Blosc 1.x buffer using [`DEFAULT_MAX_DECODED_BYTES`] as the output cap.
+/// Decompress a Blosc 1.x buffer using [`DecodeLimits::default`]: at most
+/// [`DEFAULT_MAX_DECODED_BYTES`] of output and [`DEFAULT_MAX_WORKING_BYTES`] of total working
+/// memory.
 ///
 /// # Errors
 ///
-/// Returns a [`BloscError`] if the buffer is malformed, unsupported, or declares more than the
-/// default limit of decoded bytes.
+/// Returns a [`BloscError`] if the buffer is malformed, unsupported, or exceeds either limit.
 ///
 /// ```
 /// // A "memcpy'd" Blosc buffer: 16-byte header followed by the raw payload.
@@ -587,20 +839,53 @@ impl<'a> BloscBlockDecoder<'a> {
 /// # Ok::<(), blosc_decode::BloscError>(())
 /// ```
 pub fn decompress(src: &[u8]) -> Result<Vec<u8>, BloscError> {
-    decompress_with_limit(src, DEFAULT_MAX_DECODED_BYTES)
+    decompress_with_limits(src, DecodeLimits::default())
 }
 
 /// Decompress a Blosc 1.x buffer, rejecting (before allocating) any buffer whose header
 /// declares more than `max_decoded_bytes` decoded bytes.
 ///
+/// The working-memory cap is derived with [`DecodeLimits::new`]; use
+/// [`decompress_with_limits`] to set it explicitly.
+///
 /// # Errors
 ///
 /// Returns a [`BloscError`] if the buffer is malformed, unsupported, or over the limit.
 pub fn decompress_with_limit(src: &[u8], max_decoded_bytes: usize) -> Result<Vec<u8>, BloscError> {
-    let dec = BloscBlockDecoder::open(src, max_decoded_bytes)?;
+    decompress_with_limits(src, DecodeLimits::new(max_decoded_bytes))
+}
+
+/// Decompress a Blosc 1.x buffer under explicit decoded-size and working-memory limits.
+///
+/// Both limits, the version policy and the whole block-offset/stream-envelope table are
+/// checked before the output buffer is allocated.
+///
+/// # Errors
+///
+/// Returns a [`BloscError`] if the buffer is malformed, unsupported, or exceeds either limit
+/// ([`BloscError::SizeLimitExceeded`] / [`BloscError::WorkingLimitExceeded`]).
+///
+/// ```
+/// use blosc_decode::{BloscError, DecodeLimits, decompress_with_limits};
+/// let mut buf = vec![2u8, 1, 0x02, 1];
+/// for v in [3u32, 3, 19] {
+///     buf.extend_from_slice(&v.to_le_bytes());
+/// }
+/// buf.extend_from_slice(b"abc");
+/// assert_eq!(decompress_with_limits(&buf, DecodeLimits::new(3))?, b"abc");
+/// let tight = DecodeLimits::new(3).with_max_working_bytes(2);
+/// assert!(matches!(
+///     decompress_with_limits(&buf, tight),
+///     Err(BloscError::WorkingLimitExceeded { required: 3, limit: 2 })
+/// ));
+/// # Ok::<(), BloscError>(())
+/// ```
+pub fn decompress_with_limits(src: &[u8], limits: DecodeLimits) -> Result<Vec<u8>, BloscError> {
+    let dec = BloscBlockDecoder::open_with_limits(src, limits)?;
     if let Some(raw) = dec.memcpy_slice() {
         return Ok(raw.to_vec());
     }
+    dec.validate_block_table()?;
 
     let mut out = vec![0u8; dec.nbytes()];
     let mut scratch = BloscScratch::default();
@@ -688,10 +973,7 @@ fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, String> {
     if src.len() < 4 {
         return Err("truncated zstd frame".into());
     }
-    let magic = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
-    if magic != 0xFD2F_B528 && (magic & 0xFFFF_FFF0) != 0x184D_2A50 {
-        return Err("corrupt zstd frame header".into());
-    }
+    check_zstd_frame_header(src, dst.len())?;
     let mut dec = ruzstd::decoding::StreamingDecoder::new(src).map_err(|e| e.to_string())?;
     let mut total = 0usize;
     while total < dst.len() {
@@ -706,6 +988,79 @@ fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, String> {
         return Err(format!("frame decodes to more than {} bytes", dst.len()));
     }
     Ok(total)
+}
+
+/// Validate the zstd frame header of a stream expected to decode to `expected` bytes.
+///
+/// Rejects skippable frames, frames whose declared content size differs from `expected`, and
+/// frames whose window exceeds [`zstd_window_cap`]`(expected)`: the decoder reserves the
+/// declared window up front, so an unchecked window lets a tiny stream force a large
+/// allocation.
+fn check_zstd_frame_header(src: &[u8], expected: usize) -> Result<(), String> {
+    const ZSTD_MAGIC: u32 = 0xFD2F_B528;
+    let Some((&magic, rest)) = src.split_first_chunk::<4>() else {
+        return Err("truncated zstd frame".into());
+    };
+    if u32::from_le_bytes(magic) != ZSTD_MAGIC {
+        return Err("not a zstd frame (bad magic or skippable frame)".into());
+    }
+    let Some((&fhd, mut rest)) = rest.split_first() else {
+        return Err("truncated zstd frame header".into());
+    };
+    let fcs_flag = fhd >> 6;
+    let single_segment = (fhd & 0x20) != 0;
+    if (fhd & 0x08) != 0 {
+        return Err("zstd frame header reserved bit set".into());
+    }
+    let mut window: Option<u64> = None;
+    if !single_segment {
+        let Some((&wd, r)) = rest.split_first() else {
+            return Err("truncated zstd window descriptor".into());
+        };
+        rest = r;
+        let exponent = u32::from(wd >> 3);
+        let base = 1u64 << (10 + exponent);
+        window = Some(base + (base / 8) * u64::from(wd & 7));
+    }
+    let dict_len = [0usize, 1, 2, 4][usize::from(fhd & 3)];
+    let Some(r) = rest.get(dict_len..) else {
+        return Err("truncated zstd dictionary id".into());
+    };
+    rest = r;
+    let fcs_len = match fcs_flag {
+        0 if single_segment => 1,
+        0 => 0,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    if fcs_len > 0 {
+        let Some(bytes) = rest.get(..fcs_len) else {
+            return Err("truncated zstd frame content size".into());
+        };
+        let mut le = [0u8; 8];
+        le[..fcs_len].copy_from_slice(bytes);
+        let mut fcs = u64::from_le_bytes(le);
+        if fcs_len == 2 {
+            fcs += 256;
+        }
+        if fcs != expected as u64 {
+            return Err(format!(
+                "frame declares {fcs} content bytes, expected {expected}"
+            ));
+        }
+        if single_segment {
+            window = Some(fcs);
+        }
+    }
+    let window = window.unwrap_or(0);
+    let cap = zstd_window_cap(expected) as u64;
+    if window > cap {
+        return Err(format!(
+            "frame window {window} exceeds {cap} for a {expected}-byte stream"
+        ));
+    }
+    Ok(())
 }
 
 /// Pure-Rust bounds-checked BloscLZ decoder (Blosc1 format).
