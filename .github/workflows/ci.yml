@@ -78,3 +78,20 @@ jobs:
       - uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
           baseline-rev: ${{ github.event.pull_request.base.sha }}
+
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: python3 -I fuzz/make_seeds.py
+      - name: frame_prefix (60 s)
+        working-directory: fuzz
+        run: cargo fuzz run frame_prefix corpus/frame_prefix -- -max_total_time=60 -rss_limit_mb=2048
+      - name: raw_lz4 (60 s)
+        working-directory: fuzz
+        run: cargo fuzz run raw_lz4 corpus/raw_lz4 -- -max_total_time=60

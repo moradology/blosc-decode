@@ -1,0 +1,33 @@
+[package]
+name = "blosc-decode-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+blosc-decode = { path = ".." }
+# Reference decoder for `raw_lz4`: bundles the C lz4 1.10.0 sources (`LZ4_decompress_safe`).
+lz4-sys = "1.11"
+
+# Keep the fuzz crate out of any parent workspace.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "frame_prefix"
+path = "fuzz_targets/frame_prefix.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raw_lz4"
+path = "fuzz_targets/raw_lz4.rs"
+test = false
+doc = false
+bench = false

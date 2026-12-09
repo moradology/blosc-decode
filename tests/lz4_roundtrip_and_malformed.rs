@@ -166,3 +166,24 @@ fn malformed_truncated_and_corrupted_compressed_streams() {
     with_trailing.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
     assert_eq!(decompress_into(&with_trailing, &mut out), Err(DecodeError));
 }
+
+/// Found by the `raw_lz4` fuzz target: `LZ4_decompress_safe` (lz4 1.10.0) accepts a zero match
+/// offset and writes zeros; the LZ4 block format declares it invalid and this decoder rejects
+/// it (documented exception to reference parity).
+#[test]
+fn zero_match_offset_is_rejected() {
+    // 1 literal, a 4-byte match, then 8 trailing literals (13 bytes: respects MFLIMIT).
+    let block = |offset: u8| {
+        let mut b = vec![0x10, b'a', offset, 0, 0x80];
+        b.extend_from_slice(b"bcdefghi");
+        b
+    };
+    let mut out = [0u8; 13];
+    assert!(blosc_decode::lz4::decompress_into(&block(0), &mut out).is_err());
+    // The same block with offset 1 is valid.
+    assert_eq!(
+        blosc_decode::lz4::decompress_into(&block(1), &mut out),
+        Ok(13)
+    );
+    assert_eq!(&out, b"aaaaabcdefghi");
+}

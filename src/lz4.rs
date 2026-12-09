@@ -1,5 +1,7 @@
 //! Pure safe-Rust (`#![forbid(unsafe_code)]`, `core`-only) raw LZ4 block decoder
-//! matching `lz4` 1.10.0 `LZ4_decompress_safe` acceptance rules 1:1.
+//! matching `lz4` 1.10.0 `LZ4_decompress_safe` acceptance rules, with one deliberate exception:
+//! a match with offset 0 is rejected (the LZ4 block format declares it invalid), whereas
+//! `LZ4_decompress_safe` accepts it and writes zeros for the match.
 //!
 //! # Format & Usage Notes
 //!
@@ -380,7 +382,8 @@ enum Entry {
 
 /// Decode a raw LZ4 block `src` into `dst`, returning the number of decompressed bytes written.
 ///
-/// Matches `lz4` 1.10.0 `LZ4_decompress_safe` acceptance rules 1:1, including end-of-block
+/// Matches `lz4` 1.10.0 `LZ4_decompress_safe` acceptance rules (except that a zero match offset
+/// is rejected; see the [module docs](self)), including end-of-block
 /// literal constraints (`LASTLITERALS = 5`, `MFLIMIT = 12`). This function expects a raw LZ4
 /// block, not an LZ4 frame container.
 ///

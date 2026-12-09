@@ -294,6 +294,16 @@ impl BloscScratch {
     pub fn allocated_bytes(&self) -> usize {
         self.block_scratch.capacity()
     }
+
+    /// Grow the block scratch to at least `len` bytes, allocating exactly (no amortized
+    /// doubling) so its capacity stays within the working-memory estimate.
+    fn ensure_len(&mut self, len: usize) {
+        let have = self.block_scratch.len();
+        if have < len {
+            self.block_scratch.reserve_exact(len - have);
+            self.block_scratch.resize(len, 0);
+        }
+    }
 }
 
 /// Parsed, validated Blosc 1.x chunk handle capable of decoding arbitrary individual blocks
@@ -753,7 +763,11 @@ impl<'a> BloscBlockDecoder<'a> {
                     unshuffle_into(comp_slice, out_block, self.hdr.typesize);
                 } else {
                     // `block_scratch` is otherwise unused on this path, so it doubles as the
-                    // bit-transpose buffer for non-standard element widths.
+                    // bit-transpose buffer for non-standard element widths. Size it up front so
+                    // `unbitshuffle_into` never grows it with amortized (over-)allocation.
+                    if !matches!(self.hdr.typesize, 1 | 2 | 4 | 8 | 16) {
+                        scratch.ensure_len(self.max_block_len());
+                    }
                     unbitshuffle_into(
                         comp_slice,
                         out_block,
@@ -771,11 +785,7 @@ impl<'a> BloscBlockDecoder<'a> {
         }
 
         let block_dst = if filter_block {
-            if scratch.block_scratch.len() < bsize {
-                scratch
-                    .block_scratch
-                    .resize(self.hdr.blocksize.min(self.hdr.nbytes).max(bsize), 0);
-            }
+            scratch.ensure_len(self.max_block_len().max(bsize));
             &mut scratch.block_scratch[..bsize]
         } else {
             &mut *out_block
