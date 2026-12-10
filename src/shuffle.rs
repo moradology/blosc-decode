@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use crate::Error;
 
 /// Interleave two byte planes into `dst[..count * 2]`.
-fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
+pub(crate) fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
     let count = p0.len().min(p1.len()).min(dst.len() / 2);
     for (i, out) in dst[..count * 2].chunks_exact_mut(2).enumerate() {
         out[0] = p0[i];
@@ -17,7 +17,7 @@ fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
 }
 
 /// Interleave four byte planes into `dst[..count * 4]`.
-fn unshuffle_planes_4(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], dst: &mut [u8]) {
+pub(crate) fn unshuffle_planes_4(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], dst: &mut [u8]) {
     let count = p0
         .len()
         .min(p1.len())
@@ -32,14 +32,91 @@ fn unshuffle_planes_4(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], dst: &mut [u8]
     }
 }
 
-/// Interleave eight byte planes into `dst[..count * 8]`.
-fn unshuffle_planes_8(planes: [&[u8]; 8], dst: &mut [u8]) {
+/// Interleave eight byte planes into `dst[..count * 8]`, blocked 16 elements at a time
+/// with 4-plane word packing to avoid 8-stream scalar gathers.
+pub(crate) fn unshuffle_planes_8(planes: [&[u8]; 8], dst: &mut [u8]) {
     let count = planes
         .iter()
         .map(|p| p.len())
         .fold(dst.len() / 8, usize::min);
-    for (i, out) in dst[..count * 8].chunks_exact_mut(8).enumerate() {
+    let chunks: [&[[u8; 16]]; 8] = core::array::from_fn(|b| planes[b][..count].as_chunks::<16>().0);
+    let (dst_blocks, dst_rem) = dst[..count * 8].as_chunks_mut::<128>();
+
+    for (blk_idx, out_blk) in dst_blocks.iter_mut().enumerate() {
+        let q0 = pack_4_planes_16(
+            &chunks[0][blk_idx],
+            &chunks[1][blk_idx],
+            &chunks[2][blk_idx],
+            &chunks[3][blk_idx],
+        );
+        let q1 = pack_4_planes_16(
+            &chunks[4][blk_idx],
+            &chunks[5][blk_idx],
+            &chunks[6][blk_idx],
+            &chunks[7][blk_idx],
+        );
+        for (i, slot) in out_blk.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let w = u64::from(q0[i]) | (u64::from(q1[i]) << 32);
+            *slot = w.to_le_bytes();
+        }
+    }
+
+    let done = dst_blocks.len() * 16;
+    for (j, out) in dst_rem.chunks_exact_mut(8).enumerate() {
+        let i = done + j;
         for b in 0..8 {
+            out[b] = planes[b][i];
+        }
+    }
+}
+
+/// Interleave sixteen byte planes into `dst[..count * 16]` using 4-stream-at-a-time blocking.
+pub(crate) fn unshuffle_planes_16(planes: [&[u8]; 16], dst: &mut [u8]) {
+    let count = planes
+        .iter()
+        .map(|p| p.len())
+        .fold(dst.len() / 16, usize::min);
+    let chunks: [&[[u8; 16]]; 16] =
+        core::array::from_fn(|b| planes[b][..count].as_chunks::<16>().0);
+    let (dst_blocks, dst_rem) = dst[..count * 16].as_chunks_mut::<256>();
+
+    for (blk_idx, out_blk) in dst_blocks.iter_mut().enumerate() {
+        let q0 = pack_4_planes_16(
+            &chunks[0][blk_idx],
+            &chunks[1][blk_idx],
+            &chunks[2][blk_idx],
+            &chunks[3][blk_idx],
+        );
+        let q1 = pack_4_planes_16(
+            &chunks[4][blk_idx],
+            &chunks[5][blk_idx],
+            &chunks[6][blk_idx],
+            &chunks[7][blk_idx],
+        );
+        let q2 = pack_4_planes_16(
+            &chunks[8][blk_idx],
+            &chunks[9][blk_idx],
+            &chunks[10][blk_idx],
+            &chunks[11][blk_idx],
+        );
+        let q3 = pack_4_planes_16(
+            &chunks[12][blk_idx],
+            &chunks[13][blk_idx],
+            &chunks[14][blk_idx],
+            &chunks[15][blk_idx],
+        );
+        for (i, slot) in out_blk.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+            let w0 = u64::from(q0[i]) | (u64::from(q1[i]) << 32);
+            let w1 = u64::from(q2[i]) | (u64::from(q3[i]) << 32);
+            slot[0..8].copy_from_slice(&w0.to_le_bytes());
+            slot[8..16].copy_from_slice(&w1.to_le_bytes());
+        }
+    }
+
+    let done = dst_blocks.len() * 16;
+    for (j, out) in dst_rem.chunks_exact_mut(16).enumerate() {
+        let i = done + j;
+        for b in 0..16 {
             out[b] = planes[b][i];
         }
     }
@@ -86,7 +163,10 @@ pub(crate) fn unshuffle_into(src: &[u8], dst: &mut [u8], elem_size: usize) {
             core::array::from_fn(|b| &src[b * count..(b + 1) * count]),
             dst,
         ),
-        16 => unshuffle_16(src, dst),
+        16 => unshuffle_planes_16(
+            core::array::from_fn(|b| &src[b * count..(b + 1) * count]),
+            dst,
+        ),
         _ => {
             for i in 0..count {
                 for b in 0..elem_size {
@@ -104,56 +184,6 @@ pub(crate) fn unshuffle_into(src: &[u8], dst: &mut [u8], elem_size: usize) {
 #[inline(always)]
 fn pack_4_planes_16(p0: &[u8; 16], p1: &[u8; 16], p2: &[u8; 16], p3: &[u8; 16]) -> [u32; 16] {
     core::array::from_fn(|i| u32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]))
-}
-
-/// 4-stream-at-a-time blocked byte-unshuffle for 16-byte elements (prevents LLVM from falling
-/// back to 16-stream scalar byte gathers, lifting 16-byte unshuffle by ~6× on 256 KiB blocks).
-fn unshuffle_16(src: &[u8], dst: &mut [u8]) {
-    let count = src.len() / 16;
-    let planes: [&[u8]; 16] = core::array::from_fn(|b| &src[b * count..(b + 1) * count]);
-    let chunks: [&[[u8; 16]]; 16] = core::array::from_fn(|b| planes[b].as_chunks::<16>().0);
-    let (dst_blocks, dst_rem) = dst[..count * 16].as_chunks_mut::<256>();
-
-    for (blk_idx, out_blk) in dst_blocks.iter_mut().enumerate() {
-        let q0 = pack_4_planes_16(
-            &chunks[0][blk_idx],
-            &chunks[1][blk_idx],
-            &chunks[2][blk_idx],
-            &chunks[3][blk_idx],
-        );
-        let q1 = pack_4_planes_16(
-            &chunks[4][blk_idx],
-            &chunks[5][blk_idx],
-            &chunks[6][blk_idx],
-            &chunks[7][blk_idx],
-        );
-        let q2 = pack_4_planes_16(
-            &chunks[8][blk_idx],
-            &chunks[9][blk_idx],
-            &chunks[10][blk_idx],
-            &chunks[11][blk_idx],
-        );
-        let q3 = pack_4_planes_16(
-            &chunks[12][blk_idx],
-            &chunks[13][blk_idx],
-            &chunks[14][blk_idx],
-            &chunks[15][blk_idx],
-        );
-        for (i, slot) in out_blk.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            let w0 = u64::from(q0[i]) | (u64::from(q1[i]) << 32);
-            let w1 = u64::from(q2[i]) | (u64::from(q3[i]) << 32);
-            slot[0..8].copy_from_slice(&w0.to_le_bytes());
-            slot[8..16].copy_from_slice(&w1.to_le_bytes());
-        }
-    }
-
-    let done = dst_blocks.len() * 16;
-    for (j, out) in dst_rem.chunks_exact_mut(16).enumerate() {
-        let i = done + j;
-        for b in 0..16 {
-            out[b] = planes[b][i];
-        }
-    }
 }
 
 /// Bit-unshuffle a buffer into a caller-supplied destination buffer (resized to `src.len()`,
@@ -190,20 +220,26 @@ pub fn unbitshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, Error
     Ok(out)
 }
 
-/// Stack-tiled single-allocation-free `unbitshuffle` for fixed element widths `N in {2, 4, 8, 16}`:
-/// processes 32 groups (256 elements = `256 * N` bytes <= 4 KiB) per L1D-resident stack tile,
-/// running the auto-vectorized 32-group SWAR transpose into the tile and immediately byte-unshuffling
-/// into `dst`. Eliminates the 256 KiB–4 MiB `bit_scratch` heap allocation and second memory pass.
-fn unbitshuffle_tiled<const N: usize>(src: &[u8], dst: &mut [u8], n_groups: usize) {
+/// Stack-tiled allocation-free `unbitshuffle` for fixed element widths `N in {2, 4, 8, 16}`
+/// reading directly from `N` separate byte-plane slices (each `8 * n_groups` bytes), so split
+/// blocks with verbatim streams can skip copying those streams into `block_scratch`.
+pub(crate) fn unbitshuffle_tiled_planes<const N: usize>(
+    byte_planes: [&[u8]; N],
+    dst: &mut [u8],
+    n_groups: usize,
+) {
     let mut tile = [[0u8; 256]; N];
+    let all_bit_planes: [[&[u8]; 8]; N] =
+        core::array::from_fn(|k| bit_planes(byte_planes[k], n_groups));
+    let plane_chunks: [[&[[u8; 32]]; 8]; N] = core::array::from_fn(|k| {
+        core::array::from_fn(|b| all_bit_planes[k][b].as_chunks::<32>().0)
+    });
     let n_tiles = n_groups / 32;
 
     for tile_idx in 0..n_tiles {
-        let g_start = tile_idx * 32;
         for (k, plane_dst) in tile.iter_mut().enumerate() {
-            let byte_planes = &src[k * 8 * n_groups..(k + 1) * 8 * n_groups];
-            let planes = bit_planes(byte_planes, n_groups);
-            transpose_bit_tile32(&planes, g_start, plane_dst);
+            let rows: [&[u8; 32]; 8] = core::array::from_fn(|b| &plane_chunks[k][b][tile_idx]);
+            transpose_bit_rows32(rows, plane_dst);
         }
         let out_slice = &mut dst[tile_idx * 256 * N..(tile_idx + 1) * 256 * N];
         unshuffle_tile256::<N>(&tile, out_slice);
@@ -214,13 +250,12 @@ fn unbitshuffle_tiled<const N: usize>(src: &[u8], dst: &mut [u8], n_groups: usiz
     if rem_groups > 0 {
         let rem_bytes_per_plane = rem_groups * 8;
         for (k, plane_dst) in tile.iter_mut().enumerate() {
-            let byte_planes = &src[k * 8 * n_groups..(k + 1) * 8 * n_groups];
-            let planes = bit_planes(byte_planes, n_groups);
+            let planes = &all_bit_planes[k];
             for (i, group) in plane_dst[..rem_bytes_per_plane]
                 .chunks_exact_mut(8)
                 .enumerate()
             {
-                group.copy_from_slice(&transpose_bit_group(&planes, done_groups + i));
+                group.copy_from_slice(&transpose_bit_group(planes, done_groups + i));
             }
         }
         let out_slice = &mut dst[done_groups * 8 * N..n_groups * 8 * N];
@@ -232,15 +267,14 @@ fn unbitshuffle_tiled<const N: usize>(src: &[u8], dst: &mut [u8], n_groups: usiz
     }
 }
 
-#[inline(always)]
-fn transpose_bit_tile32(planes: &[&[u8]; 8], g_start: usize, dst: &mut [u8; 256]) {
-    let mut rows = [[0u8; 32]; 8];
-    for b in 0..8 {
-        rows[b].copy_from_slice(&planes[b][g_start..g_start + 32]);
-    }
-    for (i, group) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        *group = transpose_bit_group_rows(core::array::from_fn(|b| rows[b][i]));
-    }
+/// Stack-tiled single-allocation-free `unbitshuffle` for fixed element widths `N in {2, 4, 8, 16}`:
+/// processes 32 groups (256 elements = `256 * N` bytes <= 4 KiB) per L1D-resident stack tile,
+/// running the auto-vectorized 32-group SWAR transpose into the tile and immediately byte-unshuffling
+/// into `dst`. Eliminates the 256 KiB–4 MiB `bit_scratch` heap allocation and second memory pass.
+fn unbitshuffle_tiled<const N: usize>(src: &[u8], dst: &mut [u8], n_groups: usize) {
+    let byte_planes: [&[u8]; N] =
+        core::array::from_fn(|k| &src[k * 8 * n_groups..(k + 1) * 8 * n_groups]);
+    unbitshuffle_tiled_planes(byte_planes, dst, n_groups);
 }
 
 #[inline(always)]
@@ -407,8 +441,50 @@ fn transpose_bit_group_rows(rows: [u8; 8]) -> [u8; 8] {
     (x ^ t ^ (t << 28)).to_le_bytes()
 }
 
+/// Transpose 32 consecutive 8×8 bit groups (256 bytes) using a 3-stage bit-butterfly
+/// across 32-byte contiguous rows so LLVM auto-vectorizes all loads, bitwise ops, and
+/// lane interleaves into NEON/AVX2/WASM128 SIMD instructions with zero scalar gathers.
+#[inline(always)]
+fn transpose_bit_rows32(rows: [&[u8; 32]; 8], dst: &mut [u8; 256]) {
+    let mut p = [[0u8; 32]; 8];
+    for pair in 0..4 {
+        let a = rows[pair * 2];
+        let b = rows[pair * 2 + 1];
+        for i in 0..32 {
+            p[pair * 2][i] = (a[i] & 0x55) | ((b[i] & 0x55) << 1);
+            p[pair * 2 + 1][i] = ((a[i] & 0xAA) >> 1) | (b[i] & 0xAA);
+        }
+    }
+
+    let mut q = [[0u8; 32]; 8];
+    for (x, y) in [(0, 2), (1, 3), (4, 6), (5, 7)] {
+        for i in 0..32 {
+            let a = p[x][i];
+            let b = p[y][i];
+            q[x][i] = (a & 0x33) | ((b & 0x33) << 2);
+            q[y][i] = ((a & 0xCC) >> 2) | (b & 0xCC);
+        }
+    }
+
+    let mut e = [[0u8; 32]; 8];
+    for (x, y) in [(0, 4), (1, 5), (2, 6), (3, 7)] {
+        for i in 0..32 {
+            let a = q[x][i];
+            let b = q[y][i];
+            e[x][i] = (a & 0x0F) | ((b & 0x0F) << 4);
+            e[y][i] = ((a & 0xF0) >> 4) | (b & 0xF0);
+        }
+    }
+
+    for (g, group) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        *group = [
+            e[0][g], e[1][g], e[2][g], e[3][g], e[4][g], e[5][g], e[6][g], e[7][g],
+        ];
+    }
+}
+
 /// Transpose 32 consecutive 8×8 bit groups (256 bytes) per iteration using fixed-size chunks
-/// so bounds checks are hoisted once per 256 bytes and LLVM auto-vectorizes the SWAR shifts/XORs
+/// so bounds checks are hoisted once per 256 bytes and LLVM auto-vectorizes the bit-butterfly
 /// into AVX2/NEON/WASM128 instructions in 100% safe Rust.
 #[inline(never)]
 fn transpose_bit_plane_batch32(planes: &[&[u8]; 8], byte_dst: &mut [u8]) {
@@ -417,9 +493,7 @@ fn transpose_bit_plane_batch32(planes: &[&[u8]; 8], byte_dst: &mut [u8]) {
 
     for (tile_idx, tile) in dst_tiles.iter_mut().enumerate() {
         let rows: [&[u8; 32]; 8] = core::array::from_fn(|b| &plane_chunks[b][tile_idx]);
-        for (i, group) in tile.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            *group = transpose_bit_group_rows(core::array::from_fn(|b| rows[b][i]));
-        }
+        transpose_bit_rows32(rows, tile);
     }
 
     let done = dst_tiles.len() * 32;

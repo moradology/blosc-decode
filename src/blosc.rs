@@ -10,7 +10,10 @@ use core::fmt;
 use core::ops::Range;
 
 use crate::error::{Error, HeaderError, Unsupported};
-use crate::shuffle::{unbitshuffle_in_place_src, unbitshuffle_into, unshuffle_into};
+use crate::shuffle::{
+    unbitshuffle_in_place_src, unbitshuffle_into, unbitshuffle_tiled_planes, unshuffle_into,
+    unshuffle_planes_2, unshuffle_planes_4, unshuffle_planes_8, unshuffle_planes_16,
+};
 
 /// Blosc 1.x container format version accepted by c-blosc (`BLOSC_VERSION_FORMAT`).
 const BLOSC_VERSION_FORMAT: u8 = 2;
@@ -408,23 +411,100 @@ impl Header {
     }
 }
 
-/// Reusable scratch buffers for [`Chunk::decode_block_into`], allocated lazily on the first
-/// filtered or split block and reused across blocks without per-block heap churn.
-#[derive(Debug, Default, Clone)]
+/// Reusable scratch buffers and sub-codec decoder states for [`Chunk::decode_into`],
+/// [`Chunk::decode_block_into`], [`decompress_into_scratch`], and [`decompress_into_with`].
+///
+/// Buffers and sub-codec workspaces (`zlib`, `zstd`) are allocated lazily on first use and reused
+/// across blocks and chunks with zero steady-state heap allocations.
+#[derive(Default)]
 pub struct Scratch {
     block_scratch: Vec<u8>,
+    codecs: CodecScratch,
+}
+
+#[derive(Default)]
+struct CodecScratch {
+    #[cfg(feature = "zlib")]
+    zlib: Option<flate2::Decompress>,
+    #[cfg(feature = "zstd")]
+    zstd: Option<alloc::boxed::Box<ruzstd::decoding::FrameDecoder>>,
+    /// Largest zstd stream decoded with `self.zstd`, used to bound its retained workspace
+    /// in [`Scratch::allocated_bytes`].
+    #[cfg(feature = "zstd")]
+    zstd_max_stream_len: usize,
+}
+
+impl CodecScratch {
+    fn estimated_bytes(&self) -> usize {
+        #[allow(unused_mut)]
+        let mut total = 0usize;
+        #[cfg(feature = "zlib")]
+        if self.zlib.is_some() {
+            total = total.saturating_add(ZLIB_WORKSPACE_BYTES);
+        }
+        #[cfg(feature = "zstd")]
+        if self.zstd.is_some() {
+            total = total.saturating_add(codec_workspace_bytes(
+                Compressor::Zstd,
+                self.zstd_max_stream_len,
+            ));
+        }
+        total
+    }
+
+    #[cfg(feature = "zlib")]
+    fn zlib_decoder(&mut self) -> &mut flate2::Decompress {
+        match &mut self.zlib {
+            Some(dec) => {
+                dec.reset(true);
+                dec
+            }
+            slot @ None => slot.insert(flate2::Decompress::new(true)),
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    fn zstd_decoder(&mut self, stream_len: usize) -> &mut ruzstd::decoding::FrameDecoder {
+        self.zstd_max_stream_len = self.zstd_max_stream_len.max(stream_len);
+        self.zstd
+            .get_or_insert_with(|| alloc::boxed::Box::new(ruzstd::decoding::FrameDecoder::new()))
+    }
+}
+
+impl Clone for Scratch {
+    /// Clones the block staging buffer; cached sub-codec states are lazily created on demand.
+    fn clone(&self) -> Self {
+        Self {
+            block_scratch: self.block_scratch.clone(),
+            codecs: CodecScratch::default(),
+        }
+    }
+}
+
+impl fmt::Debug for Scratch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("Scratch");
+        s.field("block_scratch_cap", &self.block_scratch.capacity());
+        #[cfg(feature = "zlib")]
+        s.field("zlib_cached", &self.codecs.zlib.is_some());
+        #[cfg(feature = "zstd")]
+        s.field("zstd_cached", &self.codecs.zstd.is_some());
+        s.finish()
+    }
 }
 
 impl Scratch {
-    /// An empty scratch; nothing is allocated until a block needs it.
+    /// An empty scratch; nothing is allocated until a block or sub-codec stream needs it.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Bytes currently allocated for scratch (at most one decoded block,
-    /// [`Chunk::max_block_len`], per chunk this scratch has been used with).
+    /// Estimated bytes currently retained by this scratch: the exact capacity of the block
+    /// staging buffer plus an upper bound on any cached sub-codec decoder state (`zlib`, `zstd`).
     pub fn allocated_bytes(&self) -> usize {
-        self.block_scratch.capacity()
+        self.block_scratch
+            .capacity()
+            .saturating_add(self.codecs.estimated_bytes())
     }
 
     /// Grow the block scratch to at least `len` bytes, allocating exactly (no amortized
@@ -853,10 +933,128 @@ impl<'a> Chunk<'a> {
             }
         }
 
+        // Fast path: split filtered block with standard element width (2, 4, 8, 16).
+        // Verbatim planes are read directly from `src` without copying into `block_scratch`,
+        // and an all-zero block fills `out` directly without touching `block_scratch`.
+        if nstreams > 1 && filter != Filter::None && matches!(typesize, 2 | 4 | 8 | 16) {
+            #[derive(Clone, Copy)]
+            enum PlaneSrc<'a> {
+                Zero,
+                Verbatim(&'a [u8]),
+                Scratch,
+            }
+            let mut plane_srcs = [PlaneSrc::Zero; BLOSC_MAX_SPLITS];
+            let mut any_non_zero = false;
+            let mut any_zero = false;
+            let mut scratch_ready = false;
+
+            for (k, slot) in plane_srcs[..nstreams].iter_mut().enumerate() {
+                match streams.next_stream()? {
+                    StreamSlice::ZeroRun => {
+                        *slot = PlaneSrc::Zero;
+                        any_zero = true;
+                    }
+                    StreamSlice::Verbatim(comp_slice) => {
+                        *slot = PlaneSrc::Verbatim(comp_slice);
+                        any_non_zero = true;
+                    }
+                    StreamSlice::Compressed(comp_slice) => {
+                        any_non_zero = true;
+                        if !scratch_ready {
+                            scratch.ensure_len(self.max_block_len().max(bsize));
+                            scratch_ready = true;
+                        }
+                        let start = k * stream_uncomp;
+                        let stream_dst = &mut scratch.block_scratch[start..start + stream_uncomp];
+                        if !decompress_blosc_stream(
+                            compressor,
+                            comp_slice,
+                            stream_dst,
+                            &mut scratch.codecs,
+                        ) {
+                            return Err(Error::Codec {
+                                compressor,
+                                block: j,
+                            });
+                        }
+                        *slot = PlaneSrc::Scratch;
+                    }
+                }
+            }
+
+            if !any_non_zero {
+                out.fill(0);
+                return Ok(());
+            }
+
+            if any_zero {
+                if !scratch_ready {
+                    scratch.ensure_len(self.max_block_len().max(bsize));
+                }
+                for (k, &src_kind) in plane_srcs[..nstreams].iter().enumerate() {
+                    if matches!(src_kind, PlaneSrc::Zero) {
+                        let start = k * stream_uncomp;
+                        scratch.block_scratch[start..start + stream_uncomp].fill(0);
+                    }
+                }
+            }
+
+            let scratch_buf = &scratch.block_scratch;
+            let plane = |k: usize| -> &[u8] {
+                match plane_srcs[k] {
+                    PlaneSrc::Verbatim(s) => s,
+                    PlaneSrc::Scratch | PlaneSrc::Zero => {
+                        let start = k * stream_uncomp;
+                        &scratch_buf[start..start + stream_uncomp]
+                    }
+                }
+            };
+
+            match filter {
+                Filter::Shuffle => match typesize {
+                    2 => unshuffle_planes_2(plane(0), plane(1), out),
+                    4 => unshuffle_planes_4(plane(0), plane(1), plane(2), plane(3), out),
+                    8 => unshuffle_planes_8(core::array::from_fn(plane), out),
+                    16 => unshuffle_planes_16(core::array::from_fn(plane), out),
+                    _ => unreachable!(),
+                },
+                Filter::BitShuffle => {
+                    let n_groups = stream_uncomp / 8;
+                    match typesize {
+                        2 => unbitshuffle_tiled_planes::<2>(
+                            core::array::from_fn(plane),
+                            out,
+                            n_groups,
+                        ),
+                        4 => unbitshuffle_tiled_planes::<4>(
+                            core::array::from_fn(plane),
+                            out,
+                            n_groups,
+                        ),
+                        8 => unbitshuffle_tiled_planes::<8>(
+                            core::array::from_fn(plane),
+                            out,
+                            n_groups,
+                        ),
+                        16 => unbitshuffle_tiled_planes::<16>(
+                            core::array::from_fn(plane),
+                            out,
+                            n_groups,
+                        ),
+                        _ => unreachable!(),
+                    }
+                }
+                Filter::None => unreachable!(),
+            }
+            return Ok(());
+        }
+
         // Decode into scratch whenever a filter follows or several streams could fail part-way.
         let staged = filter != Filter::None || nstreams > 1;
-        let block_dst = if staged {
+        if staged {
             scratch.ensure_len(self.max_block_len().max(bsize));
+        }
+        let block_dst = if staged {
             &mut scratch.block_scratch[..bsize]
         } else {
             &mut *out
@@ -869,7 +1067,12 @@ impl<'a> Chunk<'a> {
                 // Stored verbatim because compression did not shrink it.
                 StreamSlice::Verbatim(comp_slice) => stream_dst.copy_from_slice(comp_slice),
                 StreamSlice::Compressed(comp_slice) => {
-                    if !decompress_blosc_stream(compressor, comp_slice, stream_dst) {
+                    if !decompress_blosc_stream(
+                        compressor,
+                        comp_slice,
+                        stream_dst,
+                        &mut scratch.codecs,
+                    ) {
                         return Err(Error::Codec {
                             compressor,
                             block: j,
@@ -1085,7 +1288,74 @@ fn alloc_output(len: usize) -> Result<Vec<u8>, Error> {
 /// # Ok::<(), blosc_decode::Error>(())
 /// ```
 pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-    Chunk::open(src, DecodeLimits::new(dst.len()))?.decode_into(dst, &mut Scratch::new())
+    decompress_into_scratch(src, dst, &mut Scratch::new())
+}
+
+/// Decompress a Blosc 1.x buffer into `dst` reusing `scratch`, and return the decoded length.
+///
+/// Like [`decompress_into`], `dst.len()` is the decoded-size limit (with the working-memory
+/// limit derived from it as by [`DecodeLimits::new`]). Reusing `scratch` across calls avoids
+/// heap allocations in steady state across all sub-codecs (`blosclz`, `lz4`, `zlib`, `zstd`).
+/// The contents of `dst` are unspecified after an error.
+///
+/// # Errors
+///
+/// As for [`decompress_with`].
+///
+/// ```
+/// use blosc_decode::{Scratch, decompress_into_scratch};
+/// let mut buf = vec![2u8, 1, 0x02, 1];
+/// for v in [3u32, 3, 19] {
+///     buf.extend_from_slice(&v.to_le_bytes());
+/// }
+/// buf.extend_from_slice(b"abc");
+/// let mut out = [0u8; 8];
+/// let mut scratch = Scratch::new();
+/// let n = decompress_into_scratch(&buf, &mut out, &mut scratch)?;
+/// assert_eq!(&out[..n], b"abc");
+/// # Ok::<(), blosc_decode::Error>(())
+/// ```
+pub fn decompress_into_scratch(
+    src: &[u8],
+    dst: &mut [u8],
+    scratch: &mut Scratch,
+) -> Result<usize, Error> {
+    Chunk::open(src, DecodeLimits::new(dst.len()))?.decode_into(dst, scratch)
+}
+
+/// Decompress a Blosc 1.x buffer into `dst` under explicit [`DecodeLimits`], reusing `scratch`,
+/// and return the decoded length.
+///
+/// Both `limits` and `dst.len()` are enforced before any payload is decompressed (returning
+/// [`Error::DecodedLimitExceeded`] / [`Error::WorkingLimitExceeded`] for limit violations and
+/// [`Error::OutputTooSmall`] if `dst` is shorter than the declared decoded size). Reusing
+/// `scratch` across calls avoids heap allocations in steady state. The contents of `dst` are
+/// unspecified after an error.
+///
+/// # Errors
+///
+/// As for [`Chunk::open`] and [`Chunk::decode_into`].
+///
+/// ```
+/// use blosc_decode::{DecodeLimits, Scratch, decompress_into_with};
+/// let mut buf = vec![2u8, 1, 0x02, 1];
+/// for v in [3u32, 3, 19] {
+///     buf.extend_from_slice(&v.to_le_bytes());
+/// }
+/// buf.extend_from_slice(b"abc");
+/// let mut out = [0u8; 8];
+/// let mut scratch = Scratch::new();
+/// let n = decompress_into_with(&buf, &mut out, DecodeLimits::new(8), &mut scratch)?;
+/// assert_eq!(&out[..n], b"abc");
+/// # Ok::<(), blosc_decode::Error>(())
+/// ```
+pub fn decompress_into_with(
+    src: &[u8],
+    dst: &mut [u8],
+    limits: DecodeLimits,
+    scratch: &mut Scratch,
+) -> Result<usize, Error> {
+    Chunk::open(src, limits)?.decode_into(dst, scratch)
 }
 
 /// Whether c-blosc 1.x bit-shuffled a block of `bsize` bytes that carries the bitshuffle flag.
@@ -1101,14 +1371,19 @@ fn blosc_block_is_bitshuffled(bsize: usize, typesize: usize) -> bool {
 
 /// Decompress one sub-codec stream into exactly `dst`; `false` if it is malformed or does not
 /// decode to exactly `dst.len()` bytes.
-fn decompress_blosc_stream(compressor: Compressor, src: &[u8], dst: &mut [u8]) -> bool {
+fn decompress_blosc_stream(
+    compressor: Compressor,
+    src: &[u8],
+    dst: &mut [u8],
+    #[allow(unused_variables)] codecs: &mut CodecScratch,
+) -> bool {
     let written = match compressor {
         Compressor::BloscLz => decompress_blosclz(src, dst),
         Compressor::Lz4 => crate::lz4::decompress_into(src, dst).ok(),
         #[cfg(feature = "zlib")]
-        Compressor::Zlib => inflate_zlib_into(src, dst),
+        Compressor::Zlib => inflate_zlib_into(src, dst, codecs),
         #[cfg(feature = "zstd")]
-        Compressor::Zstd => zstd_into(src, dst).ok(),
+        Compressor::Zstd => zstd_into(src, dst, codecs).ok(),
         // `Header::parse` rejects sub-codecs whose feature is disabled.
         #[cfg(not(feature = "zlib"))]
         Compressor::Zlib => None,
@@ -1120,11 +1395,11 @@ fn decompress_blosc_stream(compressor: Compressor, src: &[u8], dst: &mut [u8]) -
 
 #[cfg(feature = "zlib")]
 /// Decode a zlib stream into exactly `dst`, requiring the stream to end at `dst.len()` bytes.
-fn inflate_zlib_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+fn inflate_zlib_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Option<usize> {
     if src.len() < 6 {
         return None;
     }
-    let mut dec = flate2::Decompress::new(true);
+    let dec = codecs.zlib_decoder();
     let status = dec
         .decompress(src, dst, flate2::FlushDecompress::Finish)
         .ok()?;
@@ -1137,34 +1412,45 @@ fn inflate_zlib_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
 
 #[cfg(feature = "zstd")]
 /// Decode a single zstd frame into exactly `dst`; extra output beyond `dst.len()` is an error.
-fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, &'static str> {
+fn zstd_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Result<usize, &'static str> {
+    use ruzstd::decoding::BlockDecodingStrategy;
     use ruzstd::io::Read;
     if src.len() < 4 {
         return Err("truncated zstd frame");
     }
     check_zstd_frame_header(src, dst.len())?;
-    let mut dec =
-        ruzstd::decoding::StreamingDecoder::new(src).map_err(|_| "invalid zstd frame header")?;
+    let dec = codecs.zstd_decoder(dst.len());
+    dec.set_max_window_size(zstd_window_cap(dst.len()) as u64);
+    let mut cursor = src;
+    dec.reset(&mut cursor)
+        .map_err(|_| "invalid zstd frame header")?;
     let mut total = 0usize;
-    while total < dst.len() {
-        let n = dec
-            .read(&mut dst[total..])
-            .map_err(|_| "corrupt zstd frame")?;
-        if n == 0 {
-            return Ok(total);
+    loop {
+        if !dec.is_finished() {
+            dec.decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBlocks(1))
+                .map_err(|_| "corrupt zstd frame")?;
         }
-        total += n;
+        while dec.can_collect() > 0 {
+            if total == dst.len() {
+                return Err("frame decodes to more bytes than expected");
+            }
+            let n = dec
+                .read(&mut dst[total..])
+                .map_err(|_| "corrupt zstd frame")?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        if dec.is_finished() && dec.can_collect() == 0 {
+            break;
+        }
     }
-    let mut extra = [0u8; 1];
-    if dec.read(&mut extra).map_err(|_| "corrupt zstd frame")? > 0 {
-        return Err("frame decodes to more bytes than expected");
-    }
-    if !dec.get_ref().is_empty() {
+    if !cursor.is_empty() {
         return Err("trailing bytes after zstd frame");
     }
-    let frame = dec.into_frame_decoder();
-    if let Some(stored) = frame.get_checksum_from_data()
-        && frame.get_calculated_checksum() != Some(stored)
+    if let Some(stored) = dec.get_checksum_from_data()
+        && dec.get_calculated_checksum() != Some(stored)
     {
         return Err("zstd content checksum mismatch");
     }
@@ -1241,29 +1527,62 @@ fn check_zstd_frame_header(src: &[u8], expected: usize) -> Result<(), &'static s
     Ok(())
 }
 
+/// Write a repeating 8-byte pattern into `out` (exact length).
+#[inline(always)]
+fn blosclz_fill_pat8(out: &mut [u8], pat8: u64) {
+    let p = pat8.to_ne_bytes();
+    let (chunks32, rem) = out.as_chunks_mut::<32>();
+    for c in chunks32 {
+        c[0..8].copy_from_slice(&p);
+        c[8..16].copy_from_slice(&p);
+        c[16..24].copy_from_slice(&p);
+        c[24..32].copy_from_slice(&p);
+    }
+    let (chunks8, rem8) = rem.as_chunks_mut::<8>();
+    for c in chunks8 {
+        *c = p;
+    }
+    for (d, &s) in rem8.iter_mut().zip(p.iter()) {
+        *d = s;
+    }
+}
+
 /// Pure-Rust bounds-checked BloscLZ decoder (Blosc1 format).
 /// Returns the number of bytes written, or `None` if the stream is malformed.
 fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
-    let mut ip = 0usize;
-    let mut op = 0usize;
-    let mut first = true;
-    while ip < src.len() {
-        // The top 3 bits of the very first byte in a BloscLZ/FastLZ stream carry the format
-        // level; masking with 31 yields the initial literal run count.
-        let ctrl = if first {
-            first = false;
-            src[ip] & 31
-        } else {
-            src[ip]
-        };
+    let iend = src.len();
+    let oend = dst.len();
+    if iend == 0 {
+        return Some(0);
+    }
+    // The top 3 bits of the very first byte in a BloscLZ/FastLZ stream carry the format
+    // level; masking with 31 yields the initial literal run count (always < 32).
+    let first_lit = (src[0] & 31) as usize + 1;
+    if 1 + first_lit > iend || first_lit > oend {
+        return None;
+    }
+    dst[..first_lit].copy_from_slice(&src[1..1 + first_lit]);
+    let mut ip = 1 + first_lit;
+    let mut op = first_lit;
+
+    while ip < iend {
+        let ctrl = src[ip];
         ip += 1;
         if ctrl < 32 {
-            // Literal run: (ctrl + 1) bytes
+            // Literal run: (ctrl + 1) bytes (1..=32)
             let lit_len = (ctrl as usize) + 1;
-            if ip + lit_len > src.len() {
-                return None;
+            if ip + 32 <= iend && op + 32 <= oend {
+                if lit_len <= 16 {
+                    dst[op..op + 16].copy_from_slice(&src[ip..ip + 16]);
+                } else {
+                    dst[op..op + 16].copy_from_slice(&src[ip..ip + 16]);
+                    dst[op + 16..op + 32].copy_from_slice(&src[ip + 16..ip + 32]);
+                }
+                ip += lit_len;
+                op += lit_len;
+                continue;
             }
-            if lit_len > dst.len() - op {
+            if ip + lit_len > iend || lit_len > oend - op {
                 return None;
             }
             dst[op..op + lit_len].copy_from_slice(&src[ip..ip + lit_len]);
@@ -1275,7 +1594,7 @@ fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
             let mut ofs = ((ctrl & 31) as usize) << 8;
             if match_len == 7 {
                 loop {
-                    if ip >= src.len() {
+                    if ip >= iend {
                         return None;
                     }
                     let code = src[ip] as usize;
@@ -1287,7 +1606,7 @@ fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
                 }
             }
             let match_len = match_len.saturating_add(2);
-            if ip >= src.len() {
+            if ip >= iend {
                 return None;
             }
             let ofs_lo = src[ip] as usize;
@@ -1295,7 +1614,7 @@ fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
             ofs += ofs_lo;
             // BloscLZ extended 16-bit big-endian offset when low 13 bits are all ones (0x1FFF).
             if ofs == 0x1FFF {
-                if ip + 2 > src.len() {
+                if ip + 2 > iend {
                     return None;
                 }
                 ofs += ((src[ip] as usize) << 8) | (src[ip + 1] as usize);
@@ -1306,20 +1625,104 @@ fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
                 // Invalid match distance: before the start of the output.
                 return None;
             }
-            if match_len > dst.len() - op {
+            if match_len > oend - op {
                 return None;
             }
+
+            // Fast inline path for common short matches with >= 16 bytes of output slack.
+            if match_len <= 16 && op + 16 <= oend {
+                if dist >= 16 {
+                    let (left, right) = dst.split_at_mut(op);
+                    let src_pos = op - dist;
+                    right[..16].copy_from_slice(&left[src_pos..src_pos + 16]);
+                    op += match_len;
+                    continue;
+                }
+                if dist == 1 {
+                    let p8 = u64::from(dst[op - 1]).wrapping_mul(0x0101_0101_0101_0101);
+                    let p = p8.to_ne_bytes();
+                    dst[op..op + 8].copy_from_slice(&p);
+                    dst[op + 8..op + 16].copy_from_slice(&p);
+                    op += match_len;
+                    continue;
+                }
+                if dist == 2 {
+                    let p2 = u64::from(u16::from_ne_bytes([dst[op - 2], dst[op - 1]]));
+                    let p8 = p2.wrapping_mul(0x0001_0001_0001_0001);
+                    let p = p8.to_ne_bytes();
+                    dst[op..op + 8].copy_from_slice(&p);
+                    dst[op + 8..op + 16].copy_from_slice(&p);
+                    op += match_len;
+                    continue;
+                }
+                if dist == 4 {
+                    let p4 = u64::from(u32::from_ne_bytes([
+                        dst[op - 4],
+                        dst[op - 3],
+                        dst[op - 2],
+                        dst[op - 1],
+                    ]));
+                    let p8 = p4 | (p4 << 32);
+                    let p = p8.to_ne_bytes();
+                    dst[op..op + 8].copy_from_slice(&p);
+                    dst[op + 8..op + 16].copy_from_slice(&p);
+                    op += match_len;
+                    continue;
+                }
+                if dist >= 8 {
+                    let (left, right) = dst.split_at_mut(op);
+                    let src_pos = op - dist;
+                    right[..8].copy_from_slice(&left[src_pos..src_pos + 8]);
+                    if match_len > 8 {
+                        let (left, right) = dst.split_at_mut(op + 8);
+                        right[..8].copy_from_slice(&left[src_pos + 8..src_pos + 16]);
+                    }
+                    op += match_len;
+                    continue;
+                }
+            }
+
             if dist >= match_len {
-                dst.copy_within(op - dist..op - dist + match_len, op);
+                let (left, right) = dst.split_at_mut(op);
+                let src_pos = op - dist;
+                right[..match_len].copy_from_slice(&left[src_pos..src_pos + match_len]);
             } else if dist == 1 {
                 let b = dst[op - 1];
                 dst[op..op + match_len].fill(b);
+            } else if dist == 2 {
+                let p2 = u64::from(u16::from_ne_bytes([dst[op - 2], dst[op - 1]]));
+                blosclz_fill_pat8(
+                    &mut dst[op..op + match_len],
+                    p2.wrapping_mul(0x0001_0001_0001_0001),
+                );
+            } else if dist == 4 {
+                let p4 = u64::from(u32::from_ne_bytes([
+                    dst[op - 4],
+                    dst[op - 3],
+                    dst[op - 2],
+                    dst[op - 1],
+                ]));
+                blosclz_fill_pat8(&mut dst[op..op + match_len], p4 | (p4 << 32));
+            } else if dist == 8 {
+                let p8 = u64::from_ne_bytes([
+                    dst[op - 8],
+                    dst[op - 7],
+                    dst[op - 6],
+                    dst[op - 5],
+                    dst[op - 4],
+                    dst[op - 3],
+                    dst[op - 2],
+                    dst[op - 1],
+                ]);
+                blosclz_fill_pat8(&mut dst[op..op + match_len], p8);
             } else {
-                dst.copy_within(op - dist..op, op);
+                let (left, right) = dst.split_at_mut(op);
+                right[..dist].copy_from_slice(&left[op - dist..op]);
                 let mut copied = dist;
                 while copied < match_len {
                     let take = copied.min(match_len - copied);
-                    dst.copy_within(op..op + take, op + copied);
+                    let (left, right) = dst.split_at_mut(op + copied);
+                    right[..take].copy_from_slice(&left[op..op + take]);
                     copied += take;
                 }
             }

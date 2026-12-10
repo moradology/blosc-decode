@@ -1,6 +1,6 @@
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![allow(clippy::chunks_exact_to_as_chunks)] // plain chunk iteration is clearer than `as_chunks` here
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)] // plain chunk iteration is clearer than `as_chunks` here
 //! Pure-Rust, `unsafe`-free decoder for Blosc 1.x containers (as written by c-blosc,
 //! `numcodecs.Blosc`, Zarr v2 and Zarr v3 `blosc` codecs).
 //!
@@ -23,7 +23,9 @@
 //!
 //! # Entry points
 //!
-//! * [`decompress`], [`decompress_with`] and [`decompress_into`] decode a whole buffer.
+//! * [`decompress`], [`decompress_with`], [`decompress_into`], [`decompress_into_scratch`] and
+//!   [`decompress_into_with`] decode a whole buffer (the latter two reuse a [`Scratch`] across
+//!   calls to avoid steady-state allocations).
 //! * [`Header::parse`] inspects the 16-byte header without decoding anything.
 //! * [`Chunk`] decodes block by block, from the whole chunk ([`Chunk::open`]) or from a
 //!   prefix of it ([`Chunk::open_prefix`]).
@@ -51,7 +53,7 @@ pub mod shuffle;
 
 pub use blosc::{
     Chunk, Compressor, DecodeLimits, Encoding, Filter, Header, PrefixOpen, Scratch, decompress,
-    decompress_into, decompress_with,
+    decompress_into, decompress_into_scratch, decompress_into_with, decompress_with,
 };
 pub use error::{Error, HeaderError, Unsupported};
 

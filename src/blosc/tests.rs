@@ -342,7 +342,10 @@ fn working_estimate_bounds_actual_allocations_and_legacy_limit_admits_fixtures()
                 .unwrap();
         }
         assert_eq!(out, raw, "{name}");
-        assert!(scratch.allocated_bytes() <= dec.max_block_len(), "{name}");
+        assert!(
+            scratch.block_scratch.capacity() <= dec.max_block_len(),
+            "{name}"
+        );
         assert!(out.len() + scratch.allocated_bytes() <= estimate, "{name}");
         assert_eq!(
             decompress_with(
@@ -945,9 +948,250 @@ fn zstd_trailing_bytes_and_second_frame_are_rejected() {
 fn zlib_trailing_bytes_are_rejected() {
     let stream = [120u8, 156, 99, 101, 165, 12, 0, 0, 40, 224, 1, 65];
     let mut out = [0u8; 64];
-    assert_eq!(inflate_zlib_into(&stream, &mut out), Some(64));
+    let mut codecs = CodecScratch::default();
+    assert_eq!(inflate_zlib_into(&stream, &mut out, &mut codecs), Some(64));
     assert_eq!(out, [5u8; 64]);
     let mut padded = stream.to_vec();
     padded.push(0);
-    assert_eq!(inflate_zlib_into(&padded, &mut out), None);
+    assert_eq!(inflate_zlib_into(&padded, &mut out, &mut codecs), None);
+}
+
+#[test]
+fn decompress_into_scratch_and_with_enforce_limits_and_reuse() {
+    let mut stored = vec![2u8, 1, BLOSC_MEMCPYED, 1];
+    for v in [6u32, 6, 22] {
+        stored.extend_from_slice(&v.to_le_bytes());
+    }
+    stored.extend_from_slice(b"abcdef");
+
+    let mut scratch = Scratch::new();
+    assert_eq!(scratch.allocated_bytes(), 0);
+    let mut out = [0u8; 8];
+    assert_eq!(
+        decompress_into_scratch(&stored, &mut out, &mut scratch),
+        Ok(6)
+    );
+    assert_eq!(&out[..6], b"abcdef");
+    assert_eq!(scratch.allocated_bytes(), 0);
+
+    // `decompress_into_scratch` derives decoded limit from `dst.len()`.
+    assert_eq!(
+        decompress_into_scratch(&stored, &mut out[..5], &mut scratch),
+        Err(Error::DecodedLimitExceeded {
+            declared: 6,
+            limit: 5,
+        })
+    );
+
+    // `decompress_into_with` enforces explicit limits before `dst.len()`.
+    assert_eq!(
+        decompress_into_with(
+            &stored,
+            &mut out,
+            DecodeLimits::new(6).with_max_working_bytes(4),
+            &mut scratch
+        ),
+        Err(Error::WorkingLimitExceeded {
+            required: 6,
+            limit: 4,
+        })
+    );
+    assert_eq!(
+        decompress_into_with(&stored, &mut out[..5], DecodeLimits::new(16), &mut scratch),
+        Err(Error::OutputTooSmall { needed: 6, got: 5 })
+    );
+    assert_eq!(
+        decompress_into_with(&stored, &mut out, DecodeLimits::new(16), &mut scratch),
+        Ok(6)
+    );
+
+    // Clone and Debug impls work cleanly.
+    let cloned = scratch.clone();
+    assert_eq!(cloned.allocated_bytes(), 0);
+    let dbg = alloc::format!("{scratch:?}");
+    assert!(dbg.contains("Scratch"));
+}
+
+#[test]
+fn split_all_zero_and_all_verbatim_skip_block_scratch_allocation() {
+    // 1) Split shuffle block (typesize=4, 512 bytes = 128 elements) with all ZeroRun streams.
+    let (typesize, bsize) = (4usize, 512usize);
+    let bstart = 16 + 4;
+    let cbytes = bstart + 4 * 4; // 4 stream headers, each ct=0
+    let mut zero_buf = vec![2u8, 1, BLOSC_DOSHUFFLE | (COMP_LZ4 << 5), typesize as u8];
+    for v in [bsize as u32, bsize as u32, cbytes as u32, bstart as u32] {
+        zero_buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for _ in 0..4 {
+        zero_buf.extend_from_slice(&0i32.to_le_bytes());
+    }
+    let mut out = vec![0xFFu8; bsize];
+    let mut scratch = Scratch::new();
+    assert_eq!(
+        decompress_into_scratch(&zero_buf, &mut out, &mut scratch),
+        Ok(bsize)
+    );
+    assert!(out.iter().all(|&b| b == 0));
+    assert_eq!(
+        scratch.allocated_bytes(),
+        0,
+        "all-zero split block must not allocate block_scratch"
+    );
+
+    // 2) Split bitshuffle block (typesize=4, 512 bytes = 128 elements) with all Verbatim streams.
+    let mut raw = vec![0u8; bsize];
+    for (i, b) in raw.iter_mut().enumerate() {
+        *b = (i.wrapping_mul(37) ^ (i >> 3)) as u8;
+    }
+    let bstart = 16 + 4;
+    let cbytes = bstart + 4 * (4 + 128);
+    let mut verb_buf = vec![2u8, 1, BLOSC_DOSHUFFLE | (COMP_LZ4 << 5), typesize as u8];
+    for v in [bsize as u32, bsize as u32, cbytes as u32, bstart as u32] {
+        verb_buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for plane in raw.chunks_exact(128) {
+        verb_buf.extend_from_slice(&128i32.to_le_bytes());
+        verb_buf.extend_from_slice(plane);
+    }
+    let mut expected = vec![0u8; bsize];
+    unshuffle_into(&raw, &mut expected, typesize);
+    let mut scratch = Scratch::new();
+    assert_eq!(
+        decompress_into_scratch(&verb_buf, &mut out, &mut scratch),
+        Ok(bsize)
+    );
+    assert_eq!(out, expected);
+    assert_eq!(
+        scratch.allocated_bytes(),
+        0,
+        "all-verbatim split block must not allocate block_scratch"
+    );
+}
+
+#[cfg(all(feature = "zlib", feature = "zstd"))]
+#[test]
+fn scratch_recovers_cleanly_after_codec_errors_and_cross_codec_reuse() {
+    let mut scratch = Scratch::new();
+    let mut out = [0u8; 64];
+
+    // Hostile zstd huge-window header must fail BEFORE allocating the cached zstd decoder.
+    let mut huge_window = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 17 << 3];
+    huge_window.extend_from_slice(&[0x03, 0x02, 0, 9]);
+    assert!(matches!(
+        decompress_into_scratch(&zstd_chunk(&huge_window, 64, 1, 0), &mut out, &mut scratch),
+        Err(Error::Codec {
+            compressor: Compressor::Zstd,
+            block: 0
+        })
+    ));
+    assert_eq!(
+        scratch.allocated_bytes(),
+        0,
+        "rejected zstd header must not allocate cached FrameDecoder"
+    );
+
+    // Bad zstd checksum -> then valid zstd checksum -> then trailing bytes -> then valid frame.
+    let bad_cksum = zstd_chunk(&zstd_rle_64_checksummed([0, 0, 0, 0]), 64, 1, 0);
+    let good_cksum = zstd_chunk(&zstd_rle_64_checksummed([0x95, 0x92, 0xe5, 0x39]), 64, 1, 0);
+    let mut trailing = zstd_rle_64(11).to_vec();
+    trailing.push(0xFF);
+    let trailing_chunk = zstd_chunk(&trailing, 64, 1, 0);
+    let good_plain = zstd_chunk(&zstd_rle_64(13), 64, 1, 0);
+
+    assert!(decompress_into_scratch(&bad_cksum, &mut out, &mut scratch).is_err());
+    assert_eq!(
+        decompress_into_scratch(&good_cksum, &mut out, &mut scratch),
+        Ok(64)
+    );
+    assert_eq!(out, [7u8; 64]);
+    assert!(decompress_into_scratch(&trailing_chunk, &mut out, &mut scratch).is_err());
+    assert_eq!(
+        decompress_into_scratch(&good_plain, &mut out, &mut scratch),
+        Ok(64)
+    );
+    assert_eq!(out, [13u8; 64]);
+
+    // Reuse the SAME scratch for corrupt zlib, then valid zlib, then zstd again.
+    let good_zlib_stream = [120u8, 156, 99, 101, 165, 12, 0, 0, 40, 224, 1, 65];
+    let make_zlib_chunk = |stream: &[u8]| {
+        let bstart = Header::LEN as u32 + 4;
+        let slen = stream.len() as u32;
+        let cbytes = bstart + 4 + slen;
+        let mut buf = vec![2u8, 1, BLOSC_NON_SPLIT | (COMP_ZLIB << 5), 1];
+        for v in [64u32, 64, cbytes, bstart, slen] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.extend_from_slice(stream);
+        buf
+    };
+    let mut corrupt_zlib = good_zlib_stream.to_vec();
+    corrupt_zlib[3] ^= 0xFF;
+    assert!(
+        decompress_into_scratch(&make_zlib_chunk(&corrupt_zlib), &mut out, &mut scratch).is_err()
+    );
+    assert_eq!(
+        decompress_into_scratch(&make_zlib_chunk(&good_zlib_stream), &mut out, &mut scratch),
+        Ok(64)
+    );
+    assert_eq!(out, [5u8; 64]);
+    assert_eq!(
+        decompress_into_scratch(&good_cksum, &mut out, &mut scratch),
+        Ok(64)
+    );
+    assert_eq!(out, [7u8; 64]);
+    assert!(scratch.allocated_bytes() > ZLIB_WORKSPACE_BYTES);
+}
+
+#[test]
+fn blosclz_small_offsets_and_edge_cases() {
+    // Empty input -> 0 bytes.
+    assert_eq!(decompress_blosclz(&[], &mut []), Some(0));
+
+    // Exercise dist = 1, 2, 3, 4, 8 (both short <= 16 and long > 16 matches) and non-overlapping.
+    for dist in [1usize, 2, 3, 4, 5, 8, 16, 20] {
+        for match_len in [3usize, 8, 16, 40] {
+            let mut src = Vec::new();
+            // Initial literal run of `dist` bytes (ctrl = dist - 1).
+            src.push((dist - 1) as u8);
+            for i in 0..dist {
+                src.push(0x30 + i as u8);
+            }
+            // Match token: length = match_len - 2, offset = dist - 1.
+            let rem_len = match_len - 2;
+            let ofs = dist - 1;
+            if rem_len < 7 {
+                src.push(((rem_len as u8) << 5) | ((ofs >> 8) as u8));
+            } else {
+                src.push((7u8 << 5) | ((ofs >> 8) as u8));
+                let mut extra = rem_len - 7;
+                while extra >= 255 {
+                    src.push(255);
+                    extra -= 255;
+                }
+                src.push(extra as u8);
+            }
+            src.push((ofs & 0xFF) as u8);
+            // Trailing literal run of 20 bytes to exercise both slack and tail paths.
+            src.push(19);
+            src.extend_from_slice(&[0xEE; 20]);
+
+            let mut expected = Vec::with_capacity(dist + match_len + 20);
+            for i in 0..dist {
+                expected.push(0x30 + i as u8);
+            }
+            for _ in 0..match_len {
+                let b = expected[expected.len() - dist];
+                expected.push(b);
+            }
+            expected.extend_from_slice(&[0xEE; 20]);
+
+            let mut out = vec![0u8; expected.len()];
+            assert_eq!(
+                decompress_blosclz(&src, &mut out),
+                Some(expected.len()),
+                "dist={dist} match_len={match_len}"
+            );
+            assert_eq!(out, expected, "dist={dist} match_len={match_len}");
+        }
+    }
 }
