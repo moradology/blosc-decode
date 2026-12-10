@@ -5,7 +5,6 @@
 //! `zlib`) or `zstd` (`ruzstd`, feature `zstd`), and applies the header's `shuffle` or
 //! `bitshuffle` inverse filter.
 
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Range;
