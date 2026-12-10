@@ -16,12 +16,12 @@ FIXTURES = FUZZ.parent / "tests" / "fixtures"
 FRAME_PARAMS_LEN = 18
 
 
-def lz4_streams(frame: bytes):
+def subcodec_streams(frame: bytes, codec_id: int):
     if len(frame) < 16:
         return
     _ver, _verlz, flags, typesize = frame[:4]
     nbytes, blocksize, cbytes = struct.unpack_from("<III", frame, 4)
-    if flags & 0x02 or flags >> 5 != 1 or nbytes == 0 or blocksize == 0:
+    if flags & 0x02 or flags >> 5 != codec_id or nbytes == 0 or blocksize == 0:
         return
     nblocks = -(-nbytes // blocksize)
     for j in range(nblocks):
@@ -49,17 +49,28 @@ def main() -> int:
         return 1
     prefix_dir = FUZZ / "corpus" / "frame_prefix"
     lz4_dir = FUZZ / "corpus" / "raw_lz4"
+    zstd_dir = FUZZ / "corpus" / "zstd_diff"
     prefix_dir.mkdir(parents=True, exist_ok=True)
     lz4_dir.mkdir(parents=True, exist_ok=True)
+    zstd_dir.mkdir(parents=True, exist_ok=True)
     n_lz4 = 0
+    n_zstd = 0
     for path in frames:
         frame = path.read_bytes()
         name = f"{path.parent.name}__{path.stem}"
         (prefix_dir / name).write_bytes(bytes(FRAME_PARAMS_LEN) + frame)
-        for k, (capacity, payload) in enumerate(lz4_streams(frame)):
+        for k, (capacity, payload) in enumerate(subcodec_streams(frame, 1)):
             (lz4_dir / f"{name}__{k}").write_bytes(struct.pack("<I", capacity) + payload)
             n_lz4 += 1
-    print(f"{len(frames)} frame_prefix seeds, {n_lz4} raw_lz4 seeds")
+        for k, (capacity, payload) in enumerate(subcodec_streams(frame, 5)):
+            (zstd_dir / f"{name}__{k}_m0").write_bytes(
+                struct.pack("<IBB", capacity, 10, 0) + payload
+            )
+            (zstd_dir / f"{name}__{k}_m1").write_bytes(
+                struct.pack("<IBB", capacity, 10, 1) + payload
+            )
+            n_zstd += 2
+    print(f"{len(frames)} frame_prefix seeds, {n_lz4} raw_lz4 seeds, {n_zstd} zstd_diff seeds")
     return 0
 
 

@@ -105,3 +105,6 @@ jobs:
       - name: raw_lz4 (60 s)
         working-directory: fuzz
         run: cargo fuzz run raw_lz4 corpus/raw_lz4 -- -max_total_time=60
+      - name: zstd_diff (60 s)
+        working-directory: fuzz
+        run: cargo fuzz run zstd_diff corpus/zstd_diff -- -max_total_time=60 -rss_limit_mb=2048

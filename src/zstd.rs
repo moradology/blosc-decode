@@ -1882,13 +1882,7 @@ fn parse_sequences_header(src: &[u8], tables: &mut SeqTables) -> Result<(usize, 
         return Err(Error::Malformed);
     };
     let (num_seq, mut pos) = match b0 {
-        0 => {
-            // No sequences: the block must end here.
-            if src.len() != 1 {
-                return Err(Error::Malformed);
-            }
-            return Ok((0, 1));
-        }
+        0 => (0, 1),
         1..=127 => (usize::from(b0), 1),
         128..=254 => {
             let Some(&b1) = src.get(1) else {
@@ -1903,6 +1897,13 @@ fn parse_sequences_header(src: &[u8], tables: &mut SeqTables) -> Result<(usize, 
             (usize::from(u16::from_le_bytes([b1, b2])) + 0x7F00, 3)
         }
     };
+    if num_seq == 0 {
+        // No sequences (1-byte `0x00` or 2-byte `0x80 0x00`): the block must end here.
+        if src.len() != pos {
+            return Err(Error::Malformed);
+        }
+        return Ok((0, pos));
+    }
 
     let Some(&modes) = src.get(pos) else {
         return Err(Error::Malformed);

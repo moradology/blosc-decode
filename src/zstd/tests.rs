@@ -1179,3 +1179,34 @@ fn readme_zstd_example_matches_module_doctest() {
         );
     }
 }
+
+#[test]
+fn two_byte_zero_sequence_count_rejects_trailing_bytes() {
+    // RFC 8878 Section 3.1.1.3.2.1: Number_of_Sequences == 0 can be encoded in 1 byte (`0x00`)
+    // or 2 bytes (`0x80 0x00`), and in both cases the compressed block must end immediately.
+    let mut valid_block = Vec::new();
+    // RLE literals (16 × 'a', 2 bytes) + 2-byte zero sequence count (`0x80, 0x00`) = 4-byte block.
+    valid_block.extend_from_slice(&[(16u8 << 3) | 1, b'a', 0x80, 0x00]);
+    let mut blocks = Vec::new();
+    push_block_header(&mut blocks, true, 2, valid_block.len());
+    blocks.extend_from_slice(&valid_block);
+    let valid_frame = make_frame(16, None, &blocks);
+    let mut out = [0u8; 16];
+    assert_eq!(
+        decompress_into(&valid_frame, &mut out, 1 << 20, &mut ZstdScratch::new()),
+        Ok(16)
+    );
+    assert_eq!(out, [b'a'; 16]);
+
+    // Trailing bytes after `0x80 0x00` (such as a spurious modes byte + junk) must be rejected.
+    let mut bad_block = valid_block;
+    bad_block.extend_from_slice(&[0x00, 0x4d, 0x2a]);
+    let mut bad_blocks = Vec::new();
+    push_block_header(&mut bad_blocks, true, 2, bad_block.len());
+    bad_blocks.extend_from_slice(&bad_block);
+    let bad_frame = make_frame(16, None, &bad_blocks);
+    assert_eq!(
+        decompress_into(&bad_frame, &mut out, 1 << 20, &mut ZstdScratch::new()),
+        Err(Error::Malformed)
+    );
+}
