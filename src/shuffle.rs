@@ -7,8 +7,17 @@ use alloc::vec::Vec;
 
 use crate::Error;
 
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod simd;
+
 /// Interleave two byte planes into `dst[..count * 2]`.
 pub(crate) fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if simd::has_avx2() {
+        // SAFETY: `simd::has_avx2()` verified AVX2 support on this CPU.
+        unsafe { simd::unshuffle_planes_2_avx2(p0, p1, dst) };
+        return;
+    }
     let count = p0.len().min(p1.len()).min(dst.len() / 2);
     for (i, out) in dst[..count * 2].chunks_exact_mut(2).enumerate() {
         out[0] = p0[i];
@@ -16,15 +25,89 @@ pub(crate) fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Interleave four byte planes into `dst[..count * 4]`.
+/// Interleave two fixed-size byte tiles into a `u16` tile (LE byte order).
+#[inline(always)]
+fn pair_u8_to_u16<const T: usize>(p0: &[u8; T], p1: &[u8; T], out: &mut [u16; T]) {
+    for i in 0..T {
+        out[i] = u16::from_le_bytes([p0[i], p1[i]]);
+    }
+}
+
+/// Interleave two fixed-size `u16` tiles into a `u32` tile (LE byte order).
+#[inline(always)]
+fn pair_u16_to_u32<const T: usize>(lo: &[u16; T], hi: &[u16; T], out: &mut [u32; T]) {
+    for i in 0..T {
+        out[i] = u32::from(lo[i]) | (u32::from(hi[i]) << 16);
+    }
+}
+
+/// Interleave two fixed-size `u32` tiles into a `u64` tile (LE byte order).
+#[inline(always)]
+fn pair_u32_to_u64<const T: usize>(lo: &[u32; T], hi: &[u32; T], out: &mut [u64; T]) {
+    for i in 0..T {
+        out[i] = u64::from(lo[i]) | (u64::from(hi[i]) << 32);
+    }
+}
+
+/// Interleave four fixed-size byte tiles into a `u32` tile.
+#[inline(always)]
+fn pack_4_tile<const T: usize>(
+    p0: &[u8; T],
+    p1: &[u8; T],
+    p2: &[u8; T],
+    p3: &[u8; T],
+    out: &mut [u32; T],
+) {
+    let mut lo = [0u16; T];
+    let mut hi = [0u16; T];
+    pair_u8_to_u16(p0, p1, &mut lo);
+    pair_u8_to_u16(p2, p3, &mut hi);
+    pair_u16_to_u32(&lo, &hi, out);
+}
+
+/// Interleave eight fixed-size byte tiles into a `u64` tile.
+#[inline(always)]
+fn pack_8_tile<const T: usize>(planes: [&[u8; T]; 8], out: &mut [u64; T]) {
+    let mut lo = [0u32; T];
+    let mut hi = [0u32; T];
+    pack_4_tile(planes[0], planes[1], planes[2], planes[3], &mut lo);
+    pack_4_tile(planes[4], planes[5], planes[6], planes[7], &mut hi);
+    pair_u32_to_u64(&lo, &hi, out);
+}
+
+/// Interleave four byte planes into `dst[..count * 4]` using two-stage 2-way interleaves
+/// over L1-resident stack tiles so LLVM auto-vectorizes cleanly on SSE2, AVX2, NEON, and WASM.
 pub(crate) fn unshuffle_planes_4(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], dst: &mut [u8]) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if simd::has_avx2() {
+        // SAFETY: `simd::has_avx2()` verified AVX2 support on this CPU.
+        unsafe { simd::unshuffle_planes_4_avx2(p0, p1, p2, p3, dst) };
+        return;
+    }
+    const T: usize = 64;
     let count = p0
         .len()
         .min(p1.len())
         .min(p2.len())
         .min(p3.len())
         .min(dst.len() / 4);
-    for (i, out) in dst[..count * 4].chunks_exact_mut(4).enumerate() {
+    let c0 = p0[..count].as_chunks::<T>().0;
+    let c1 = p1[..count].as_chunks::<T>().0;
+    let c2 = p2[..count].as_chunks::<T>().0;
+    let c3 = p3[..count].as_chunks::<T>().0;
+    let (dst_tiles, dst_rem) = dst[..count * 4].as_chunks_mut::<{ T * 4 }>();
+    let mut words = [0u32; T];
+
+    for (idx, out_tile) in dst_tiles.iter_mut().enumerate() {
+        pack_4_tile(&c0[idx], &c1[idx], &c2[idx], &c3[idx], &mut words);
+        for (slot, &w) in out_tile.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
+            *slot = w.to_le_bytes();
+        }
+    }
+
+    let done = dst_tiles.len() * T;
+    for (j, out) in dst_rem.chunks_exact_mut(4).enumerate() {
+        let i = done + j;
         out[0] = p0[i];
         out[1] = p1[i];
         out[2] = p2[i];
@@ -32,63 +115,71 @@ pub(crate) fn unshuffle_planes_4(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], dst
     }
 }
 
-/// Interleave eight byte planes into `dst[..count * 8]`.
+/// Interleave eight byte planes into `dst[..count * 8]` via 4+4 plane pairing over L1 tiles.
 pub(crate) fn unshuffle_planes_8(planes: [&[u8]; 8], dst: &mut [u8]) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if simd::has_avx2() {
+        // SAFETY: `simd::has_avx2()` verified AVX2 support on this CPU.
+        unsafe { simd::unshuffle_planes_8_avx2(planes, dst) };
+        return;
+    }
+    const T: usize = 64;
     let count = planes
         .iter()
         .map(|p| p.len())
         .fold(dst.len() / 8, usize::min);
-    for (i, out) in dst[..count * 8].chunks_exact_mut(8).enumerate() {
+    let chunks: [&[[u8; T]]; 8] = core::array::from_fn(|b| planes[b][..count].as_chunks::<T>().0);
+    let (dst_tiles, dst_rem) = dst[..count * 8].as_chunks_mut::<{ T * 8 }>();
+    let mut words = [0u64; T];
+
+    for (idx, out_tile) in dst_tiles.iter_mut().enumerate() {
+        pack_8_tile(core::array::from_fn(|b| &chunks[b][idx]), &mut words);
+        for (slot, &w) in out_tile.as_chunks_mut::<8>().0.iter_mut().zip(words.iter()) {
+            *slot = w.to_le_bytes();
+        }
+    }
+
+    let done = dst_tiles.len() * T;
+    for (j, out) in dst_rem.chunks_exact_mut(8).enumerate() {
+        let i = done + j;
         for b in 0..8 {
             out[b] = planes[b][i];
         }
     }
 }
 
-/// Interleave sixteen byte planes into `dst[..count * 16]` using 4-stream-at-a-time blocking.
+/// Interleave 16 byte planes into `dst[..count * 16]` via 8+8 plane pairing over L1 tiles.
 pub(crate) fn unshuffle_planes_16(planes: [&[u8]; 16], dst: &mut [u8]) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if simd::has_avx2() {
+        // SAFETY: `simd::has_avx2()` verified AVX2 support on this CPU.
+        unsafe { simd::unshuffle_planes_16_avx2(planes, dst) };
+        return;
+    }
+    const T: usize = 64;
     let count = planes
         .iter()
         .map(|p| p.len())
         .fold(dst.len() / 16, usize::min);
-    let chunks: [&[[u8; 16]]; 16] =
-        core::array::from_fn(|b| planes[b][..count].as_chunks::<16>().0);
-    let (dst_blocks, dst_rem) = dst[..count * 16].as_chunks_mut::<256>();
+    let chunks: [&[[u8; T]]; 16] = core::array::from_fn(|b| planes[b][..count].as_chunks::<T>().0);
+    let (dst_tiles, dst_rem) = dst[..count * 16].as_chunks_mut::<{ T * 16 }>();
+    let mut lo = [0u64; T];
+    let mut hi = [0u64; T];
 
-    for (blk_idx, out_blk) in dst_blocks.iter_mut().enumerate() {
-        let q0 = pack_4_planes_16(
-            &chunks[0][blk_idx],
-            &chunks[1][blk_idx],
-            &chunks[2][blk_idx],
-            &chunks[3][blk_idx],
-        );
-        let q1 = pack_4_planes_16(
-            &chunks[4][blk_idx],
-            &chunks[5][blk_idx],
-            &chunks[6][blk_idx],
-            &chunks[7][blk_idx],
-        );
-        let q2 = pack_4_planes_16(
-            &chunks[8][blk_idx],
-            &chunks[9][blk_idx],
-            &chunks[10][blk_idx],
-            &chunks[11][blk_idx],
-        );
-        let q3 = pack_4_planes_16(
-            &chunks[12][blk_idx],
-            &chunks[13][blk_idx],
-            &chunks[14][blk_idx],
-            &chunks[15][blk_idx],
-        );
-        for (i, slot) in out_blk.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            let w0 = u64::from(q0[i]) | (u64::from(q1[i]) << 32);
-            let w1 = u64::from(q2[i]) | (u64::from(q3[i]) << 32);
-            slot[0..8].copy_from_slice(&w0.to_le_bytes());
-            slot[8..16].copy_from_slice(&w1.to_le_bytes());
+    for (idx, out_tile) in dst_tiles.iter_mut().enumerate() {
+        pack_8_tile(core::array::from_fn(|b| &chunks[b][idx]), &mut lo);
+        pack_8_tile(core::array::from_fn(|b| &chunks[b + 8][idx]), &mut hi);
+        for (slot, (&l, &h)) in out_tile
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(lo.iter().zip(hi.iter()))
+        {
+            *slot = (u128::from(l) | (u128::from(h) << 64)).to_le_bytes();
         }
     }
 
-    let done = dst_blocks.len() * 16;
+    let done = dst_tiles.len() * T;
     for (j, out) in dst_rem.chunks_exact_mut(16).enumerate() {
         let i = done + j;
         for b in 0..16 {
@@ -156,11 +247,6 @@ pub(crate) fn unshuffle_into(src: &[u8], dst: &mut [u8], elem_size: usize) {
     }
 }
 
-#[inline(always)]
-fn pack_4_planes_16(p0: &[u8; 16], p1: &[u8; 16], p2: &[u8; 16], p3: &[u8; 16]) -> [u32; 16] {
-    core::array::from_fn(|i| u32::from_le_bytes([p0[i], p1[i], p2[i], p3[i]]))
-}
-
 /// Bit-unshuffle a buffer into a caller-supplied destination buffer (resized to `src.len()`,
 /// reusing its existing allocation without zeroing when `dst.len() >= src.len()`), using `scratch`
 /// for non-standard element widths (`elem_size` not in `{1, 2, 4, 8, 16}`).
@@ -203,6 +289,12 @@ pub(crate) fn unbitshuffle_tiled_planes<const N: usize>(
     dst: &mut [u8],
     n_groups: usize,
 ) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if matches!(N, 2 | 4 | 8 | 16) && simd::has_avx2() {
+        // SAFETY: `simd::has_avx2()` verified AVX2 support on this CPU.
+        unsafe { simd::unbitshuffle_tiled_planes_avx2::<N>(byte_planes, dst, n_groups) };
+        return;
+    }
     let mut tile = [[0u8; 256]; N];
     let all_bit_planes: [[&[u8]; 8]; N] =
         core::array::from_fn(|k| bit_planes(byte_planes[k], n_groups));
@@ -450,6 +542,12 @@ fn transpose_bit_rows32(rows: [&[u8; 32]; 8], dst: &mut [u8; 256]) {
 /// into AVX2/NEON/WASM128 instructions in 100% safe Rust.
 #[inline(never)]
 fn transpose_bit_plane_batch32(planes: &[&[u8]; 8], byte_dst: &mut [u8]) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if simd::has_avx2() {
+        // SAFETY: `simd::has_avx2()` verified AVX2 support on this CPU.
+        unsafe { simd::transpose_bit_plane_avx2(planes, byte_dst) };
+        return;
+    }
     let plane_chunks: [&[[u8; 32]]; 8] = core::array::from_fn(|b| planes[b].as_chunks::<32>().0);
     let (dst_tiles, dst_rem) = byte_dst.as_chunks_mut::<256>();
 

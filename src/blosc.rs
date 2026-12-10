@@ -1562,74 +1562,149 @@ fn check_zstd_frame_header(src: &[u8], expected: usize) -> Result<(), &'static s
     Ok(())
 }
 
-/// Write a repeating 8-byte pattern into `out` (exact length).
-#[inline(always)]
-fn blosclz_fill_pat8(out: &mut [u8], pat8: u64) {
-    let p = pat8.to_ne_bytes();
-    let (chunks32, rem) = out.as_chunks_mut::<32>();
-    for c in chunks32 {
-        c[0..8].copy_from_slice(&p);
-        c[8..16].copy_from_slice(&p);
-        c[16..24].copy_from_slice(&p);
-        c[24..32].copy_from_slice(&p);
-    }
-    let (chunks8, rem8) = rem.as_chunks_mut::<8>();
-    for c in chunks8 {
-        *c = p;
-    }
-    for (d, &s) in rem8.iter_mut().zip(p.iter()) {
-        *d = s;
-    }
-}
-
 /// Pure-Rust bounds-checked BloscLZ decoder (Blosc1 format).
 /// Returns the number of bytes written, or `None` if the stream is malformed.
 fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
-    let iend = src.len();
-    let oend = dst.len();
-    if iend == 0 {
+    const FAST_SRC_SLACK: usize = 36;
+    const FAST_DST_SLACK: usize = 64;
+
+    if src.is_empty() {
         return Some(0);
     }
+
     // The top 3 bits of the very first byte in a BloscLZ/FastLZ stream carry the format
-    // level; masking with 31 yields the initial literal run count (always < 32).
+    // level; masking with 31 yields the initial literal run count (1..=32 bytes).
     let first_lit = (src[0] & 31) as usize + 1;
-    if 1 + first_lit > iend || first_lit > oend {
+    if 1 + first_lit > src.len() || first_lit > dst.len() {
         return None;
     }
     dst[..first_lit].copy_from_slice(&src[1..1 + first_lit]);
     let mut ip = 1 + first_lit;
     let mut op = first_lit;
 
-    while ip < iend {
-        let ctrl = src[ip];
-        ip += 1;
-        if ctrl < 32 {
-            // Literal run: (ctrl + 1) bytes (1..=32)
-            let lit_len = (ctrl as usize) + 1;
-            if ip + 32 <= iend && op + 32 <= oend {
+    // Fastloop: guaranteed >= 36 input bytes and >= 64 output slack bytes at loop entry.
+    if src.len() >= FAST_SRC_SLACK && dst.len() >= FAST_DST_SLACK {
+        let fast_iend = src.len() - FAST_SRC_SLACK;
+        let fast_oend = dst.len() - FAST_DST_SLACK;
+
+        while ip <= fast_iend && op < fast_oend {
+            let ctrl = src[ip] as usize;
+            ip += 1;
+
+            if ctrl < 32 {
+                // Literal run: 1..=32 bytes. Wild 16B or 32B copy avoids dynamic memcpy.
+                let lit_len = ctrl + 1;
                 if lit_len <= 16 {
                     dst[op..op + 16].copy_from_slice(&src[ip..ip + 16]);
                 } else {
-                    dst[op..op + 16].copy_from_slice(&src[ip..ip + 16]);
-                    dst[op + 16..op + 32].copy_from_slice(&src[ip + 16..ip + 32]);
+                    dst[op..op + 32].copy_from_slice(&src[ip..ip + 32]);
                 }
                 ip += lit_len;
                 op += lit_len;
                 continue;
             }
-            if ip + lit_len > iend || lit_len > oend - op {
+
+            let mut match_len = ctrl >> 5;
+            let mut ofs = (ctrl & 31) << 8;
+
+            if match_len != 7 {
+                // Short match: 3..=8 bytes. `ip <= fast_iend + 1` leaves >= 35 input bytes.
+                match_len += 2;
+                ofs += src[ip] as usize;
+                ip += 1;
+                if ofs == 0x1FFF {
+                    ofs += ((src[ip] as usize) << 8) | (src[ip + 1] as usize);
+                    ip += 2;
+                }
+                let dist = ofs + 1;
+                if dist > op {
+                    return None;
+                }
+                if dist >= 8 {
+                    let m = op - dist;
+                    let (left, right) = dst.split_at_mut(op);
+                    right[..8].copy_from_slice(&left[m..m + 8]);
+                } else {
+                    crate::lz4::copy_small_offset::<true>(dst, op, dist, match_len);
+                }
+                op += match_len;
+            } else {
+                // Long match: >= 9 bytes.
+                loop {
+                    if ip >= src.len() {
+                        return None;
+                    }
+                    let code = src[ip] as usize;
+                    ip += 1;
+                    match_len = match_len.saturating_add(code);
+                    if code != 255 {
+                        break;
+                    }
+                    // Fast skip runs of 255 bytes in 8-byte chunks.
+                    while ip + 8 <= src.len() {
+                        let word = u64::from_ne_bytes([
+                            src[ip],
+                            src[ip + 1],
+                            src[ip + 2],
+                            src[ip + 3],
+                            src[ip + 4],
+                            src[ip + 5],
+                            src[ip + 6],
+                            src[ip + 7],
+                        ]);
+                        if word == u64::MAX {
+                            ip += 8;
+                            match_len = match_len.saturating_add(8 * 255);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let match_len = match_len.saturating_add(2);
+                if ip >= src.len() {
+                    return None;
+                }
+                ofs += src[ip] as usize;
+                ip += 1;
+                if ofs == 0x1FFF {
+                    if ip + 2 > src.len() {
+                        return None;
+                    }
+                    ofs += ((src[ip] as usize) << 8) | (src[ip + 1] as usize);
+                    ip += 2;
+                }
+                let dist = ofs + 1;
+                if dist > op || match_len > dst.len() - op {
+                    return None;
+                }
+                if op + match_len <= fast_oend {
+                    crate::lz4::copy_match_fastloop(dst, op, dist, match_len);
+                } else {
+                    crate::lz4::copy_match_general(dst, op, dist, match_len);
+                }
+                op += match_len;
+            }
+        }
+    }
+
+    // Safe tail loop: exact bounds checking for the remaining bytes.
+    while ip < src.len() {
+        let ctrl = src[ip] as usize;
+        ip += 1;
+        if ctrl < 32 {
+            let lit_len = ctrl + 1;
+            if ip + lit_len > src.len() || lit_len > dst.len() - op {
                 return None;
             }
             dst[op..op + lit_len].copy_from_slice(&src[ip..ip + lit_len]);
             ip += lit_len;
             op += lit_len;
         } else {
-            // Match copy
-            let mut match_len = (ctrl >> 5) as usize;
-            let mut ofs = ((ctrl & 31) as usize) << 8;
+            let mut match_len = ctrl >> 5;
+            let mut ofs = (ctrl & 31) << 8;
             if match_len == 7 {
                 loop {
-                    if ip >= iend {
+                    if ip >= src.len() {
                         return None;
                     }
                     let code = src[ip] as usize;
@@ -1641,126 +1716,23 @@ fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
                 }
             }
             let match_len = match_len.saturating_add(2);
-            if ip >= iend {
+            if ip >= src.len() {
                 return None;
             }
-            let ofs_lo = src[ip] as usize;
+            ofs += src[ip] as usize;
             ip += 1;
-            ofs += ofs_lo;
-            // BloscLZ extended 16-bit big-endian offset when low 13 bits are all ones (0x1FFF).
             if ofs == 0x1FFF {
-                if ip + 2 > iend {
+                if ip + 2 > src.len() {
                     return None;
                 }
                 ofs += ((src[ip] as usize) << 8) | (src[ip + 1] as usize);
                 ip += 2;
             }
             let dist = ofs + 1;
-            if dist > op {
-                // Invalid match distance: before the start of the output.
+            if dist > op || match_len > dst.len() - op {
                 return None;
             }
-            if match_len > oend - op {
-                return None;
-            }
-
-            // Fast inline path for common short matches with >= 16 bytes of output slack.
-            if match_len <= 16 && op + 16 <= oend {
-                if dist >= 16 {
-                    let (left, right) = dst.split_at_mut(op);
-                    let src_pos = op - dist;
-                    right[..16].copy_from_slice(&left[src_pos..src_pos + 16]);
-                    op += match_len;
-                    continue;
-                }
-                if dist == 1 {
-                    let p8 = u64::from(dst[op - 1]).wrapping_mul(0x0101_0101_0101_0101);
-                    let p = p8.to_ne_bytes();
-                    dst[op..op + 8].copy_from_slice(&p);
-                    dst[op + 8..op + 16].copy_from_slice(&p);
-                    op += match_len;
-                    continue;
-                }
-                if dist == 2 {
-                    let p2 = u64::from(u16::from_ne_bytes([dst[op - 2], dst[op - 1]]));
-                    let p8 = p2.wrapping_mul(0x0001_0001_0001_0001);
-                    let p = p8.to_ne_bytes();
-                    dst[op..op + 8].copy_from_slice(&p);
-                    dst[op + 8..op + 16].copy_from_slice(&p);
-                    op += match_len;
-                    continue;
-                }
-                if dist == 4 {
-                    let p4 = u64::from(u32::from_ne_bytes([
-                        dst[op - 4],
-                        dst[op - 3],
-                        dst[op - 2],
-                        dst[op - 1],
-                    ]));
-                    let p8 = p4 | (p4 << 32);
-                    let p = p8.to_ne_bytes();
-                    dst[op..op + 8].copy_from_slice(&p);
-                    dst[op + 8..op + 16].copy_from_slice(&p);
-                    op += match_len;
-                    continue;
-                }
-                if dist >= 8 {
-                    let (left, right) = dst.split_at_mut(op);
-                    let src_pos = op - dist;
-                    right[..8].copy_from_slice(&left[src_pos..src_pos + 8]);
-                    if match_len > 8 {
-                        let (left, right) = dst.split_at_mut(op + 8);
-                        right[..8].copy_from_slice(&left[src_pos + 8..src_pos + 16]);
-                    }
-                    op += match_len;
-                    continue;
-                }
-            }
-
-            if dist >= match_len {
-                let (left, right) = dst.split_at_mut(op);
-                let src_pos = op - dist;
-                right[..match_len].copy_from_slice(&left[src_pos..src_pos + match_len]);
-            } else if dist == 1 {
-                let b = dst[op - 1];
-                dst[op..op + match_len].fill(b);
-            } else if dist == 2 {
-                let p2 = u64::from(u16::from_ne_bytes([dst[op - 2], dst[op - 1]]));
-                blosclz_fill_pat8(
-                    &mut dst[op..op + match_len],
-                    p2.wrapping_mul(0x0001_0001_0001_0001),
-                );
-            } else if dist == 4 {
-                let p4 = u64::from(u32::from_ne_bytes([
-                    dst[op - 4],
-                    dst[op - 3],
-                    dst[op - 2],
-                    dst[op - 1],
-                ]));
-                blosclz_fill_pat8(&mut dst[op..op + match_len], p4 | (p4 << 32));
-            } else if dist == 8 {
-                let p8 = u64::from_ne_bytes([
-                    dst[op - 8],
-                    dst[op - 7],
-                    dst[op - 6],
-                    dst[op - 5],
-                    dst[op - 4],
-                    dst[op - 3],
-                    dst[op - 2],
-                    dst[op - 1],
-                ]);
-                blosclz_fill_pat8(&mut dst[op..op + match_len], p8);
-            } else {
-                let (left, right) = dst.split_at_mut(op);
-                right[..dist].copy_from_slice(&left[op - dist..op]);
-                let mut copied = dist;
-                while copied < match_len {
-                    let take = copied.min(match_len - copied);
-                    let (left, right) = dst.split_at_mut(op + copied);
-                    right[..take].copy_from_slice(&left[op..op + take]);
-                    copied += take;
-                }
-            }
+            crate::lz4::copy_match_general(dst, op, dist, match_len);
             op += match_len;
         }
     }

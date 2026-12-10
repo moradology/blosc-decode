@@ -1,6 +1,6 @@
 # `blosc-decode`
 
-**Pure-Rust, `#![forbid(unsafe_code)]` decoder for Blosc 1.x containers** (the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs). No C toolchain required; builds for `wasm32-unknown-unknown`. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+**Pure-Rust decoder for Blosc 1.x containers** (`#![forbid(unsafe_code)]` by default; optional `simd` feature for runtime-dispatched AVX2) (the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs). No C toolchain required; builds for `wasm32-unknown-unknown`. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
 Not yet published to crates.io.
 
@@ -20,6 +20,7 @@ Not yet published to crates.io.
 | `std`   | yes     | Link `std`. Without it the crate is `no_std + alloc`. |
 | `zlib`  | yes     | `zlib` sub-codec via `flate2` / `zlib-rs` (implies `std`). |
 | `zstd`  | yes     | `zstd` sub-codec via `ruzstd` (works without `std`). |
+| `simd`  | no      | Runtime-dispatched AVX2 SIMD for `shuffle`/`bitshuffle` on `x86_64` (opt-in `unsafe`). |
 
 `blosclz`, `lz4`/`lz4hc` and both shuffle filters are always built. A WASM build that only needs `lz4`/`blosclz` can use `default-features = false`. Buffers that need a disabled sub-codec fail with `Error::Unsupported(Unsupported::CodecDisabled(_))`.
 
@@ -60,7 +61,7 @@ fn main() -> Result<(), Error> {
 ## What this is not
 
 - **Decode-only, Blosc 1.x only.** No encoder, no Blosc2, no `snappy` sub-codec, and the reserved `BLOSC_DODELTA` flag is rejected with an error.
-- **Slower than C SIMD.** If you are on native targets and want maximum throughput or encoding, wrap `c-blosc2`. Use this when you need to read Blosc chunks on `wasm32` or without a C build.
+- **Single-threaded decode only.** Enable the opt-in `simd` feature on `x86_64` for runtime-dispatched AVX2 `shuffle`/`bitshuffle` kernels (matching or beating single-threaded `c-blosc` in portable builds); if you need encoding, multi-threaded decoding, or Blosc2, wrap `c-blosc2`.
 - **No Zarr `scientific` filters** (`fixedscaleoffset`, `quantize`, `bitround`, etc.) — kept out to avoid pulling in Zarr metadata/dtype conventions.
 
 ## License

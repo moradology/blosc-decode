@@ -215,7 +215,12 @@ fn fill_pat8<const WILD: bool>(dst: &mut [u8], op: usize, length: usize, p8: u64
 /// Small-offset match copier (`1 <= offset < 16`).
 /// When `WILD = true`, assumes >= 64 bytes slack after `op + length` for padded/wild writes.
 #[inline(always)]
-fn copy_small_offset<const WILD: bool>(dst: &mut [u8], op: usize, offset: usize, length: usize) {
+pub(crate) fn copy_small_offset<const WILD: bool>(
+    dst: &mut [u8],
+    op: usize,
+    offset: usize,
+    length: usize,
+) {
     match offset {
         2 => {
             let Some(p) = dst.get(op - 2..op) else { return };
@@ -314,7 +319,7 @@ fn copy_short_match_18(dst: &mut [u8], op: usize, offset: usize) {
 
 /// Fast-loop match copier (`op + length < dst.len() - FASTLOOP_SAFE_DISTANCE`).
 #[inline(always)]
-fn copy_match_fastloop(dst: &mut [u8], op: usize, offset: usize, length: usize) {
+pub(crate) fn copy_match_fastloop(dst: &mut [u8], op: usize, offset: usize, length: usize) {
     if offset < 16 {
         copy_small_offset::<true>(dst, op, offset, length);
         return;
@@ -375,7 +380,7 @@ fn copy_match_fastloop(dst: &mut [u8], op: usize, offset: usize, length: usize) 
 
 /// Exact-length match copier (safe tail path).
 #[inline(always)]
-fn copy_match_general(dst: &mut [u8], op: usize, offset: usize, length: usize) {
+pub(crate) fn copy_match_general(dst: &mut [u8], op: usize, offset: usize, length: usize) {
     if offset < 16 {
         copy_small_offset::<false>(dst, op, offset, length);
         return;

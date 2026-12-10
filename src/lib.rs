@@ -1,7 +1,10 @@
+#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+#![cfg_attr(feature = "simd", deny(unsafe_op_in_unsafe_fn))]
+#![deny(clippy::undocumented_unsafe_blocks)]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)] // plain chunk iteration is clearer than `as_chunks` here
-//! Pure-Rust, `unsafe`-free decoder for Blosc 1.x containers (as written by c-blosc,
+//! Pure-Rust decoder for Blosc 1.x containers (`#![forbid(unsafe_code)]` by default, with an opt-in `simd` feature; as written by c-blosc,
 //! `numcodecs.Blosc`, Zarr v2 and Zarr v3 `blosc` codecs).
 //!
 //! * Sub-codecs: `blosclz`, `lz4` / `lz4hc`, `zlib` and `zstd`.
@@ -17,6 +20,7 @@
 //! | `std`   | yes     | Link `std`. Without it the crate is `no_std + alloc`. |
 //! | `zlib`  | yes     | `zlib` sub-codec via `flate2` / `zlib-rs` (implies `std`). |
 //! | `zstd`  | yes     | `zstd` sub-codec via `ruzstd` (works without `std`). |
+//! | `simd`  | no      | Runtime-dispatched AVX2 SIMD for `shuffle`/`bitshuffle` on `x86_64` (opt-in `unsafe`). |
 //!
 //! `blosclz`, `lz4`/`lz4hc` and both shuffle filters are always available. A buffer that needs
 //! a sub-codec whose feature is disabled fails with [`Unsupported::CodecDisabled`] when opened.
