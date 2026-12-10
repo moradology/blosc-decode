@@ -11,7 +11,8 @@
 //! * Out-of-range indices and short destinations are rejected without writing; bytes outside
 //!   the destination slice (canaries) are never touched.
 //! * Output and scratch are measured separately: output <= `max_decoded_bytes`, scratch <=
-//!   `max_block_len()`, and output + scratch <= `working_bytes_estimate()` <= working limit.
+//!   `working_bytes_estimate() - nbytes`, and output + scratch <= `working_bytes_estimate()` <=
+//!   working limit.
 #![no_main]
 
 use arbitrary::{Arbitrary, Unstructured};
@@ -141,11 +142,14 @@ fn exercise(
                 }
             }
         }
+        let scratch_budget = dec.working_bytes_estimate() - dec.header().nbytes();
         assert!(
-            scratch.allocated_bytes() <= dec.max_block_len(),
-            "scratch {} > max_block_len {}",
+            scratch.allocated_bytes() <= scratch_budget,
+            "scratch {} > scratch budget {} (estimate {} - nbytes {})",
             scratch.allocated_bytes(),
-            dec.max_block_len()
+            scratch_budget,
+            dec.working_bytes_estimate(),
+            dec.header().nbytes()
         );
     }
 }
@@ -211,7 +215,7 @@ fuzz_target!(|data: &[u8]| {
                         assert_eq!(n, len);
                     }
                     assert_eq!(&assembled, out, "block assembly differs from whole decode");
-                    assert!(scratch.allocated_bytes() <= dec.max_block_len());
+                    assert!(scratch.allocated_bytes() <= estimate - nbytes);
                     assert!(out.len() + scratch.allocated_bytes() <= estimate);
                 }
             }

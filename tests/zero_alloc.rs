@@ -4,38 +4,82 @@
 //! across all 4 sub-codecs (`blosclz`, `lz4`, `zlib`, `zstd`), split & non-split blocks,
 //! and `none` / `shuffle` / `bitshuffle` filters.
 
-use std::alloc::System;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use blosc_decode::{
     Chunk, DecodeLimits, Scratch, decompress_into_with, decompress_into_with_scratch,
     decompress_with_scratch,
 };
-use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
+
+/// Thread-local counting allocator so allocations from `libtest`'s harness thread cannot
+/// pollute measurements taken on the test thread.
+struct ThreadLocalCountingAlloc;
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+fn record_alloc(bytes: usize) {
+    let _ = COUNTING.try_with(|c| {
+        if c.get() {
+            ALLOCS.with(|a| a.set(a.get() + 1));
+            BYTES.with(|b| b.set(b.get() + bytes));
+        }
+    });
+}
+
+// SAFETY: delegates directly to `System` after recording per-thread counts in const-initialized
+// TLS (which never allocates).
+unsafe impl GlobalAlloc for ThreadLocalCountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_alloc(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record_alloc(layout.size());
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record_alloc(new_size.saturating_sub(layout.size()));
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
 
 #[global_allocator]
-static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
-
-/// Serialize allocation-counting sections so parallel test threads do not pollute global counts.
-static ALLOC_LOCK: Mutex<()> = Mutex::new(());
+static GLOBAL: ThreadLocalCountingAlloc = ThreadLocalCountingAlloc;
 
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
+struct CountingGuard;
+
+impl Drop for CountingGuard {
+    fn drop(&mut self) {
+        COUNTING.with(|c| c.set(false));
+    }
+}
+
 fn measure_allocs<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
-    let _guard = ALLOC_LOCK.lock().unwrap();
-    let reg = Region::new(GLOBAL);
+    ALLOCS.with(|a| a.set(0));
+    BYTES.with(|b| b.set(0));
+    COUNTING.with(|c| c.set(true));
+    let _guard = CountingGuard;
     let out = f();
-    let stats = reg.change();
-    (
-        out,
-        stats.allocations + stats.reallocations,
-        stats
-            .bytes_allocated
-            .saturating_add(stats.bytes_reallocated.max(0) as usize),
-    )
+    COUNTING.with(|c| c.set(false));
+    let allocs = ALLOCS.with(Cell::get);
+    let bytes = BYTES.with(Cell::get);
+    (out, allocs, bytes)
 }
 
 #[test]

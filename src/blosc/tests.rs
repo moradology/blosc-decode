@@ -1223,3 +1223,78 @@ fn blosclz_small_offsets_and_edge_cases() {
         }
     }
 }
+
+#[cfg(feature = "zstd")]
+#[test]
+fn frame_prefix_ci_crash_input_respects_scratch_and_working_budget() {
+    // Exact Blosc frame payload from the failing `fuzz-smoke` `frame_prefix` CI input
+    // (`PARAMS_LEN = 18` all-zero prefix stripped): 4-block zstd bitshuffled chunk
+    // (`nbytes = 1541, blocksize = 512, typesize = 8`).
+    const FRAME: &[u8] = &[
+        2, 1, 148, 8, 5, 6, 0, 0, 0, 2, 0, 0, 254, 0, 0, 0, 32, 0, 0, 0, 93, 0, 0, 0, 175, 0, 0, 0,
+        245, 0, 0, 0, 57, 0, 0, 0, 40, 181, 47, 253, 96, 0, 1, 125, 1, 0, 68, 2, 11, 81, 26, 46,
+        248, 170, 106, 142, 86, 104, 233, 27, 107, 155, 199, 218, 202, 247, 238, 5, 28, 220, 69,
+        21, 61, 0, 16, 0, 0, 224, 71, 224, 0, 184, 255, 0, 3, 16, 0, 172, 170, 88, 112, 132, 39,
+        78, 0, 0, 0, 40, 181, 47, 253, 96, 0, 1, 37, 2, 0, 100, 3, 44, 166, 54, 109, 224, 20, 95,
+        77, 134, 252, 98, 120, 175, 49, 186, 64, 16, 229, 161, 141, 79, 39, 99, 113, 255, 27, 32,
+        242, 15, 56, 3, 126, 255, 255, 223, 255, 15, 192, 252, 127, 255, 255, 255, 255, 15, 0, 0,
+        128, 0, 240, 255, 255, 255, 0, 4, 0, 164, 64, 21, 172, 1, 192, 133, 185, 5, 10, 66, 0, 0,
+        0, 40, 181, 47, 253, 96, 0, 1, 197, 1, 0, 164, 2, 173, 215, 186, 58, 106, 26, 126, 96, 173,
+        118, 106, 80, 111, 171, 44, 129, 18, 191, 163, 196, 110, 2, 108, 96, 0, 0, 220, 192, 145,
+        253, 147, 31, 0, 0, 0, 63, 0, 0, 0, 0, 255, 0, 4, 0, 133, 64, 133, 75, 149, 0, 218, 77, 6,
+        202, 5, 0, 0, 0, 1, 2, 3, 4, 5,
+    ];
+
+    let limits = DecodeLimits::new(16 << 20);
+    let full = decompress_with(FRAME, limits).unwrap();
+    let dec = Chunk::open(FRAME, limits).unwrap();
+    let nbytes = dec.header().nbytes();
+    let estimate = dec.working_bytes_estimate();
+    assert_eq!(nbytes, 1541);
+    assert_eq!(dec.max_block_len(), 512);
+    assert_eq!(full.len(), nbytes);
+    assert!(estimate <= limits.max_working_bytes());
+
+    let mut assembled = vec![0u8; nbytes];
+    let mut scratch = Scratch::new();
+    for j in (0..dec.nblocks()).rev() {
+        let range = dec.block_range(j).unwrap();
+        let written = dec
+            .decode_block_into(j, &mut assembled[range.clone()], &mut scratch)
+            .unwrap();
+        assert_eq!(written, range.len());
+        assert!(scratch.block_scratch.capacity() <= dec.max_block_len());
+        assert!(scratch.allocated_bytes() <= estimate - nbytes);
+        assert!(nbytes + scratch.allocated_bytes() <= estimate);
+    }
+    assert_eq!(assembled, full);
+    // Cached zstd workspace is accounted for in `allocated_bytes()`, so it exceeds
+    // `max_block_len()` (512 B) while staying strictly within `estimate - nbytes`.
+    assert_eq!(
+        scratch.allocated_bytes(),
+        dec.max_block_len() + ZSTD_WORKSPACE_BYTES
+    );
+
+    // Prefix open at every prefix length that exposes the block table stays within budget.
+    for cut in [32usize, 93, 175, 245, FRAME.len()] {
+        let Ok(PrefixOpen::Ready(pdec)) = Chunk::open_prefix(&FRAME[..cut], FRAME.len(), limits)
+        else {
+            panic!("expected Ready at cut={cut}");
+        };
+        let mut pscratch = Scratch::new();
+        let budget = pdec.working_bytes_estimate() - pdec.header().nbytes();
+        for j in 0..pdec.nblocks() {
+            let range = pdec.block_range(j).unwrap();
+            let mut block = vec![0u8; range.len()];
+            let res = pdec.decode_block_into(j, &mut block, &mut pscratch);
+            if pdec.block_available(j) {
+                assert_eq!(res, Ok(range.len()));
+                assert_eq!(&block[..], &full[range]);
+            } else {
+                assert!(matches!(res, Err(Error::OutOfPrefix { .. })));
+            }
+            assert!(pscratch.block_scratch.capacity() <= pdec.max_block_len());
+            assert!(pscratch.allocated_bytes() <= budget);
+        }
+    }
+}

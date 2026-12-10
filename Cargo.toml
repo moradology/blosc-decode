@@ -56,7 +56,6 @@ simd = []
 [dev-dependencies]
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-stats_alloc = "0.1"
 ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
 
 [lints.rust]
