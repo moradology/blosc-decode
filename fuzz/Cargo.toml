@@ -56,3 +56,17 @@ path = "fuzz_targets/zlib_diff.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "zstd_adversarial"
+path = "fuzz_targets/zstd_adversarial.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zlib_structured"
+path = "fuzz_targets/zlib_structured.rs"
+test = false
+doc = false
+bench = false

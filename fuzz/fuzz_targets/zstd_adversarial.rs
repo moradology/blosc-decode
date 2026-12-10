@@ -1,0 +1,483 @@
+//! Adversarial protocol-level differential fuzzer for `blosc_decode::zstd` against C `libzstd 1.6.0`:
+//! 1. Differentially tests `validate_frame_header` against C `ZSTD_getFrameHeader`
+//!    (`window_size`, `content_size`, `has_checksum`, `header_len`, `Dictionary_ID`, reserved bits).
+//! 2. Differentially tests `decompress_frames_into` against C `ZSTD_decompressStream` WITH
+//!    `ZSTD_d_windowLogMax` enforced (so `WindowTooLarge` is verified against libzstd too!).
+//! 3. Synthesizes valid handcrafted ZSTD sequence bitstreams that C's encoder never produces:
+//!    - `ll == 0 && offset_value == 3` repeat-offset edge (`rep[0] - 1 == 0` -> must reject!)
+//!    - Cross-frame state isolation (Frame 2 attempting `Treeless` Huffman or `Repeat` FSE!)
+//!    - Multi-block `Compressed -> Raw/RLE/ZeroSeq -> Treeless/Repeat` state transitions
+//!    - Block size > `min(window_size, 128 KiB)` when `window_size < 128 KiB`
+//!    - Extra leading zero/non-zero bytes in valid sequence bitstreams
+#![no_main]
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::mem::MaybeUninit;
+
+use arbitrary::{Arbitrary, Unstructured};
+use blosc_decode::zstd::{self, Error, ZstdScratch};
+use libfuzzer_sys::fuzz_target;
+
+const GUARD: usize = 32;
+const GUARD_BYTE: u8 = 0xA5;
+const MAX_CAP: usize = 128 * 1024;
+
+#[derive(Arbitrary, Debug)]
+enum Attack {
+    /// Fuzz raw frame headers directly against `ZSTD_getFrameHeader` + `ZSTD_decompressStream`.
+    RawHeader {
+        wlog_raw: u8,
+        cap_raw: u16,
+        bytes: Vec<u8>,
+    },
+    /// Handcrafted valid sequences with RLE-mode LL/OF/ML tables (zero FSE complexity, 100% valid
+    /// headers!) targeting repeat-offset edge cases, cross-block/cross-frame state, and window limits.
+    CraftedSequences {
+        single_segment: bool,
+        window_desc: u8,
+        fcs: Option<u16>,
+        has_checksum: bool,
+        prefix_block: PrefixBlock,
+        lits: Vec<u8>,
+        /// Sequences encoded with RLE LL/OF/ML codes or predefined tables.
+        ll_code: u8,
+        of_code: u8,
+        ml_code: u8,
+        num_seq: u8,
+        extra_bits_seed: u64,
+        leading_junk: Vec<u8>,
+        /// Optional second frame trying illegal Treeless/Repeat or testing rep-offset reset.
+        second_frame: Option<SecondFrameAttack>,
+        wlog_raw: u8,
+        cap_raw: u32,
+    },
+}
+
+#[derive(Arbitrary, Debug)]
+enum PrefixBlock {
+    None,
+    Raw(Vec<u8>),
+    Rle { byte: u8, len: u16 },
+    CompressedZeroSeq(Vec<u8>),
+}
+
+#[derive(Arbitrary, Debug)]
+enum SecondFrameAttack {
+    RepeatSeq,
+    TreelessLit,
+    ValidRle { byte: u8, len: u8 },
+}
+
+fn push_block_header(out: &mut Vec<u8>, last: bool, btype: u32, size: usize) {
+    let hdr: u32 = u32::from(last) | ((btype & 3) << 1) | ((size as u32) << 3);
+    out.extend_from_slice(&hdr.to_le_bytes()[..3]);
+}
+
+/// Pack `(value, nbits)` pairs MSB-first into a ZSTD backward bitstream with sentinel bit 1.
+fn pack_back_bitstream(chunks: &[(u32, u8)], leading_junk: &[u8]) -> Vec<u8> {
+    let mut bits = Vec::<u8>::new();
+    for &(val, nb) in chunks.iter().rev() {
+        for i in 0..nb {
+            bits.push(((val >> i) & 1) as u8);
+        }
+    }
+    bits.push(1); // sentinel
+    let mut out = leading_junk[..leading_junk.len().min(4)].to_vec();
+    for chunk in bits.chunks(8) {
+        let mut b = 0u8;
+        for (i, &bit) in chunk.iter().enumerate() {
+            b |= bit << i;
+        }
+        out.push(b);
+    }
+    out
+}
+
+fn ll_extra_bits(code: u8) -> u8 {
+    match code {
+        0..=15 => 0,
+        16..=19 => 1,
+        20..=21 => 2,
+        22..=23 => 3,
+        24 => 4,
+        25 => 5,
+        26 => 6,
+        27 => 7,
+        28 => 8,
+        29 => 9,
+        30 => 10,
+        31 => 11,
+        32 => 12,
+        33 => 13,
+        34 => 14,
+        35 => 15,
+        _ => 0,
+    }
+}
+
+fn ml_extra_bits(code: u8) -> u8 {
+    match code {
+        0..=31 => 0,
+        32..=35 => 1,
+        36..=37 => 2,
+        38..=39 => 3,
+        40..=41 => 4,
+        42 => 5,
+        43 => 7,
+        44 => 8,
+        45 => 9,
+        46 => 10,
+        47 => 11,
+        48 => 12,
+        49 => 13,
+        50 => 14,
+        51 => 15,
+        52 => 16,
+        _ => 0,
+    }
+}
+
+struct Ctx {
+    dstream: *mut zstd_sys::ZSTD_DStream,
+    scratch: ZstdScratch,
+}
+
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        unsafe { zstd_sys::ZSTD_freeDStream(self.dstream) };
+    }
+}
+
+thread_local! {
+    static CTX: RefCell<Ctx> = RefCell::new({
+        let dstream = unsafe { zstd_sys::ZSTD_createDStream() };
+        assert!(!dstream.is_null());
+        Ctx { dstream, scratch: ZstdScratch::new() }
+    });
+}
+
+fn c_stream_decompress(
+    dstream: *mut zstd_sys::ZSTD_DStream,
+    src: &[u8],
+    dst: &mut [u8],
+    window_log: i32,
+) -> Option<usize> {
+    if src.is_empty() {
+        return Some(0);
+    }
+    unsafe {
+        zstd_sys::ZSTD_DCtx_reset(
+            dstream,
+            zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_and_parameters,
+        );
+        let r = zstd_sys::ZSTD_DCtx_setParameter(
+            dstream,
+            zstd_sys::ZSTD_dParameter::ZSTD_d_windowLogMax,
+            window_log,
+        );
+        if zstd_sys::ZSTD_isError(r) != 0 {
+            return None;
+        }
+        let mut inp = zstd_sys::ZSTD_inBuffer {
+            src: src.as_ptr().cast::<c_void>(),
+            size: src.len(),
+            pos: 0,
+        };
+        let mut out = zstd_sys::ZSTD_outBuffer {
+            dst: dst.as_mut_ptr().cast::<c_void>(),
+            size: dst.len(),
+            pos: 0,
+        };
+        loop {
+            let prev_in = inp.pos;
+            let prev_out = out.pos;
+            let ret = zstd_sys::ZSTD_decompressStream(dstream, &mut out, &mut inp);
+            if zstd_sys::ZSTD_isError(ret) != 0 {
+                return None;
+            }
+            if ret == 0 && inp.pos == inp.size {
+                return Some(out.pos);
+            }
+            if inp.pos == prev_in && out.pos == prev_out {
+                // Incomplete frame or output buffer too small.
+                return None;
+            }
+        }
+    }
+}
+
+fn check_header_parity(src: &[u8], max_window: usize) {
+    let mut c_hdr = MaybeUninit::<zstd_sys::ZSTD_FrameHeader>::zeroed();
+    let ret = unsafe {
+        zstd_sys::ZSTD_getFrameHeader(c_hdr.as_mut_ptr(), src.as_ptr().cast::<c_void>(), src.len())
+    };
+    let ours = zstd::validate_frame_header(src, max_window);
+    if ret == 0 {
+        let c_hdr = unsafe { c_hdr.assume_init() };
+        if c_hdr.frameType == zstd_sys::ZSTD_FrameType_e::ZSTD_skippableFrame {
+            assert_eq!(
+                ours,
+                Err(Error::SkippableFrame),
+                "skippable frame header mismatch: src={src:?}"
+            );
+            return;
+        }
+        if c_hdr.dictID != 0 {
+            assert_eq!(
+                ours,
+                Err(Error::UnsupportedDictionary),
+                "dictID={} mismatch: src={src:?}",
+                c_hdr.dictID
+            );
+            return;
+        }
+        if c_hdr.windowSize > max_window as u64 {
+            assert_eq!(
+                ours,
+                Err(Error::WindowTooLarge),
+                "windowSize={} > max_window={max_window} mismatch: src={src:?}",
+                c_hdr.windowSize
+            );
+            return;
+        }
+        let h = ours.unwrap_or_else(|e| {
+            panic!(
+                "blosc-decode rejected valid header ({e:?}) that ZSTD_getFrameHeader accepted: c_window={} c_fcs={} c_chk={} src={src:?}",
+                c_hdr.windowSize, c_hdr.frameContentSize, c_hdr.checksumFlag
+            )
+        });
+        assert_eq!(
+            h.window_size(),
+            c_hdr.windowSize,
+            "window_size mismatch on src={src:?}"
+        );
+        assert_eq!(
+            h.has_checksum(),
+            c_hdr.checksumFlag != 0,
+            "has_checksum mismatch on src={src:?}"
+        );
+        let c_fcs = if c_hdr.frameContentSize == u64::MAX {
+            None
+        } else {
+            Some(c_hdr.frameContentSize)
+        };
+        assert_eq!(
+            h.content_size(),
+            c_fcs,
+            "content_size mismatch on src={src:?}"
+        );
+        assert_eq!(
+            h.header_len(),
+            c_hdr.headerSize as usize,
+            "header_len mismatch on src={src:?}"
+        );
+    } else if let Ok(h) = ours {
+        // C returns >0 if more bytes are needed or error if invalid; our validate_frame_header
+        // must NEVER accept a frame header that C ZSTD_getFrameHeader rejects!
+        panic!(
+            "blosc-decode ACCEPTED header ({h:?}) that C ZSTD_getFrameHeader rejected (ret={ret})! src={src:?}"
+        );
+    }
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Ok(attack) = Attack::arbitrary(&mut Unstructured::new(data)) else {
+        return;
+    };
+
+    let (src, cap, wlog, check_hdr) = match attack {
+        Attack::RawHeader {
+            wlog_raw,
+            cap_raw,
+            bytes,
+        } => {
+            let wlog = 10 + (wlog_raw % 12) as i32; // 1 KiB .. 2 MiB
+            (bytes, usize::from(cap_raw), wlog, true)
+        }
+        Attack::CraftedSequences {
+            single_segment,
+            window_desc,
+            fcs,
+            has_checksum,
+            prefix_block,
+            lits,
+            ll_code,
+            of_code,
+            ml_code,
+            num_seq,
+            extra_bits_seed,
+            leading_junk,
+            second_frame,
+            wlog_raw,
+            cap_raw,
+        } => {
+            let mut src = Vec::new();
+            src.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+            let fcs_flag: u8 = if fcs.is_some() { 1 } else { 0 };
+            let fhd =
+                (fcs_flag << 6) | (u8::from(single_segment) << 5) | (u8::from(has_checksum) << 2);
+            src.push(fhd);
+            if !single_segment {
+                src.push(window_desc & 0x57);
+            }
+            if let Some(v) = fcs {
+                // 2-byte FCS encodes value + 256
+                src.extend_from_slice(&v.to_le_bytes());
+            } else if single_segment {
+                src.push(64);
+            }
+
+            // Optional prefix block
+            match &prefix_block {
+                PrefixBlock::None => {}
+                PrefixBlock::Raw(b) => {
+                    let n = b.len().min(512);
+                    push_block_header(&mut src, false, 0, n);
+                    src.extend_from_slice(&b[..n]);
+                }
+                PrefixBlock::Rle { byte, len } => {
+                    let n = usize::from(*len).min(4096);
+                    push_block_header(&mut src, false, 1, n);
+                    src.push(*byte);
+                }
+                PrefixBlock::CompressedZeroSeq(b) => {
+                    let n = b.len().min(31);
+                    let mut blk = vec![(n as u8) << 3];
+                    blk.extend_from_slice(&b[..n]);
+                    blk.push(0);
+                    push_block_header(&mut src, false, 2, blk.len());
+                    src.extend_from_slice(&blk);
+                }
+            }
+
+            // Crafted RLE-mode sequence block (100% valid FSE header -> goes straight to execute_sequences!)
+            let mut blk = Vec::new();
+            let lits_n = lits.len().min(255);
+            if lits_n < 32 {
+                blk.push((lits_n as u8) << 3);
+            } else {
+                let h = ((lits_n as u16) << 4) | 0b0100;
+                blk.extend_from_slice(&h.to_le_bytes());
+            }
+            blk.extend_from_slice(&lits[..lits_n]);
+
+            let nseq = usize::from(num_seq % 16) + 1;
+            blk.push(nseq as u8);
+            // All three RLE mode (0b01_01_01_00 = 0x54)
+            blk.push(0x54);
+            let llc = ll_code % 37; // includes 36 (invalid!)
+            let ofc = of_code % 33; // includes 32 (invalid!)
+            let mlc = ml_code % 54; // includes 53 (invalid!)
+            blk.push(llc);
+            blk.push(ofc);
+            blk.push(mlc);
+
+            let mut chunks = Vec::new();
+            let mut seed = extra_bits_seed;
+            for _ in 0..nseq {
+                let ob = ofc.min(31);
+                let mb = ml_extra_bits(mlc);
+                let lb = ll_extra_bits(llc);
+                if ob > 0 {
+                    chunks.push(((seed as u32) & ((1u32 << ob) - 1), ob));
+                    seed = seed.rotate_left(7) ^ 0x9e37_79b9_7f4a_7c15;
+                }
+                if mb > 0 {
+                    chunks.push(((seed as u32) & ((1u32 << mb) - 1), mb));
+                    seed = seed.rotate_left(11) ^ 0x517c_c1b7_2722_0a95;
+                }
+                if lb > 0 {
+                    chunks.push(((seed as u32) & ((1u32 << lb) - 1), lb));
+                    seed = seed.rotate_left(13) ^ 0x94d0_49bb_1331_11eb;
+                }
+            }
+            let bs = pack_back_bitstream(&chunks, &leading_junk);
+            blk.extend_from_slice(&bs);
+            push_block_header(&mut src, true, 2, blk.len());
+            src.extend_from_slice(&blk);
+
+            if has_checksum {
+                src.extend_from_slice(&0u32.to_le_bytes());
+            }
+
+            if let Some(sf) = second_frame {
+                src.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+                src.push(0x20); // Single_Segment, 1-byte FCS
+                src.push(4);
+                match sf {
+                    SecondFrameAttack::RepeatSeq => {
+                        // Compressed block with Repeat modes (0xFC) on first block of Frame 2!
+                        let b2 = [4u8 << 3, b'x', b'y', b'z', b'w', 1, 0xFC, 0x01];
+                        push_block_header(&mut src, true, 2, b2.len());
+                        src.extend_from_slice(&b2);
+                    }
+                    SecondFrameAttack::TreelessLit => {
+                        // Compressed block with Treeless literals (type 3) on first block of Frame 2!
+                        let b2 = [0x43, 0x40, 0x00, 0x01, 0x00];
+                        push_block_header(&mut src, true, 2, b2.len());
+                        src.extend_from_slice(&b2);
+                    }
+                    SecondFrameAttack::ValidRle { byte, len } => {
+                        let n = usize::from(len % 16);
+                        *src.last_mut().unwrap() = n as u8;
+                        push_block_header(&mut src, true, 1, n);
+                        src.push(byte);
+                    }
+                }
+            }
+
+            let wlog = 10 + (wlog_raw % 12) as i32;
+            let cap = (cap_raw as usize) % (MAX_CAP + 1);
+            (src, cap, wlog, false)
+        }
+    };
+
+    let max_window = 1usize << (wlog as u32);
+    if check_hdr {
+        check_header_parity(&src, max_window);
+    }
+
+    CTX.with(|cell| {
+        let mut ctx = cell.borrow_mut();
+        let mut ours = vec![GUARD_BYTE; 2 * GUARD + cap];
+        let mut theirs = vec![GUARD_BYTE; 2 * GUARD + cap];
+
+        let got = zstd::decompress_frames_into(
+            &src,
+            &mut ours[GUARD..GUARD + cap],
+            max_window,
+            &mut ctx.scratch,
+        );
+        let want = c_stream_decompress(ctx.dstream, &src, &mut theirs[GUARD..GUARD + cap], wlog);
+
+        assert!(
+            ours[..GUARD].iter().all(|&b| b == GUARD_BYTE)
+                && ours[GUARD + cap..].iter().all(|&b| b == GUARD_BYTE),
+            "guard bytes corrupted"
+        );
+
+        match (got, want) {
+            (Ok(n), Some(m)) => {
+                assert_eq!(n, m, "len mismatch vs ZSTD_decompressStream");
+                assert_eq!(
+                    ours[GUARD..GUARD + n],
+                    theirs[GUARD..GUARD + m],
+                    "bytes mismatch vs ZSTD_decompressStream"
+                );
+            }
+            (Err(_), None) => {}
+            (Ok(n), None) => {
+                panic!(
+                    "wlog={wlog} cap={cap}: blosc-decode ACCEPTED ({n} B) input that C ZSTD_decompressStream REJECTS! src={src:?}"
+                );
+            }
+            (Err(Error::UnsupportedDictionary), Some(_)) => {}
+            (Err(e), Some(m)) => {
+                panic!(
+                    "wlog={wlog} cap={cap}: blosc-decode REJECTED ({e:?}) input that C ZSTD_decompressStream decoded to {m} B! src={src:?}"
+                );
+            }
+        }
+    });
+});
