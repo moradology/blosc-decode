@@ -534,3 +534,20 @@ fn zstd_estimate_covers_ring_buffer_growth_overlap() {
     let estimate = codec_workspace_bytes(COMP_ZSTD, window);
     assert!(estimate >= 3 * window + 2 * 2 * 128 * 1024);
 }
+
+#[test]
+fn open_prefix_rejects_delta_flag_like_open() {
+    let mut buf = vec![2u8, 1, BLOSC_DODELTA, 1];
+    for v in [8u32, 8, 16 + 4 + 8] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf.extend_from_slice(&[16 + 4, 0, 0, 0]);
+    buf.extend_from_slice(&[8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    let full = BloscBlockDecoder::open(&buf, 64);
+    assert!(matches!(full, Err(BloscError::Unsupported(_))), "{full:?}");
+    let prefix = BloscBlockDecoder::open_prefix(&buf, buf.len() as u64, 64);
+    assert!(matches!(prefix, Err(BloscError::Unsupported(_))), "{prefix:?}");
+    // Also from a prefix that would otherwise be "too short".
+    let prefix = BloscBlockDecoder::open_prefix(&buf[..20], buf.len() as u64, 64);
+    assert!(matches!(prefix, Err(BloscError::Unsupported(_))), "{prefix:?}");
+}

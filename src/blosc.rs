@@ -432,7 +432,7 @@ impl<'a> BloscBlockDecoder<'a> {
 
     /// Open a Blosc 1.x decoder on a compressed prefix `src` of a chunk whose full on-disk length
     /// is `full_cbytes`. Returns `Ok(None)` when the prefix is too short for the block offset
-    /// table or the chunk uses delta/memcpy/empty encoding (caller falls back to full fetch).
+    /// table or the chunk uses memcpy/empty encoding (caller falls back to full fetch).
     ///
     /// Equivalent to [`Self::open_prefix_with_limits`] with [`DecodeLimits::new`].
     pub fn open_prefix(
@@ -467,6 +467,9 @@ impl<'a> BloscBlockDecoder<'a> {
         let cbytes =
             u32::from_le_bytes([hdr_bytes[12], hdr_bytes[13], hdr_bytes[14], hdr_bytes[15]])
                 as usize;
+        // Policy errors first, so a prefix open reports exactly what a full open would
+        // (a fetch of the whole chunk would fail the same way).
+        check_supported(version, versionlz, flags, nbytes)?;
         if typesize == 0 || cbytes < BLOSC_MIN_HEADER_LEN || (cbytes as u64) > full_cbytes {
             return Ok(None);
         }
@@ -476,14 +479,9 @@ impl<'a> BloscBlockDecoder<'a> {
                 limit: max_decoded_bytes,
             });
         }
-        if (flags & BLOSC_DODELTA) != 0
-            || (flags & BLOSC_MEMCPYED) != 0
-            || nbytes == 0
-            || blocksize == 0
-        {
+        if (flags & BLOSC_MEMCPYED) != 0 || nbytes == 0 || blocksize == 0 {
             return Ok(None);
         }
-        check_supported(version, versionlz, flags, nbytes)?;
         let nblocks = nbytes.div_ceil(blocksize);
         let Some(bstarts_end) = nblocks
             .checked_mul(4)
