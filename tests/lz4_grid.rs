@@ -104,7 +104,10 @@ fn reference_c_edge_and_capacity_acceptance_rules() {
 
     // Zero output capacity accepts exactly `[0x00]`.
     assert_eq!(blosc_decode::lz4::decompress_into(&[0x00], &mut []), Ok(0));
-    assert!(blosc_decode::lz4::decompress_into(&[0x01], &mut []).is_err());
+    assert_eq!(
+        blosc_decode::lz4::decompress_into(&[0x01], &mut []),
+        Err(blosc_decode::lz4::Error::Malformed)
+    );
 
     // Positive capacity accepts `[0x01]` as 0 bytes (final token low nibble ignored).
     assert_eq!(
@@ -120,7 +123,10 @@ fn reference_c_edge_and_capacity_acceptance_rules() {
     // capacity 10 is rejected by the near-end guard; capacity 13 succeeds and returns 10 bytes.
     let cap_dep = [0x10, b'A', 1, 0, 0x50, b'1', b'2', b'3', b'4', b'5'];
     let mut out10 = [0xCCu8; 10];
-    assert!(blosc_decode::lz4::decompress_into(&cap_dep, &mut out10).is_err());
+    assert_eq!(
+        blosc_decode::lz4::decompress_into(&cap_dep, &mut out10),
+        Err(blosc_decode::lz4::Error::OutputTooSmall)
+    );
     let mut out13 = [0xCCu8; 13];
     assert_eq!(
         blosc_decode::lz4::decompress_into(&cap_dep, &mut out13),

@@ -1,7 +1,7 @@
 //! Deterministic round-trip, boundary, multi-block, and adversarial integration tests
 //! for `blosc_decode::lz4::decompress_into`.
 
-use blosc_decode::lz4::{DecodeError, decompress_into};
+use blosc_decode::lz4::{Error, decompress_into};
 
 /// Deterministic SplitMix64-based byte generator for incompressible payloads.
 fn prng_bytes(seed: u64, len: usize) -> Vec<u8> {
@@ -46,7 +46,7 @@ fn assert_roundtrip(payload: &[u8], label: &str) {
         let mut short = vec![0u8; payload.len() - 1];
         assert_eq!(
             decompress_into(&compressed, &mut short),
-            Err(DecodeError),
+            Err(Error::OutputTooSmall),
             "{label}: undersized buffer should fail"
         );
     }
@@ -155,7 +155,7 @@ fn malformed_truncated_and_corrupted_compressed_streams() {
     let mut out = vec![0u8; payload.len()];
     assert_eq!(
         decompress_into(&compressed[..compressed.len() - 1], &mut out),
-        Err(DecodeError)
+        Err(Error::Malformed)
     );
     for cut in 0..compressed.len() {
         let _ = decompress_into(&compressed[..cut], &mut out);
@@ -164,7 +164,10 @@ fn malformed_truncated_and_corrupted_compressed_streams() {
     // Appending trailing garbage must fail cleanly.
     let mut with_trailing = compressed.clone();
     with_trailing.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
-    assert_eq!(decompress_into(&with_trailing, &mut out), Err(DecodeError));
+    assert_eq!(
+        decompress_into(&with_trailing, &mut out),
+        Err(Error::Malformed)
+    );
 }
 
 /// Found by the `raw_lz4` fuzz target: `LZ4_decompress_safe` (lz4 1.10.0) accepts a zero match
@@ -179,7 +182,7 @@ fn zero_match_offset_is_rejected() {
         b
     };
     let mut out = [0u8; 13];
-    assert!(blosc_decode::lz4::decompress_into(&block(0), &mut out).is_err());
+    assert_eq!(decompress_into(&block(0), &mut out), Err(Error::Malformed));
     // The same block with offset 1 is valid.
     assert_eq!(
         blosc_decode::lz4::decompress_into(&block(1), &mut out),

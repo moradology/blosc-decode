@@ -65,13 +65,16 @@ fn expected_single_match(literals: &[u8], offset: usize, match_len: usize, tail:
 
 #[test]
 fn decode_error_traits_and_display() {
-    let err = DecodeError;
+    let err = Error::Malformed;
     let copied = err;
-    let cloned = err;
     assert_eq!(err, copied);
-    assert_eq!(err, cloned);
-    assert_eq!(format!("{err}"), "invalid LZ4 block");
-    assert_eq!(format!("{err:?}"), "DecodeError");
+    assert_ne!(err, Error::OutputTooSmall);
+    assert_eq!(format!("{err}"), "malformed LZ4 block");
+    assert_eq!(
+        format!("{}", Error::OutputTooSmall),
+        "LZ4 block does not fit in the output buffer"
+    );
+    assert_eq!(format!("{err:?}"), "Malformed");
 }
 
 #[test]
@@ -114,24 +117,27 @@ fn read_var_len_single_and_multi_byte_boundaries() {
 fn read_var_len_rejects_truncated_and_limit_violations() {
     // Empty input.
     let mut ip = 0;
-    assert_eq!(read_var_len(&[], &mut ip, 0), Err(DecodeError));
+    assert_eq!(read_var_len(&[], &mut ip, 0), Err(Error::Malformed));
 
     // A byte at the limit cannot start an extension.
     let buf = [5u8];
     let mut ip = 0;
-    assert_eq!(read_var_len(&buf, &mut ip, 0), Err(DecodeError));
+    assert_eq!(read_var_len(&buf, &mut ip, 0), Err(Error::Malformed));
 
     // Unterminated 0xFF sequences (short and >= 16 bytes).
     for count in [1usize, 2, 8, 9, 17] {
         let buf = vec![255u8; count];
         let mut ip = 0;
-        assert_eq!(read_var_len(&buf, &mut ip, buf.len()), Err(DecodeError));
+        assert_eq!(
+            read_var_len(&buf, &mut ip, buf.len()),
+            Err(Error::Malformed)
+        );
     }
 
     // Terminator lies past ilimit.
     let buf = [255u8, 255, 10];
     let mut ip = 0;
-    assert_eq!(read_var_len(&buf, &mut ip, 2), Err(DecodeError));
+    assert_eq!(read_var_len(&buf, &mut ip, 2), Err(Error::Malformed));
 }
 
 #[test]
@@ -167,7 +173,7 @@ fn literal_only_blocks_exact_boundary_lengths() {
             let mut short = vec![0u8; len - 1];
             assert_eq!(
                 decompress_into(&block, &mut short),
-                Err(DecodeError),
+                Err(Error::OutputTooSmall),
                 "undersized literal-only len={len}"
             );
         }
@@ -345,21 +351,32 @@ fn exact_lastliterals_and_mflimit_boundaries() {
 
     // At oend = 16: after literals passes (4 <= 4), but after match cpy (12) > 16 - 5 (11) -> Err.
     let mut out16 = [0u8; 16];
-    assert_eq!(decompress_into(&valid17, &mut out16), Err(DecodeError));
+    assert_eq!(
+        decompress_into(&valid17, &mut out16),
+        Err(Error::OutputTooSmall)
+    );
 
-    // 4 literals + 8-byte match + 4 final literals (violates LASTLITERALS = 5 for exact dst).
+    // 4 literals + 8-byte match + 4 final literals (violates LASTLITERALS = 5): too few input
+    // bytes follow the first literal run, whatever the output size.
     let short_tail = encode_single_match_block(b"abcd", 4, 8, b"1234");
     let mut out_short = [0u8; 16];
     assert_eq!(
         decompress_into(&short_tail, &mut out_short),
-        Err(DecodeError)
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        decompress_into(&short_tail, &mut [0u8; 64]),
+        Err(Error::Malformed)
     );
 
     // MFLIMIT = 12 guard: 4 literals + 4-byte match + 5 final literals = 13 bytes output.
     // Capacity 15 fails (4 > 15 - 12 = 3); capacity 16 succeeds (4 <= 16 - 12 = 4) and returns 13.
     let mflimit_blk = encode_single_match_block(b"abcd", 4, 4, b"12345");
     let mut out15 = [0u8; 15];
-    assert_eq!(decompress_into(&mflimit_blk, &mut out15), Err(DecodeError));
+    assert_eq!(
+        decompress_into(&mflimit_blk, &mut out15),
+        Err(Error::OutputTooSmall)
+    );
     let mut out16_ok = [0u8; 16];
     assert_eq!(decompress_into(&mflimit_blk, &mut out16_ok), Ok(13));
     assert_eq!(&out16_ok[..13], b"abcdabcd12345");
@@ -367,14 +384,20 @@ fn exact_lastliterals_and_mflimit_boundaries() {
 
 #[test]
 fn malformed_empty_and_zero_capacity() {
-    assert_eq!(decompress_into(&[], &mut []), Err(DecodeError));
-    assert_eq!(decompress_into(&[], &mut [0u8; 1]), Err(DecodeError));
-    assert_eq!(decompress_into(&[], &mut [0u8; 128]), Err(DecodeError));
+    assert_eq!(decompress_into(&[], &mut []), Err(Error::Malformed));
+    assert_eq!(decompress_into(&[], &mut [0u8; 1]), Err(Error::Malformed));
+    assert_eq!(decompress_into(&[], &mut [0u8; 128]), Err(Error::Malformed));
 
     assert_eq!(decompress_into(&[0x00], &mut []), Ok(0));
-    assert_eq!(decompress_into(&[0x01], &mut []), Err(DecodeError));
-    assert_eq!(decompress_into(&[0x10, b'a'], &mut []), Err(DecodeError));
-    assert_eq!(decompress_into(&[0x00, 0x00], &mut []), Err(DecodeError));
+    assert_eq!(decompress_into(&[0x01], &mut []), Err(Error::Malformed));
+    assert_eq!(
+        decompress_into(&[0x10, b'a'], &mut []),
+        Err(Error::OutputTooSmall)
+    );
+    assert_eq!(
+        decompress_into(&[0x00, 0x00], &mut []),
+        Err(Error::Malformed)
+    );
 }
 
 #[test]
@@ -382,27 +405,30 @@ fn malformed_truncated_literals_and_lengths() {
     let mut out = [0u8; 256];
 
     // Claims 5 literals, provides 0, 1, 4.
-    assert_eq!(decompress_into(&[0x50], &mut out), Err(DecodeError));
-    assert_eq!(decompress_into(&[0x50, b'a'], &mut out), Err(DecodeError));
+    assert_eq!(decompress_into(&[0x50], &mut out), Err(Error::Malformed));
+    assert_eq!(
+        decompress_into(&[0x50, b'a'], &mut out),
+        Err(Error::Malformed)
+    );
     assert_eq!(
         decompress_into(&[0x50, b'a', b'b', b'c', b'd'], &mut out),
-        Err(DecodeError)
+        Err(Error::Malformed)
     );
 
     // Extended literal length token with no length byte.
-    assert_eq!(decompress_into(&[0xF0], &mut out), Err(DecodeError));
+    assert_eq!(decompress_into(&[0xF0], &mut out), Err(Error::Malformed));
 
     // Extended literal length with unterminated 0xFF bytes (short and >= 20 bytes).
     for n in [1usize, 2, 8, 20] {
         let mut bad = vec![0xF0];
         bad.extend(core::iter::repeat_n(0xFF, n));
-        assert_eq!(decompress_into(&bad, &mut out), Err(DecodeError));
+        assert_eq!(decompress_into(&bad, &mut out), Err(Error::Malformed));
     }
 
     // Extended literal length claims 15 + 10 = 25 bytes, only 24 provided.
     let mut bad = vec![0xF0, 10];
     bad.extend(core::iter::repeat_n(b'x', 24));
-    assert_eq!(decompress_into(&bad, &mut out), Err(DecodeError));
+    assert_eq!(decompress_into(&bad, &mut out), Err(Error::Malformed));
 }
 
 #[test]
@@ -412,21 +438,21 @@ fn malformed_truncated_offset_and_match_length() {
     // 4 literals + 1-byte truncated offset (not end of block since 1 extra byte remains).
     assert_eq!(
         decompress_into(&[0x40, b'a', b'b', b'c', b'd', 0x01], &mut out),
-        Err(DecodeError)
+        Err(Error::Malformed)
     );
 
     // Extended match length with missing length byte (0x4F = 4 lit, 15+ match).
     assert_eq!(
         decompress_into(&[0x4F, b'a', b'b', b'c', b'd', 4, 0], &mut out),
-        Err(DecodeError)
+        Err(Error::Malformed)
     );
 
     // Extended match length with unterminated 0xFF run in fastloop and safe path.
     for n in [1usize, 4, 16] {
         let mut bad = vec![0x4F, b'a', b'b', b'c', b'd', 4, 0];
         bad.extend(core::iter::repeat_n(0xFF, n));
-        assert_eq!(decompress_into(&bad, &mut out), Err(DecodeError));
-        assert_eq!(decompress_into(&bad, &mut out[..32]), Err(DecodeError));
+        assert_eq!(decompress_into(&bad, &mut out), Err(Error::Malformed));
+        assert_eq!(decompress_into(&bad, &mut out[..32]), Err(Error::Malformed));
     }
 }
 
@@ -437,12 +463,15 @@ fn malformed_zero_offset_fastloop_and_safe_path() {
     assert!(block.len() >= 18);
     let mut small = [0u8; 32];
     let mut large = [0u8; 256];
-    assert_eq!(decompress_into(&block, &mut small), Err(DecodeError));
-    assert_eq!(decompress_into(&block, &mut large), Err(DecodeError));
+    assert_eq!(decompress_into(&block, &mut small), Err(Error::Malformed));
+    assert_eq!(decompress_into(&block, &mut large), Err(Error::Malformed));
 
     // Zero offset with extended match length.
     let block_ext = encode_single_match_block(b"abcdefgh", 0, 30, b"0123456789AB");
-    assert_eq!(decompress_into(&block_ext, &mut large), Err(DecodeError));
+    assert_eq!(
+        decompress_into(&block_ext, &mut large),
+        Err(Error::Malformed)
+    );
 }
 
 #[test]
@@ -452,27 +481,27 @@ fn malformed_offset_exceeding_output_length() {
 
     // op == 0, offset == 1 (no literals before match).
     let no_lit = encode_single_match_block(b"", 1, 4, b"0123456789AB");
-    assert_eq!(decompress_into(&no_lit, &mut large), Err(DecodeError));
-    assert_eq!(decompress_into(&no_lit, &mut small), Err(DecodeError));
+    assert_eq!(decompress_into(&no_lit, &mut large), Err(Error::Malformed));
+    assert_eq!(decompress_into(&no_lit, &mut small), Err(Error::Malformed));
 
     // op == 4, offset == 5, 8, 16, 65535 (covers offset < 8 and offset >= 8 guards).
     for bad_offset in [5u16, 8, 16, 255, u16::MAX] {
         let blk = encode_single_match_block(b"abcd", bad_offset, 6, b"0123456789AB");
         assert_eq!(
             decompress_into(&blk, &mut large),
-            Err(DecodeError),
+            Err(Error::Malformed),
             "fastloop bad_offset={bad_offset}"
         );
         assert_eq!(
             decompress_into(&blk, &mut small),
-            Err(DecodeError),
+            Err(Error::Malformed),
             "safe bad_offset={bad_offset}"
         );
 
         let blk_ext = encode_single_match_block(b"abcd", bad_offset, 25, b"0123456789AB");
         assert_eq!(
             decompress_into(&blk_ext, &mut large),
-            Err(DecodeError),
+            Err(Error::Malformed),
             "fastloop ext bad_offset={bad_offset}"
         );
     }
@@ -485,22 +514,34 @@ fn malformed_output_buffer_overflow_and_trailing_garbage() {
     let mut exact = vec![0u8; 36];
     assert_eq!(decompress_into(&valid, &mut exact), Ok(36));
     let mut short = vec![0u8; 35];
-    assert_eq!(decompress_into(&valid, &mut short), Err(DecodeError));
+    assert_eq!(
+        decompress_into(&valid, &mut short),
+        Err(Error::OutputTooSmall)
+    );
 
     // Trailing garbage after a valid literal-only block.
     let mut with_garbage = push_literal_only_block(b"hello");
     with_garbage.push(0x00);
     let mut out = [0u8; 64];
-    assert_eq!(decompress_into(&with_garbage, &mut out), Err(DecodeError));
+    assert_eq!(
+        decompress_into(&with_garbage, &mut out),
+        Err(Error::Malformed)
+    );
 
     // Trailing garbage after a valid match + final literals block.
     let mut match_garbage = valid.clone();
     match_garbage.extend_from_slice(&[0x00, 0x01, 0x02]);
-    assert_eq!(decompress_into(&match_garbage, &mut out), Err(DecodeError));
+    assert_eq!(
+        decompress_into(&match_garbage, &mut out),
+        Err(Error::Malformed)
+    );
 
     // Block ending right after a match with no final literal sequence.
     let no_final_lits = [0x40, b'a', b'b', b'c', b'd', 4, 0];
-    assert_eq!(decompress_into(&no_final_lits, &mut out), Err(DecodeError));
+    assert_eq!(
+        decompress_into(&no_final_lits, &mut out),
+        Err(Error::Malformed)
+    );
 }
 
 #[test]
@@ -510,7 +551,7 @@ fn framed_lz4_header_and_all_single_byte_inputs_never_panic() {
         0x04, 0x22, 0x4D, 0x18, 0x64, 0x40, 0xA7, 0x00, 0x00, 0x00, 0x00,
     ];
     let mut out = [0u8; 128];
-    assert_eq!(decompress_into(&lz4_frame, &mut out), Err(DecodeError));
+    assert_eq!(decompress_into(&lz4_frame, &mut out), Err(Error::Malformed));
 
     // Every possible 1-byte input across multiple buffer sizes.
     for b in 0u8..=255 {
@@ -521,12 +562,12 @@ fn framed_lz4_header_and_all_single_byte_inputs_never_panic() {
                 if b == 0 {
                     assert_eq!(res, Ok(0));
                 } else {
-                    assert_eq!(res, Err(DecodeError));
+                    assert_eq!(res, Err(Error::Malformed));
                 }
             } else if (b >> 4) == 0 {
                 assert_eq!(res, Ok(0));
             } else {
-                assert_eq!(res, Err(DecodeError));
+                assert_eq!(res, Err(Error::Malformed));
             }
         }
     }

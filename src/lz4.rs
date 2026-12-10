@@ -10,15 +10,15 @@
 //!   expected uncompressed payload.
 //! - Vendored from the `cogzilla-lz4` crate: zero dependencies, zero heap allocations, and no
 //!   `unsafe` code.
-//! - Main public items: [`decompress_into`] and [`DecodeError`].
+//! - Main public items: [`decompress_into`] and [`Error`].
 //!
 //! # Example
 //!
 //! Decode a literal-only block, a back-reference match block, and verify invalid input returns
-//! [`DecodeError`]:
+//! an [`Error`]:
 //!
 //! ```
-//! use blosc_decode::lz4::{DecodeError, decompress_into};
+//! use blosc_decode::lz4::{Error, decompress_into};
 //!
 //! // Literal-only LZ4 block encoding b"hello" (token 0x50 = 5 literals, 0 match).
 //! let literal_block = [0x50, b'h', b'e', b'l', b'l', b'o'];
@@ -36,20 +36,36 @@
 //! let n = decompress_into(&match_block, &mut decoded)?;
 //! assert_eq!(&decoded[..n], b"abcdabcdabcd!done");
 //!
-//! // Truncated or malformed blocks are rejected with DecodeError.
-//! assert_eq!(decompress_into(&[0x50, b'h'], &mut out), Err(DecodeError));
-//! # Ok::<(), DecodeError>(())
+//! // A truncated block is malformed; a valid block that does not fit is reported separately.
+//! assert_eq!(decompress_into(&[0x50, b'h'], &mut out), Err(Error::Malformed));
+//! assert_eq!(decompress_into(&match_block, &mut out), Err(Error::OutputTooSmall));
+//! # Ok::<(), Error>(())
 //! ```
 
-/// The input is not a valid LZ4 block for this output buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DecodeError;
+/// Why [`decompress_into`] rejected a block.
+///
+/// Errors are reported at the first point where decoding cannot continue, so a block that is
+/// both malformed further on *and* too large for `dst` may report either variant.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Error {
+    /// The block (as far as it was read) is well-formed but needs more output space than
+    /// `dst` provides: a literal run or match would end past `dst`, or past the point where
+    /// the LZ4 end-of-block rules (`MFLIMIT`, `LASTLITERALS`) require it to stop.
+    OutputTooSmall,
+    /// The block is not valid LZ4: empty or truncated input, a match offset of zero or before
+    /// the start of the output, a length overflow, or trailing bytes after the final literals.
+    Malformed,
+}
 
-impl core::error::Error for DecodeError {}
+impl core::error::Error for Error {}
 
-impl core::fmt::Display for DecodeError {
+impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("invalid LZ4 block")
+        f.write_str(match self {
+            Self::OutputTooSmall => "LZ4 block does not fit in the output buffer",
+            Self::Malformed => "malformed LZ4 block",
+        })
     }
 }
 
@@ -63,13 +79,13 @@ const RUN_MASK: usize = (1 << (8 - ML_BITS)) - 1;
 
 /// Read a variable-length extension starting at `src[*ip..]`.
 #[inline(always)]
-fn read_var_len(src: &[u8], ip: &mut usize, ilimit: usize) -> Result<usize, DecodeError> {
+fn read_var_len(src: &[u8], ip: &mut usize, ilimit: usize) -> Result<usize, Error> {
     let mut pos = *ip;
     if pos >= ilimit {
-        return Err(DecodeError);
+        return Err(Error::Malformed);
     }
     let Some(&first) = src.get(pos) else {
-        return Err(DecodeError);
+        return Err(Error::Malformed);
     };
     pos += 1;
     let mut length = first as usize;
@@ -87,7 +103,7 @@ fn read_var_len(src: &[u8], ip: &mut usize, ilimit: usize) -> Result<usize, Deco
                 pos += 8;
                 length = length.wrapping_add(8 * 255);
                 if core::mem::size_of::<usize>() < 8 && length > usize::MAX / 2 {
-                    return Err(DecodeError);
+                    return Err(Error::Malformed);
                 }
                 continue;
             }
@@ -97,15 +113,15 @@ fn read_var_len(src: &[u8], ip: &mut usize, ilimit: usize) -> Result<usize, Deco
 
     loop {
         let Some(&s) = src.get(pos) else {
-            return Err(DecodeError);
+            return Err(Error::Malformed);
         };
         pos += 1;
         length = length.wrapping_add(s as usize);
         if pos > ilimit {
-            return Err(DecodeError);
+            return Err(Error::Malformed);
         }
         if core::mem::size_of::<usize>() < 8 && length > usize::MAX / 2 {
-            return Err(DecodeError);
+            return Err(Error::Malformed);
         }
         if s != 255 {
             break;
@@ -389,22 +405,38 @@ enum Entry {
 ///
 /// # Errors
 ///
-/// Returns [`DecodeError`] if `src` is empty (except `[0]` for an empty output), truncated,
-/// contains an out-of-bounds back-reference offset, violates LZ4 end-of-block rules, or
-/// decompresses to more bytes than `dst.len()`.
-pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError> {
+/// Returns [`Error::Malformed`] if `src` is empty (except `[0]` for an empty output), truncated,
+/// contains an out-of-bounds back-reference offset or violates the LZ4 end-of-block rules, and
+/// [`Error::OutputTooSmall`] if the block needs more than `dst.len()` bytes of output. The
+/// contents of `dst` are unspecified after an error.
+pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
     let iend = src.len();
     let oend = dst.len();
 
     if oend == 0 {
-        return if iend == 1 && src[0] == 0 {
-            Ok(0)
-        } else {
-            Err(DecodeError)
+        // `LZ4_decompress_safe` accepts only `[0]` for an empty output. A block whose first
+        // literal run is present needs output space; anything else is malformed (a first
+        // sequence without literals starts with a match, which has nothing to reference).
+        if src == [0] {
+            return Ok(0);
+        }
+        let Some(&token) = src.first() else {
+            return Err(Error::Malformed);
         };
+        let mut ip = 1;
+        let mut lit_len = usize::from(token) >> ML_BITS;
+        if lit_len == RUN_MASK {
+            lit_len += read_var_len(src, &mut ip, iend.saturating_sub(RUN_MASK))?;
+        }
+        let literals_present = ip.checked_add(lit_len).is_some_and(|end| end <= iend);
+        return Err(if lit_len > 0 && literals_present {
+            Error::OutputTooSmall
+        } else {
+            Error::Malformed
+        });
     }
     if iend == 0 {
-        return Err(DecodeError);
+        return Err(Error::Malformed);
     }
 
     let mut ip: usize = 0;
@@ -439,7 +471,7 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
                 let addl = read_var_len(src, &mut ip, iend_minus_15)?;
                 length = length.wrapping_add(addl);
                 if op.checked_add(length).is_none() || ip.checked_add(length).is_none() {
-                    return Err(DecodeError);
+                    return Err(Error::Malformed);
                 }
                 if op + length > lit_oend || ip + length > lit_iend {
                     entry = Entry::SafeLiteralCopy;
@@ -468,7 +500,7 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
                 let addl = read_var_len(src, &mut ip, iend_minus_4)?;
                 length = length.wrapping_add(addl).wrapping_add(MINMATCH);
                 if op.checked_add(length).is_none() {
-                    return Err(DecodeError);
+                    return Err(Error::Malformed);
                 }
                 if op + length >= fast_oend {
                     entry = Entry::SafeMatchCopy;
@@ -477,7 +509,7 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
             }
 
             if offset == 0 || offset > op {
-                return Err(DecodeError);
+                return Err(Error::Malformed);
             }
             copy_match_fastloop(dst, op, offset, length);
             op += length;
@@ -502,7 +534,7 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
                     }
 
                     let Some(&t) = src.get(ip) else {
-                        return Err(DecodeError);
+                        return Err(Error::Malformed);
                     };
                     ip += 1;
                     token = t as usize;
@@ -534,7 +566,7 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
                         let addl = read_var_len(src, &mut ip, iend_minus_15)?;
                         length = length.wrapping_add(addl);
                         if op.checked_add(length).is_none() || ip.checked_add(length).is_none() {
-                            return Err(DecodeError);
+                            return Err(Error::Malformed);
                         }
                     }
                 }
@@ -544,8 +576,21 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
                     || oend < MFLIMIT
                     || iend < 2 + 1 + LASTLITERALS
                 {
-                    if ip.wrapping_add(length) != iend || cpy > oend {
-                        return Err(DecodeError);
+                    let lit_end = ip.wrapping_add(length);
+                    if lit_end != iend {
+                        // Not the final literal run. If the input cannot hold the match offset
+                        // and last literals that must follow, the block is malformed; otherwise
+                        // the run ends too close to the end of `dst` (`MFLIMIT`).
+                        let input_short = lit_end > iend.saturating_sub(2 + 1 + LASTLITERALS)
+                            || iend < 2 + 1 + LASTLITERALS;
+                        return Err(if input_short {
+                            Error::Malformed
+                        } else {
+                            Error::OutputTooSmall
+                        });
+                    }
+                    if cpy > oend {
+                        return Err(Error::OutputTooSmall);
                     }
                     dst[op..cpy].copy_from_slice(&src[ip..ip + length]);
                     op = cpy;
@@ -564,19 +609,20 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
                 let addl = read_var_len(src, &mut ip, iend_minus_4)?;
                 length = length.wrapping_add(addl);
                 if op.checked_add(length).is_none() {
-                    return Err(DecodeError);
+                    return Err(Error::Malformed);
                 }
             }
             length = length.wrapping_add(MINMATCH);
         }
         if offset == 0 || offset > op {
-            return Err(DecodeError);
+            return Err(Error::Malformed);
         }
         let Some(cpy) = op.checked_add(length) else {
-            return Err(DecodeError);
+            return Err(Error::Malformed);
         };
         if oend < LASTLITERALS || cpy > oend - LASTLITERALS {
-            return Err(DecodeError);
+            // A valid block ends every match at least `LASTLITERALS` bytes before its end.
+            return Err(Error::OutputTooSmall);
         }
         copy_match_general(dst, op, offset, length);
         op = cpy;
