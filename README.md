@@ -6,7 +6,7 @@ Not yet published to crates.io.
 
 ## What it does
 
-- **Compressors:** `blosclz` (in-crate), `lz4` / `lz4hc` (vendored safe block decoder matching `lz4` 1.10.0 acceptance rules, except that it rejects the spec-invalid zero match offset that `LZ4_decompress_safe` decodes as zeros), `zlib` (in-crate 1-shot RFC 1950/1951 decoder), and `zstd` (`ruzstd`).
+- **Compressors:** `blosclz` (in-crate), `lz4` / `lz4hc` (vendored safe block decoder matching `lz4` 1.10.0 acceptance rules, except that it rejects the spec-invalid zero match offset that `LZ4_decompress_safe` decodes as zeros), `zlib` (in-crate 1-shot RFC 1950/1951 decoder), and `zstd` (in-crate 1-shot RFC 8878 decoder).
 - **Filters:** byte `shuffle` and `bitshuffle` (split and non-split blocks), also exposed directly in `shuffle::*`.
 - **Hostile-input bounds:** before allocating, checks the declared output size (default cap 128 MiB) and an upper-bound estimate of total working memory — output, one block of filter scratch, and sub-codec workspace such as the zstd window (default cap 256 MiB) — against `DecodeLimits`, and validates the whole block-offset/stream table. zstd frames may not declare a window larger than their stream needs.
 - **c-blosc version policy:** like c-blosc 1.x, non-empty buffers must carry format version 2 and compressed buffers sub-codec version 1; anything else is `Error::Unsupported`.
@@ -19,7 +19,7 @@ Not yet published to crates.io.
 |---------|---------|--------|
 | `std`   | yes     | Link `std`. Without it the crate is `no_std + alloc`. |
 | `zlib`  | yes     | `zlib` sub-codec (in-crate RFC 1950/1951 decoder; works without `std`). |
-| `zstd`  | yes     | `zstd` sub-codec via `ruzstd` (works without `std`). |
+| `zstd`  | yes     | `zstd` sub-codec (in-crate RFC 8878 decoder; works without `std`). |
 | `simd`  | no      | Runtime-dispatched AVX2 SIMD for `shuffle`/`bitshuffle` on `x86_64` (opt-in `unsafe`). |
 
 `blosclz`, `lz4`/`lz4hc` and both shuffle filters are always built. A WASM build that only needs `lz4`/`blosclz` can use `default-features = false`. Buffers that need a disabled sub-codec fail with `Error::Unsupported(Unsupported::CodecDisabled(_))`.

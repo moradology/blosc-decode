@@ -2,7 +2,7 @@
 //!
 //! Parses the 16-byte Blosc header and block offset table, decodes each block/stream with
 //! `blosclz` (in-crate), `lz4` (vendored safe decoder), `zlib` (in-crate decoder, feature
-//! `zlib`) or `zstd` (`ruzstd`, feature `zstd`), and applies the header's `shuffle` or
+//! `zlib`) or `zstd` (in-crate decoder, feature `zstd`), and applies the header's `shuffle` or
 //! `bitshuffle` inverse filter.
 
 use alloc::vec::Vec;
@@ -23,22 +23,18 @@ const BLOSC_CODEC_VERSION_FORMAT: u8 = 1;
 
 /// Upper bound on the zlib inflate state (32 KiB window plus tables).
 const ZLIB_WORKSPACE_BYTES: usize = 64 * 1024;
-/// Upper bound on the size-independent part of the zstd decoder state: one 128 KiB block in
-/// flight, ring-buffer growth slack and entropy tables.
-const ZSTD_FIXED_WORKSPACE_BYTES: usize = 1024 * 1024;
-/// Number of window-sized buffers `ruzstd` can hold at once. Its ring buffer reserves
-/// `(window + block - slack).next_power_of_two() + slack + 1` bytes (up to about twice the
-/// window) and allocates that replacement *before* freeing the previous buffer (itself up to
-/// one window plus slack), so peak usage is about three windows.
-const ZSTD_WINDOW_COPIES: usize = 3;
+/// Upper bound on the in-crate zstd decoder state (~14.5 KiB FSE/Huffman tables + up to
+/// 128 KiB retained literals buffer; output is written directly into `dst` with no ring buffer).
+const ZSTD_WORKSPACE_BYTES: usize = 256 * 1024;
 /// Smallest window a zstd frame can declare (`1 << ZSTD_WINDOWLOG_ABSOLUTEMIN`).
+#[cfg(feature = "zstd")]
 const ZSTD_MIN_WINDOW: usize = 1 << 10;
 
 /// Largest zstd window accepted for a stream that decodes to `stream_len` bytes.
 ///
 /// zstd clamps the window of a frame with a known source size to the next power of two of that
-/// size (and c-blosc frames are single-segment, so window == content size). The decoder
-/// reserves the declared window up front, so anything larger is a memory-amplification vector.
+/// size (and c-blosc frames are single-segment, so window == content size).
+#[cfg(feature = "zstd")]
 fn zstd_window_cap(stream_len: usize) -> usize {
     stream_len
         .max(ZSTD_MIN_WINDOW)
@@ -48,12 +44,10 @@ fn zstd_window_cap(stream_len: usize) -> usize {
 
 /// Upper bound on the transient sub-codec workspace needed to decode one stream of at most
 /// `stream_len` bytes.
-fn codec_workspace_bytes(compressor: Compressor, stream_len: usize) -> usize {
+fn codec_workspace_bytes(compressor: Compressor, _stream_len: usize) -> usize {
     match compressor {
         Compressor::Zlib => ZLIB_WORKSPACE_BYTES,
-        Compressor::Zstd => zstd_window_cap(stream_len)
-            .saturating_mul(ZSTD_WINDOW_COPIES)
-            .saturating_add(ZSTD_FIXED_WORKSPACE_BYTES),
+        Compressor::Zstd => ZSTD_WORKSPACE_BYTES,
         Compressor::BloscLz | Compressor::Lz4 => 0,
     }
 }
@@ -428,11 +422,7 @@ struct CodecScratch {
     #[cfg(feature = "zlib")]
     zlib: Option<alloc::boxed::Box<crate::zlib::ZlibScratch>>,
     #[cfg(feature = "zstd")]
-    zstd: Option<alloc::boxed::Box<ruzstd::decoding::FrameDecoder>>,
-    /// Largest zstd stream decoded with `self.zstd`, used to bound its retained workspace
-    /// in [`Scratch::allocated_bytes`].
-    #[cfg(feature = "zstd")]
-    zstd_max_stream_len: usize,
+    zstd: Option<alloc::boxed::Box<crate::zstd::ZstdScratch>>,
 }
 
 impl CodecScratch {
@@ -445,10 +435,7 @@ impl CodecScratch {
         }
         #[cfg(feature = "zstd")]
         if self.zstd.is_some() {
-            total = total.saturating_add(codec_workspace_bytes(
-                Compressor::Zstd,
-                self.zstd_max_stream_len,
-            ));
+            total = total.saturating_add(ZSTD_WORKSPACE_BYTES);
         }
         total
     }
@@ -457,6 +444,12 @@ impl CodecScratch {
     fn zlib_scratch(&mut self) -> &mut crate::zlib::ZlibScratch {
         self.zlib
             .get_or_insert_with(|| alloc::boxed::Box::new(crate::zlib::ZlibScratch::new()))
+    }
+
+    #[cfg(feature = "zstd")]
+    fn zstd_scratch(&mut self) -> &mut crate::zstd::ZstdScratch {
+        self.zstd
+            .get_or_insert_with(|| alloc::boxed::Box::new(crate::zstd::ZstdScratch::new()))
     }
 }
 
@@ -1424,59 +1417,13 @@ fn inflate_zlib_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> O
 #[cfg(feature = "zstd")]
 /// Decode a single zstd frame into exactly `dst`; extra output beyond `dst.len()` is an error.
 fn zstd_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Result<usize, &'static str> {
-    use ruzstd::decoding::BlockDecodingStrategy;
-    use ruzstd::io::Read;
-    if src.len() < 4 {
-        return Err("truncated zstd frame");
-    }
-    check_zstd_frame_header(src, dst.len())?;
-    let had_zstd = codecs.zstd.is_some();
-    let dec = codecs
-        .zstd
-        .get_or_insert_with(|| alloc::boxed::Box::new(ruzstd::decoding::FrameDecoder::new()));
-    dec.set_max_window_size(zstd_window_cap(dst.len()) as u64);
-    let mut cursor = src;
-    if dec.reset(&mut cursor).is_err() {
-        if !had_zstd {
-            codecs.zstd = None;
-        }
-        return Err("invalid zstd frame header");
-    }
-    codecs.zstd_max_stream_len = codecs.zstd_max_stream_len.max(dst.len());
-    let mut total = 0usize;
-    loop {
-        if !dec.is_finished() {
-            dec.decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBlocks(1))
-                .map_err(|_| "corrupt zstd frame")?;
-        }
-        while dec.can_collect() > 0 {
-            if total == dst.len() {
-                return Err("frame decodes to more bytes than expected");
-            }
-            let n = dec
-                .read(&mut dst[total..])
-                .map_err(|_| "corrupt zstd frame")?;
-            if n == 0 {
-                return Err("corrupt zstd frame");
-            }
-            total += n;
-        }
-        if dec.is_finished() && dec.can_collect() == 0 {
-            break;
-        }
-    }
-    if !cursor.is_empty() {
-        return Err("trailing bytes after zstd frame");
-    }
-    if let Some(stored) = dec.get_checksum_from_data()
-        && dec.get_calculated_checksum() != Some(stored)
-    {
-        return Err("zstd content checksum mismatch");
-    }
-    Ok(total)
+    let hdr = crate::zstd::validate_frame_header(src, Some(dst.len()), zstd_window_cap(dst.len()))
+        .map_err(|_| "invalid zstd frame header")?;
+    crate::zstd::decompress_parsed_into(src, dst, hdr, codecs.zstd_scratch())
+        .map_err(|_| "corrupt zstd frame")
 }
 
-#[cfg(feature = "zstd")]
+#[cfg(all(test, feature = "zstd"))]
 /// Validate the zstd frame header of a stream expected to decode to `expected` bytes.
 ///
 /// Rejects skippable frames, frames whose declared content size differs from `expected`, and

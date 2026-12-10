@@ -106,7 +106,7 @@ fn steady_state_zero_allocs_all_codecs_and_filters() {
     ]);
 
     #[cfg(feature = "zstd")]
-    let zstd_cases: &[(&str, &str, &str)] = &[
+    cases.extend([
         (
             "zstd_bitshuffle_f4_4096",
             "blosc_reference/zstd_bitshuffle_f4_4096.blosc",
@@ -127,7 +127,7 @@ fn steady_state_zero_allocs_all_codecs_and_filters() {
             "blosc_reference/zstd_bitshuffle_t12_256.blosc",
             "blosc_reference/zstd_bitshuffle_t12_256.raw",
         ),
-    ];
+    ]);
 
     for (name, rel_blosc, rel_raw) in cases {
         let enc = std::fs::read(base.join(rel_blosc)).unwrap();
@@ -225,46 +225,5 @@ fn steady_state_zero_allocs_all_codecs_and_filters() {
             warm_allocs, 0,
             "zstd_rle_64: expected 0 steady-state allocations"
         );
-
-        // 2) General c-blosc zstd fixtures:
-        //    `FrameDecoder` reuse eliminates all ring-buffer, literals, sequences, block-content,
-        //    and Huffman/FSE table allocations. Upstream `ruzstd 0.9.1` still allocates twice per
-        //    `ModeType::Predefined` FSE table (once in `maybe_update_fse_tables` via
-        //    `&Vec::from(&*_DEFAULT_DISTRIBUTION[..])` and once in `FSETable::build_from_probabilities`
-        //    via `probs.to_vec()`), totaling at most 6 tiny allocations (<= 944 B) per zstd block.
-        for &(name, rel_blosc, rel_raw) in zstd_cases {
-            let enc = std::fs::read(base.join(rel_blosc)).unwrap();
-            let raw = std::fs::read(base.join(rel_raw)).unwrap();
-            let mut out = vec![0u8; raw.len()];
-            let mut scratch = Scratch::new();
-
-            let (n, cold_allocs, cold_bytes) = measure_allocs(|| {
-                decompress_into_with_scratch(&enc, &mut out, &mut scratch).unwrap()
-            });
-            assert_eq!(n, raw.len(), "{name} cold len");
-            assert_eq!(out, raw, "{name} cold bytes");
-
-            out.fill(0xAA);
-            let (n, warm_allocs, warm_bytes) = measure_allocs(|| {
-                decompress_into_with_scratch(&enc, &mut out, &mut scratch).unwrap()
-            });
-            assert_eq!(n, raw.len(), "{name} warm len");
-            assert_eq!(out, raw, "{name} warm bytes");
-            eprintln!(
-                "{name:<28} cold: {cold_allocs:>3} allocs ({cold_bytes:>8} B) | warm: {warm_allocs:>3} allocs ({warm_bytes:>8} B)"
-            );
-
-            let chunk = Chunk::open(&enc, DecodeLimits::new(out.len())).unwrap();
-            let max_predefined_allocs = 6 * chunk.nblocks();
-            let max_predefined_bytes = 944 * chunk.nblocks();
-            assert!(
-                warm_allocs <= max_predefined_allocs && warm_bytes <= max_predefined_bytes,
-                "{name}: unexpected steady-state zstd allocations: {warm_allocs} ({warm_bytes} B)"
-            );
-            assert!(
-                warm_bytes * 20 < cold_bytes,
-                "{name}: expected >95% byte allocation reduction (cold={cold_bytes}, warm={warm_bytes})"
-            );
-        }
     }
 }

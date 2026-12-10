@@ -276,8 +276,8 @@ fn reference_fixtures() -> Vec<(String, Vec<u8>, Vec<u8>)> {
 fn working_limit_is_enforced_before_allocation() {
     let buf = zstd_chunk(&zstd_rle_64(7), 64, 1, 0);
     let dec = Chunk::open(&buf, DecodeLimits::new(64)).unwrap();
-    // 64 output bytes + ring-buffer growth peak (3 x the 1 KiB minimum window) + fixed codec state; no filter.
-    let required = 64 + ZSTD_WINDOW_COPIES * ZSTD_MIN_WINDOW + ZSTD_FIXED_WORKSPACE_BYTES;
+    // 64 output bytes + fixed zstd codec workspace; no filter.
+    let required = 64 + ZSTD_WORKSPACE_BYTES;
     assert_eq!(dec.working_bytes_estimate(), required);
 
     let tight = DecodeLimits::new(64).with_max_working_bytes(required - 1);
@@ -311,7 +311,7 @@ fn working_limit_is_enforced_before_allocation() {
     );
     assert!(
         DecodeLimits::new(DecodeLimits::DEFAULT_MAX_DECODED_BYTES).max_working_bytes()
-            >= 3 * (128 << 20)
+            > DecodeLimits::DEFAULT_MAX_WORKING_BYTES
     );
 }
 
@@ -702,12 +702,11 @@ fn disabled_sub_codecs_are_unsupported_at_open() {
 
 #[cfg(feature = "zstd")]
 #[test]
-fn zstd_estimate_covers_ring_buffer_growth_overlap() {
-    // Growing the ring buffer holds the old (<= window + slack) and new (<= 2 x window + slack)
-    // allocations at once, so the window term must be at least three windows.
-    let window = 8usize << 20;
-    let estimate = codec_workspace_bytes(Compressor::Zstd, window);
-    assert!(estimate >= 3 * window + 2 * 2 * 128 * 1024);
+fn zstd_estimate_covers_scratch_and_literals_buffer() {
+    let estimate = codec_workspace_bytes(Compressor::Zstd, 8usize << 20);
+    assert!(
+        estimate >= core::mem::size_of::<crate::zstd::ZstdScratch>() + crate::zstd::MAX_BLOCK_SIZE
+    );
 }
 
 #[test]
