@@ -1129,7 +1129,7 @@ fn inflate_zlib_into(src: &[u8], dst: &mut [u8]) -> Option<usize> {
     let status = dec
         .decompress(src, dst, flate2::FlushDecompress::Finish)
         .ok()?;
-    if matches!(status, flate2::Status::StreamEnd) {
+    if matches!(status, flate2::Status::StreamEnd) && dec.total_in() == src.len() as u64 {
         usize::try_from(dec.total_out()).ok()
     } else {
         None
@@ -1159,6 +1159,9 @@ fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, &'static str> {
     let mut extra = [0u8; 1];
     if dec.read(&mut extra).map_err(|_| "corrupt zstd frame")? > 0 {
         return Err("frame decodes to more bytes than expected");
+    }
+    if !dec.get_ref().is_empty() {
+        return Err("trailing bytes after zstd frame");
     }
     let frame = dec.into_frame_decoder();
     if let Some(stored) = frame.get_checksum_from_data()

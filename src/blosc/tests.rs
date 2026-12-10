@@ -922,3 +922,32 @@ fn zstd_content_checksum_is_verified() {
         Err(Error::Codec { .. })
     ));
 }
+
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_trailing_bytes_and_second_frame_are_rejected() {
+    let mut frame = zstd_rle_64(7).to_vec();
+    frame.extend_from_slice(&zstd_rle_64(9));
+    assert!(matches!(
+        decompress_with(&zstd_chunk(&frame, 64, 1, 0), DecodeLimits::new(64)),
+        Err(Error::Codec { .. })
+    ));
+    let mut junk = zstd_rle_64(7).to_vec();
+    junk.push(0);
+    assert!(matches!(
+        decompress_with(&zstd_chunk(&junk, 64, 1, 0), DecodeLimits::new(64)),
+        Err(Error::Codec { .. })
+    ));
+}
+
+#[cfg(feature = "zlib")]
+#[test]
+fn zlib_trailing_bytes_are_rejected() {
+    let stream = [120u8, 156, 99, 101, 165, 12, 0, 0, 40, 224, 1, 65];
+    let mut out = [0u8; 64];
+    assert_eq!(inflate_zlib_into(&stream, &mut out), Some(64));
+    assert_eq!(out, [5u8; 64]);
+    let mut padded = stream.to_vec();
+    padded.push(0);
+    assert_eq!(inflate_zlib_into(&padded, &mut out), None);
+}
