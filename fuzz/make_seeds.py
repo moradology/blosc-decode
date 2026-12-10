@@ -62,7 +62,7 @@ def main() -> int:
         for k, (capacity, payload) in enumerate(subcodec_streams(frame, 1)):
             (lz4_dir / f"{name}__{k}").write_bytes(struct.pack("<I", capacity) + payload)
             n_lz4 += 1
-        for k, (capacity, payload) in enumerate(subcodec_streams(frame, 5)):
+        for k, (capacity, payload) in enumerate(subcodec_streams(frame, 4)):
             (zstd_dir / f"{name}__{k}_m0").write_bytes(
                 struct.pack("<IBB", capacity, 10, 0) + payload
             )
