@@ -197,6 +197,15 @@ pub(crate) fn unshuffle_planes_16(planes: [&[u8]; 16], dst: &mut [u8]) {
 ///
 /// Returns [`Error::InvalidArgument`] if `elem_size == 0` and [`Error::OutputTooSmall`] if
 /// `dst.len() < src.len()`.
+///
+/// ```
+/// use blosc_decode::shuffle::unshuffle_into;
+/// let shuffled = [1u8, 3, 2, 4]; // two 2-byte elements: [1, 2] and [3, 4]
+/// let mut out = [0u8; 4];
+/// unshuffle_into(&shuffled, &mut out, 2)?;
+/// assert_eq!(out, [1, 2, 3, 4]);
+/// # Ok::<(), blosc_decode::Error>(())
+/// ```
 pub fn unshuffle_into(src: &[u8], dst: &mut [u8], elem_size: usize) -> Result<(), Error> {
     if elem_size == 0 {
         return Err(Error::InvalidArgument("elementsize must be >= 1"));
@@ -225,6 +234,14 @@ pub fn unshuffle_into(src: &[u8], dst: &mut [u8], elem_size: usize) -> Result<()
 /// # Errors
 ///
 /// Returns [`Error::InvalidArgument`] if `elem_size == 0`.
+///
+/// ```
+/// use blosc_decode::shuffle::unshuffle_bytes_into;
+/// let mut out = Vec::new();
+/// unshuffle_bytes_into(&[1, 3, 2, 4], &mut out, 2)?;
+/// assert_eq!(out, [1, 2, 3, 4]);
+/// # Ok::<(), blosc_decode::Error>(())
+/// ```
 pub fn unshuffle_bytes_into(src: &[u8], dst: &mut Vec<u8>, elem_size: usize) -> Result<(), Error> {
     if elem_size == 0 {
         return Err(Error::InvalidArgument("elementsize must be >= 1"));
@@ -244,6 +261,13 @@ pub fn unshuffle_bytes_into(src: &[u8], dst: &mut Vec<u8>, elem_size: usize) -> 
 /// # Errors
 ///
 /// Returns [`Error::InvalidArgument`] if `elem_size == 0`.
+///
+/// ```
+/// use blosc_decode::shuffle::unshuffle_bytes;
+/// let out = unshuffle_bytes(&[1, 3, 2, 4], 2)?;
+/// assert_eq!(out, [1, 2, 3, 4]);
+/// # Ok::<(), blosc_decode::Error>(())
+/// ```
 pub fn unshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     unshuffle_bytes_into(src, &mut out, elem_size)?;
@@ -316,6 +340,16 @@ pub const fn unbitshuffle_scratch_len(len: usize, elem_size: usize) -> usize {
 /// Returns [`Error::InvalidArgument`] if `elem_size == 0`, [`Error::OutputTooSmall`] if
 /// `dst.len() < src.len()`, and [`Error::ScratchTooSmall`] if `scratch.len()` is smaller than
 /// [`unbitshuffle_scratch_len`]`(src.len(), elem_size)`.
+///
+/// ```
+/// use blosc_decode::shuffle::unbitshuffle_into;
+/// // 8 single-byte elements whose bit 0 is set and bits 1..7 are clear.
+/// let bitshuffled = [0xFFu8, 0, 0, 0, 0, 0, 0, 0];
+/// let mut out = [0u8; 8];
+/// unbitshuffle_into(&bitshuffled, &mut out, 1, &mut [])?;
+/// assert_eq!(out, [0x01; 8]);
+/// # Ok::<(), blosc_decode::Error>(())
+/// ```
 pub fn unbitshuffle_into(
     src: &[u8],
     dst: &mut [u8],
@@ -362,6 +396,15 @@ pub fn unbitshuffle_into(
 /// # Errors
 ///
 /// Returns [`Error::InvalidArgument`] if `elem_size == 0`.
+///
+/// ```
+/// use blosc_decode::shuffle::unbitshuffle_bytes_into;
+/// let mut out = Vec::new();
+/// let mut scratch = Vec::new();
+/// unbitshuffle_bytes_into(&[0xFF, 0, 0, 0, 0, 0, 0, 0], &mut out, 1, &mut scratch)?;
+/// assert_eq!(out, [0x01; 8]);
+/// # Ok::<(), blosc_decode::Error>(())
+/// ```
 pub fn unbitshuffle_bytes_into(
     src: &[u8],
     dst: &mut Vec<u8>,
@@ -390,6 +433,13 @@ pub fn unbitshuffle_bytes_into(
 /// # Errors
 ///
 /// Returns [`Error::InvalidArgument`] if `elem_size == 0`.
+///
+/// ```
+/// use blosc_decode::shuffle::unbitshuffle_bytes;
+/// let out = unbitshuffle_bytes(&[0xFF, 0, 0, 0, 0, 0, 0, 0], 1)?;
+/// assert_eq!(out, [0x01; 8]);
+/// # Ok::<(), blosc_decode::Error>(())
+/// ```
 pub fn unbitshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     unbitshuffle_bytes_into(src, &mut out, elem_size, &mut Vec::new())?;
@@ -487,12 +537,7 @@ fn unshuffle_tile256<const N: usize>(tile: &[[u8; 256]; N], dst: &mut [u8]) {
 /// `scratch` is working space for non-standard `elem_size` (not in `{1, 2, 4, 8, 16}`),
 /// sized to at least `unbitshuffle_scratch_len(src.len(), elem_size)`; standard widths
 /// `{1, 2, 4, 8, 16}` run completely scratch-free in L1D-resident stack tiles.
-pub(crate) fn unbitshuffle_slice(
-    src: &[u8],
-    dst: &mut [u8],
-    elem_size: usize,
-    scratch: &mut [u8],
-) {
+pub(crate) fn unbitshuffle_slice(src: &[u8], dst: &mut [u8], elem_size: usize, scratch: &mut [u8]) {
     debug_assert_eq!(src.len(), dst.len());
     debug_assert!(elem_size >= 1);
 

@@ -436,6 +436,21 @@ impl Header {
 /// across blocks and chunks with zero steady-state heap allocations. Use [`Self::shrink_to`] to
 /// cap retained block-staging capacity after an unusually large chunk without discarding cached
 /// sub-codec tables, or [`Self::clear`] to release all retained memory.
+///
+/// ```
+/// use blosc_decode::Scratch;
+/// # let mut buf = vec![2u8, 1, 0x02, 1];
+/// # for v in [3u32, 3, 19] { buf.extend_from_slice(&v.to_le_bytes()); }
+/// # buf.extend_from_slice(b"abc");
+/// let mut scratch = Scratch::new();
+/// let mut out = [0u8; 8];
+/// for chunk in [&buf, &buf] {
+///     let n = scratch.decompress_into(chunk, &mut out)?;
+///     assert_eq!(&out[..n], b"abc");
+/// }
+/// scratch.shrink_to(1 << 20);
+/// # Ok::<(), blosc_decode::Error>(())
+/// ```
 #[derive(Default)]
 pub struct Scratch {
     block_scratch: Vec<u8>,
@@ -1466,7 +1481,9 @@ fn zstd_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Result<us
         crate::zstd::Error::OutputTooSmall => "zstd output exceeds expected block/stream size",
         crate::zstd::Error::Malformed => "malformed zstd frame",
         crate::zstd::Error::BadChecksum => "zstd content checksum mismatch",
-        crate::zstd::Error::UnsupportedDictionary => "zstd frame requires an unsupported dictionary",
+        crate::zstd::Error::UnsupportedDictionary => {
+            "zstd frame requires an unsupported dictionary"
+        }
         crate::zstd::Error::WindowTooLarge => "zstd frame window exceeds stream cap",
     };
     let hdr = crate::zstd::validate_frame_header(src, Some(dst.len()), zstd_window_cap(dst.len()))

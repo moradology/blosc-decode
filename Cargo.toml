@@ -47,7 +47,10 @@ std = []
 zlib = []
 ## `zstd` sub-codec (in-crate RFC 8878 decoder; works without `std`).
 zstd = []
-## Enable runtime-dispatched SIMD (AVX2 on `x86_64`) for shuffle, bitshuffle, and zlib Adler-32.
+## Enable SIMD (AVX2 on `x86_64`) for shuffle, bitshuffle, and zlib Adler-32.
+## With `std` enabled, AVX2 is detected at runtime; without `std` (`no_std`), AVX2 is only
+## used when enabled at compile time (e.g. `-C target-feature=+avx2`), otherwise the safe
+## portable implementation is used.
 ## Off by default so the crate remains 100% `#![forbid(unsafe_code)]`.
 simd = []
 

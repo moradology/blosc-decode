@@ -203,8 +203,11 @@ fn steady_state_zero_allocs_all_codecs_and_filters() {
         // Warm call via `Scratch::decompress_into_with`: MUST perform 0 allocations/reallocations.
         out.fill(0x55);
         let limits = DecodeLimits::new(out.len());
-        let (n, with_allocs, with_bytes) =
-            measure_allocs(|| scratch.decompress_into_with(&enc, &mut out, limits).unwrap());
+        let (n, with_allocs, with_bytes) = measure_allocs(|| {
+            scratch
+                .decompress_into_with(&enc, &mut out, limits)
+                .unwrap()
+        });
         assert_eq!(n, raw.len(), "{name} with len");
         assert_eq!(out, raw, "{name} with bytes");
         assert_eq!(

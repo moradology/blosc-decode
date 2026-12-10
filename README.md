@@ -20,7 +20,7 @@ Not yet published to crates.io.
 | `std`   | yes     | Link `std`. Without it the crate is `no_std + alloc`. |
 | `zlib`  | yes     | `zlib` sub-codec (in-crate RFC 1950/1951 decoder; works without `std`). |
 | `zstd`  | yes     | `zstd` sub-codec (in-crate RFC 8878 decoder; works without `std`). |
-| `simd`  | no      | Runtime-dispatched AVX2 SIMD for `shuffle`/`bitshuffle` on `x86_64` (opt-in `unsafe`). |
+| `simd`  | no      | Runtime-dispatched AVX2 SIMD on `x86_64` for `shuffle`, `bitshuffle`, and `zlib` Adler-32 (opt-in `unsafe`). Without `std`, requires `-C target-feature=+avx2` at compile time (otherwise falls back to portable code). |
 
 `blosclz`, `lz4`/`lz4hc` and both shuffle filters are always built. A WASM build that only needs `lz4`/`blosclz` can use `default-features = false`. Buffers that need a disabled sub-codec fail with `Error::Unsupported(Unsupported::CodecDisabled(_))`.
 
@@ -42,8 +42,18 @@ fn main() -> Result<(), Error> {
     assert_eq!(decompress(&buf)?, b"abc");
     assert_eq!(decompress_with(&buf, DecodeLimits::new(1 << 20))?, b"abc");
 
+    // Reuse a `Scratch` across chunks for zero steady-state allocations.
+    let mut scratch = Scratch::new();
+    let mut out = [0u8; 3];
+    for chunk_bytes in [&buf, &buf] {
+        let n = scratch.decompress_into(chunk_bytes, &mut out)?;
+        assert_eq!(&out[..n], b"abc");
+    }
+    scratch.shrink_to(1 << 20); // cap retained block staging memory while keeping codec tables
+
     // Inspect the header without decoding.
-    assert_eq!(Header::parse(&buf[..Header::LEN])?.nbytes(), 3);
+    let header = Header::parse(&buf[..Header::LEN])?;
+    assert_eq!((header.nbytes(), header.nblocks()), (3, 1));
 
     // Block-by-block decoding from a prefix of a chunk.
     match Chunk::open_prefix(&buf[..8], buf.len(), DecodeLimits::default())? {
@@ -51,8 +61,7 @@ fn main() -> Result<(), Error> {
         PrefixOpen::Ready(_) => unreachable!(),
     }
     let chunk = Chunk::open(&buf, DecodeLimits::default())?;
-    let mut out = [0u8; 3];
-    chunk.decode_block_into(0, &mut out, &mut Scratch::new())?;
+    chunk.decode_block_into(0, &mut out, &mut scratch)?;
     assert_eq!(&out, b"abc");
     Ok(())
 }
@@ -61,7 +70,7 @@ fn main() -> Result<(), Error> {
 ## What this is not
 
 - **Decode-only, Blosc 1.x only.** No encoder, no Blosc2, no `snappy` sub-codec, and the reserved `BLOSC_DODELTA` flag is rejected with an error.
-- **Single-threaded decode only.** Enable the opt-in `simd` feature on `x86_64` for runtime-dispatched AVX2 `shuffle`/`bitshuffle` kernels (matching or beating single-threaded `c-blosc` in portable builds); if you need encoding, multi-threaded decoding, or Blosc2, wrap `c-blosc2`.
+- **Single-threaded decode only.** Enable the opt-in `simd` feature on `x86_64` for runtime-dispatched AVX2 `shuffle`, `bitshuffle`, and `zlib` Adler-32 kernels (matching or beating single-threaded `c-blosc` in portable builds; in `no_std` builds, compile with `-C target-feature=+avx2` to enable AVX2); if you need encoding, multi-threaded decoding, or Blosc2, wrap `c-blosc2`.
 - **No Zarr `scientific` filters** (`fixedscaleoffset`, `quantize`, `bitround`, etc.) — kept out to avoid pulling in Zarr metadata/dtype conventions.
 
 ## License

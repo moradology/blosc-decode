@@ -296,7 +296,10 @@ fn slice_unshuffle_and_unbitshuffle_into_validate_sizes_and_preserve_tail() {
         assert_eq!(unbitshuffle_scratch_len(src.len(), elem_size), 0);
         let mut big = [0xEEu8; 116];
         unshuffle_into(&src, &mut big, elem_size).unwrap();
-        assert_eq!(&big[..100], legacy_unshuffle_bytes(&src, elem_size).unwrap());
+        assert_eq!(
+            &big[..100],
+            legacy_unshuffle_bytes(&src, elem_size).unwrap()
+        );
         assert!(big[100..].iter().all(|&b| b == 0xEE));
 
         big.fill(0xDD);
