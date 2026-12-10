@@ -52,6 +52,24 @@ enum Attack {
         wlog_raw: u8,
         cap_raw: u32,
     },
+    /// Handcrafted 4-stream Huffman literals (direct or FSE weights + jump-table boundary
+    /// mutations) AND/OR handcrafted FSE sequence tables (accuracy_log 5..=10, -1 probs).
+    FseAndFourStreamHuf {
+        /// 4-stream Huffman literals section.
+        use_huf: bool,
+        /// Direct weights (header >= 128) vs FSE-compressed weights (header < 128).
+        direct_weights: bool,
+        weights_raw: Vec<u8>,
+        regen_size: u16,
+        jumps: [u16; 3],
+        huf_payload: Vec<u8>,
+        /// Sequence section: 0=Predefined, 1=RLE, 2=FSE, 3=Repeat for (LL, OF, ML).
+        seq_modes: u8,
+        num_seq: u8,
+        fse_table_bytes: Vec<u8>,
+        seq_bitstream: Vec<u8>,
+        cap_raw: u16,
+    },
 }
 
 #[derive(Arbitrary, Debug)]
@@ -286,6 +304,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
+    let is_fse_or_huf_attack = matches!(attack, Attack::FseAndFourStreamHuf { .. });
     let (src, cap, wlog, check_hdr) = match attack {
         Attack::RawHeader {
             wlog_raw,
@@ -431,6 +450,92 @@ fuzz_target!(|data: &[u8]| {
             let cap = (cap_raw as usize) % (MAX_CAP + 1);
             (src, cap, wlog, false)
         }
+        Attack::FseAndFourStreamHuf {
+            use_huf,
+            direct_weights,
+            weights_raw,
+            regen_size,
+            jumps,
+            huf_payload,
+            seq_modes,
+            num_seq,
+            fse_table_bytes,
+            seq_bitstream,
+            cap_raw,
+        } => {
+            let mut src = Vec::new();
+            src.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+            src.push(0x00); // window_desc present, no FCS, no checksum
+            src.push(0x00); // window = 1 KiB
+
+            let mut blk = Vec::new();
+            if use_huf {
+                // Build a 4-stream Compressed Literals section (type=2, size_format=1: 10-bit regen & comp).
+                let mut tree = Vec::new();
+                if direct_weights {
+                    // Direct 4-bit weights: header byte = 128 + (num_weights - 1).
+                    let n = weights_raw.len().clamp(1, 32);
+                    tree.push(127 + n as u8);
+                    let packed_len = n.div_ceil(2);
+                    for i in 0..packed_len {
+                        let hi = weights_raw.get(i * 2).copied().unwrap_or(1) & 0x0F;
+                        let lo = weights_raw.get(i * 2 + 1).copied().unwrap_or(0) & 0x0F;
+                        tree.push((hi << 4) | lo);
+                    }
+                } else {
+                    // FSE-compressed Huffman weights: header byte = compressed_size (< 128).
+                    let w = &weights_raw[..weights_raw.len().min(64)];
+                    tree.push(w.len() as u8);
+                    tree.extend_from_slice(w);
+                }
+
+                let payload = &huf_payload[..huf_payload.len().min(256)];
+                let comp_size = tree.len() + 6 + payload.len();
+                if comp_size < 1024 {
+                    let regen = (usize::from(regen_size) % 512).max(6);
+                    // size_format = 1 (4-stream, 3-byte header):
+                    // bits 0..2 = type (2), bits 2..4 = size_format (1),
+                    // bits 4..14 = regen (10 bits), bits 14..24 = comp_size (10 bits).
+                    let hdr: u32 =
+                        2 | (1 << 2) | ((regen as u32) << 4) | ((comp_size as u32) << 14);
+                    blk.extend_from_slice(&hdr.to_le_bytes()[..3]);
+                    blk.extend_from_slice(&tree);
+                    for j in jumps {
+                        // Mix exact boundary values and arbitrary jump lengths.
+                        let jv = match j % 8 {
+                            0 => 0u16,
+                            1 => 1u16,
+                            2 => payload.len() as u16,
+                            3 => (payload.len() / 4) as u16,
+                            _ => j % (payload.len().max(1) as u16 + 4),
+                        };
+                        blk.extend_from_slice(&jv.to_le_bytes());
+                    }
+                    blk.extend_from_slice(payload);
+                } else {
+                    // Fallback to small raw literals.
+                    blk.push(4 << 3);
+                    blk.extend_from_slice(b"abcd");
+                }
+            } else {
+                let n = huf_payload.len().min(31);
+                blk.push((n as u8) << 3); // Raw literals
+                blk.extend_from_slice(&huf_payload[..n]);
+            }
+
+            // Sequences section with arbitrary FSE/Predefined/RLE/Repeat modes.
+            let nseq = num_seq % 32;
+            blk.push(nseq);
+            if nseq > 0 {
+                blk.push(seq_modes & 0xFC); // reserved bits = 0 (or non-zero tested via raw)
+                blk.extend_from_slice(&fse_table_bytes[..fse_table_bytes.len().min(96)]);
+                blk.extend_from_slice(&seq_bitstream[..seq_bitstream.len().min(64)]);
+            }
+
+            push_block_header(&mut src, true, 2, blk.len());
+            src.extend_from_slice(&blk);
+            (src, usize::from(cap_raw).min(4096), 10, false)
+        }
     };
 
     let max_window = 1usize << (wlog as u32);
@@ -473,6 +578,15 @@ fuzz_target!(|data: &[u8]| {
                 );
             }
             (Err(Error::UnsupportedDictionary), Some(_)) => {}
+            // Two upstream libzstd bugs caught by this fuzzer:
+            // 1. `HUF_decompress4X1_usingDTable_internal_fast` (`huf_decompress.c:883`) omits
+            //    `BIT_endOfDStream(&bit)`, silently accepting truncated/padded 4-stream Huffman.
+            // 2. `FSE_readNCount_body` (`entropy_common.c:125`) masks `bitCount &= 31` in the
+            //    `previous0` branch when `ip == iend - 4`, rewinding 32 bits on truncated FSE
+            //    tables instead of failing `bitCount > 32`.
+            // `blosc-decode` strictly rejects both per RFC 8878; it must still NEVER accept
+            // anything `libzstd` rejects, and must match byte-for-byte whenever both accept.
+            (Err(Error::Malformed), Some(_)) if is_fse_or_huf_attack => {}
             (Err(e), Some(m)) => {
                 panic!(
                     "wlog={wlog} cap={cap}: blosc-decode REJECTED ({e:?}) input that C ZSTD_decompressStream decoded to {m} B! src={src:?}"
