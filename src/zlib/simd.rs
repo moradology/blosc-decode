@@ -19,7 +19,10 @@ unsafe fn hsum_epi32_u64(v: __m256i) -> u64 {
     a + b
 }
 
-/// Compute RFC 1950 Adler-32 using 2x-unrolled AVX2 `vpsadbw` + `vpmaddubsw` + `vpmaddwd`.
+/// Compute RFC 1950 Adler-32 using 4x-unrolled AVX2 `vpsadbw` + paired `vpmaddubsw` + `vpmaddwd`.
+///
+/// Two `vpmaddubsw` outputs (each <= `255 * 63 = 16065`) are summed in `i16` (`<= 32130 <= i16::MAX`)
+/// before a single `vpmaddwd`, halving `vpmaddwd` and `vpaddd` instructions per 64 bytes.
 ///
 /// # Safety
 /// Caller must ensure AVX2 is supported on the current CPU.
@@ -35,7 +38,7 @@ pub(super) unsafe fn adler32_avx2(data: &[u8]) -> u32 {
         9, 8, 7, 6, 5, 4, 3, 2, 1,
     );
 
-    // 160 blocks * 32 bytes = 5120 bytes per reduction chunk (even so 2x unroll is exact).
+    // 160 blocks * 32 bytes = 5120 bytes per reduction chunk (divisible by 4 for 4x unroll).
     const MAX_BLOCKS_PER_CHUNK: usize = 160;
 
     let mut ptr = data.as_ptr();
@@ -50,39 +53,57 @@ pub(super) unsafe fn adler32_avx2(data: &[u8]) -> u32 {
         let mut v_s2_a = zero;
         let mut v_s2_b = zero;
 
-        let pairs = blocks / 2;
+        let quads = blocks / 4;
         let mut i = 0;
-        while i < pairs {
-            let off = i * 64;
-            // SAFETY: `off + 64 <= pairs * 64 <= blocks * 32 <= rem`.
-            let (v0, v1) = unsafe {
+        while i < quads {
+            let off = i * 128;
+            // SAFETY: `off + 128 <= quads * 128 <= blocks * 32 <= rem`.
+            let (v0, v1, v2, v3) = unsafe {
                 (
                     _mm256_loadu_si256(ptr.add(off).cast::<__m256i>()),
                     _mm256_loadu_si256(ptr.add(off + 32).cast::<__m256i>()),
+                    _mm256_loadu_si256(ptr.add(off + 64).cast::<__m256i>()),
+                    _mm256_loadu_si256(ptr.add(off + 96).cast::<__m256i>()),
                 )
             };
             let sad0 = _mm256_sad_epu8(v0, zero);
             let sad1 = _mm256_sad_epu8(v1, zero);
-            let v_s1_mid = _mm256_add_epi32(v_s1, sad0);
-            v_s1_acc = _mm256_add_epi32(v_s1_acc, _mm256_add_epi32(v_s1, v_s1_mid));
-            v_s1 = _mm256_add_epi32(v_s1_mid, sad1);
+            let sad2 = _mm256_sad_epu8(v2, zero);
+            let sad3 = _mm256_sad_epu8(v3, zero);
 
-            let mad0 = _mm256_maddubs_epi16(v0, weights);
-            let mad1 = _mm256_maddubs_epi16(v1, weights);
-            v_s2_a = _mm256_add_epi32(v_s2_a, _mm256_madd_epi16(mad0, ones));
-            v_s2_b = _mm256_add_epi32(v_s2_b, _mm256_madd_epi16(mad1, ones));
+            let s1_1 = _mm256_add_epi32(v_s1, sad0);
+            let s1_2 = _mm256_add_epi32(s1_1, sad1);
+            let s1_3 = _mm256_add_epi32(s1_2, sad2);
+            let sum_01 = _mm256_add_epi32(v_s1, s1_1);
+            let sum_23 = _mm256_add_epi32(s1_2, s1_3);
+            v_s1_acc = _mm256_add_epi32(v_s1_acc, _mm256_add_epi32(sum_01, sum_23));
+            v_s1 = _mm256_add_epi32(s1_3, sad3);
+
+            // Pair `vpmaddubsw` results in `i16` before `vpmaddwd` (max `2 * 255 * 63 = 32130 <= 32767`).
+            let mad01 = _mm256_add_epi16(
+                _mm256_maddubs_epi16(v0, weights),
+                _mm256_maddubs_epi16(v1, weights),
+            );
+            let mad23 = _mm256_add_epi16(
+                _mm256_maddubs_epi16(v2, weights),
+                _mm256_maddubs_epi16(v3, weights),
+            );
+            v_s2_a = _mm256_add_epi32(v_s2_a, _mm256_madd_epi16(mad01, ones));
+            v_s2_b = _mm256_add_epi32(v_s2_b, _mm256_madd_epi16(mad23, ones));
             i += 1;
         }
 
-        if (blocks & 1) != 0 {
-            let off = pairs * 64;
-            // SAFETY: `off + 32 == blocks * 32 <= rem`.
+        let mut tail_idx = quads * 4;
+        while tail_idx < blocks {
+            let off = tail_idx * 32;
+            // SAFETY: `off + 32 <= blocks * 32 <= rem`.
             let v = unsafe { _mm256_loadu_si256(ptr.add(off).cast::<__m256i>()) };
             v_s1_acc = _mm256_add_epi32(v_s1_acc, v_s1);
             let sad = _mm256_sad_epu8(v, zero);
             v_s1 = _mm256_add_epi32(v_s1, sad);
             let mad = _mm256_maddubs_epi16(v, weights);
             v_s2_a = _mm256_add_epi32(v_s2_a, _mm256_madd_epi16(mad, ones));
+            tail_idx += 1;
         }
 
         let v_s2 = _mm256_add_epi32(v_s2_a, v_s2_b);
@@ -118,4 +139,394 @@ pub(super) unsafe fn adler32_avx2(data: &[u8]) -> u32 {
     }
 
     (s2 << 16) | s1
+}
+
+use super::{
+    Error, HUFFDEC_EXCEPTIONAL, HUFFDEC_SUBTABLE_POINTER, LITLEN_TABLE_SIZE, LITLEN_TABLEBITS,
+    LITLEN_TABLEMASK, OFFSET_TABLE_SIZE, OFFSET_TABLEBITS, OFFSET_TABLEMASK,
+};
+
+/// Runtime/compile-time AVX2 + BMI2 availability check.
+#[inline]
+pub(super) fn has_avx2_bmi2() -> bool {
+    #[cfg(all(target_feature = "avx2", target_feature = "bmi2"))]
+    {
+        true
+    }
+    #[cfg(all(
+        not(all(target_feature = "avx2", target_feature = "bmi2")),
+        feature = "std"
+    ))]
+    {
+        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("bmi2")
+    }
+    #[cfg(all(
+        not(all(target_feature = "avx2", target_feature = "bmi2")),
+        not(feature = "std")
+    ))]
+    {
+        false
+    }
+}
+
+/// Branchless 64-bit fastloop refill using an unaligned little-endian load.
+///
+/// Uses modulo-64 `bits` (only low 6 bits are meaningful, matching x86 `shlx` shift count),
+/// allowing callers to update `bits = bits.wrapping_sub(entry)` without masking `entry & 0xFF`.
+///
+/// # Safety
+/// Caller must ensure `in_ptr.add(8) <= in_end`.
+#[inline(always)]
+unsafe fn refill_ptr(in_ptr: &mut *const u8, bitbuf: &mut u64, bits: &mut u32) {
+    // SAFETY: Caller guarantees at least 8 readable bytes at `*in_ptr`.
+    let word = unsafe { core::ptr::read_unaligned((*in_ptr).cast::<u64>()) }.to_le();
+    *bitbuf |= word.wrapping_shl(*bits);
+    // SAFETY: `((!*bits) & 63) >> 3 <= 7`, and caller keeps `in_ptr` within the input slice.
+    *in_ptr = unsafe { (*in_ptr).add((((!*bits) & 63) >> 3) as usize) };
+    *bits |= 56;
+}
+
+/// AVX2+BMI2 DEFLATE Huffman fastloop with optional 2-symbol double-literal packing,
+/// BMI2 `bzhi`+`shrx` bit extraction, early `offset_table` preload, and 64-byte AVX2 match copies.
+///
+/// Monomorphized on `HAS_DOUBLE` so high-entropy / fixed blocks without double-literal entries
+/// emit constant-offset 1-byte literal stores with zero variable-increment overhead.
+///
+/// Returns `Ok(true)` if EOB was reached in the fastloop, `Ok(false)` if the caller should
+/// finish the remaining bytes in the exact tail loop.
+///
+/// # Safety
+/// - Caller must ensure AVX2 and BMI2 are supported on the current CPU.
+/// - `litlen_table` and `offset_table` must have been produced by `build_litlen_table` and
+///   `build_offset_table` (so all subtable indices are strictly in-bounds).
+#[target_feature(enable = "avx2", enable = "bmi2")]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
+    src: &[u8],
+    in_pos_io: &mut usize,
+    bitbuf_io: &mut u64,
+    bits_io: &mut u32,
+    dst: &mut [u8],
+    out_pos_io: &mut usize,
+    litlen_table: &[u32; LITLEN_TABLE_SIZE],
+    offset_table: &[u32; OFFSET_TABLE_SIZE],
+) -> Result<bool, Error> {
+    const FASTLOOP_IN_MARGIN: usize = 32;
+    const FASTLOOP_OUT_MARGIN: usize = 258 + 64 + 16;
+
+    if src.len() <= FASTLOOP_IN_MARGIN || dst.len() <= FASTLOOP_OUT_MARGIN {
+        return Ok(false);
+    }
+
+    let in_base = src.as_ptr();
+    // SAFETY: `*in_pos_io <= src.len()` and `src.len() > FASTLOOP_IN_MARGIN`.
+    let mut in_ptr = unsafe { in_base.add(*in_pos_io) };
+    // SAFETY: `src.len() > FASTLOOP_IN_MARGIN`.
+    let in_fast_limit = unsafe { in_base.add(src.len() - FASTLOOP_IN_MARGIN) };
+
+    let out_base = dst.as_mut_ptr();
+    // SAFETY: `*out_pos_io <= dst.len()` and `dst.len() > FASTLOOP_OUT_MARGIN`.
+    let mut out_ptr = unsafe { out_base.add(*out_pos_io) };
+    // SAFETY: `dst.len() > FASTLOOP_OUT_MARGIN`.
+    let out_fast_limit = unsafe { out_base.add(dst.len() - FASTLOOP_OUT_MARGIN) };
+
+    let ll_ptr = litlen_table.as_ptr();
+    let off_ptr = offset_table.as_ptr();
+
+    let mut bitbuf = *bitbuf_io;
+    let mut bits = *bits_io;
+    let mut hit_eob = false;
+
+    if in_ptr < in_fast_limit && out_ptr < out_fast_limit {
+        // Loop invariant: `(bits & 63) >= 56` and `entry` is preloaded from `bitbuf`.
+        // SAFETY: `in_ptr < in_fast_limit` guarantees >= 32 readable bytes.
+        unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
+        // SAFETY: Masked index `< 2048 < LITLEN_TABLE_SIZE`.
+        let mut entry = unsafe { *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK) };
+
+        while in_ptr < in_fast_limit && out_ptr < out_fast_limit {
+            // Fast literal path: up to 4 root-table entries (up to 8 bytes with double-literals).
+            // Starts with `(bits & 63) >= 56`; after 4 entries (`<= 44` bits), `(bits & 63) >= 12 >= 11`.
+            if (entry as i32) < 0 {
+                // SAFETY: `out_ptr < out_fast_limit` guarantees >= 338 writable bytes.
+                unsafe {
+                    if HAS_DOUBLE {
+                        core::ptr::write_unaligned(
+                            out_ptr.cast::<u16>(),
+                            ((entry >> 8) as u16).to_le(),
+                        );
+                        out_ptr = out_ptr.add(((entry >> 24) & 3) as usize);
+                    } else {
+                        *out_ptr = (entry >> 8) as u8;
+                        out_ptr = out_ptr.add(1);
+                    }
+                }
+                bitbuf = bitbuf.wrapping_shr(entry);
+                bits = bits.wrapping_sub(entry);
+                // SAFETY: Masked index `< 2048 < LITLEN_TABLE_SIZE`.
+                entry = unsafe { *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK) };
+
+                if (entry as i32) < 0 {
+                    // SAFETY: At most 2 bytes written so far; >= 336 writable bytes remain.
+                    unsafe {
+                        if HAS_DOUBLE {
+                            core::ptr::write_unaligned(
+                                out_ptr.cast::<u16>(),
+                                ((entry >> 8) as u16).to_le(),
+                            );
+                            out_ptr = out_ptr.add(((entry >> 24) & 3) as usize);
+                        } else {
+                            *out_ptr = (entry >> 8) as u8;
+                            out_ptr = out_ptr.add(1);
+                        }
+                    }
+                    bitbuf = bitbuf.wrapping_shr(entry);
+                    bits = bits.wrapping_sub(entry);
+                    // SAFETY: Masked index `< 2048 < LITLEN_TABLE_SIZE`.
+                    entry = unsafe { *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK) };
+
+                    if (entry as i32) < 0 {
+                        // SAFETY: At most 4 bytes written so far; >= 334 writable bytes remain.
+                        unsafe {
+                            if HAS_DOUBLE {
+                                core::ptr::write_unaligned(
+                                    out_ptr.cast::<u16>(),
+                                    ((entry >> 8) as u16).to_le(),
+                                );
+                                out_ptr = out_ptr.add(((entry >> 24) & 3) as usize);
+                            } else {
+                                *out_ptr = (entry >> 8) as u8;
+                                out_ptr = out_ptr.add(1);
+                            }
+                        }
+                        bitbuf = bitbuf.wrapping_shr(entry);
+                        bits = bits.wrapping_sub(entry);
+                        // SAFETY: Masked index `< 2048 < LITLEN_TABLE_SIZE`.
+                        entry = unsafe { *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK) };
+
+                        if (entry as i32) < 0 {
+                            // SAFETY: At most 6 bytes written so far; >= 332 writable bytes remain.
+                            unsafe {
+                                if HAS_DOUBLE {
+                                    core::ptr::write_unaligned(
+                                        out_ptr.cast::<u16>(),
+                                        ((entry >> 8) as u16).to_le(),
+                                    );
+                                    out_ptr = out_ptr.add(((entry >> 24) & 3) as usize);
+                                } else {
+                                    *out_ptr = (entry >> 8) as u8;
+                                    out_ptr = out_ptr.add(1);
+                                }
+                            }
+                            bitbuf = bitbuf.wrapping_shr(entry);
+                            bits = bits.wrapping_sub(entry);
+                            // `(bits & 63) >= 12 >= 11`: overlap L1d table load with refill!
+                            // SAFETY: Masked index `< 2048 < LITLEN_TABLE_SIZE`.
+                            entry = unsafe { *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK) };
+                            // SAFETY: `in_ptr < in_fast_limit` guarantees >= 32 readable bytes.
+                            unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
+                            continue;
+                        }
+                    }
+                    // Decoded 2 or 3 literal entries (`<= 33` bits): refill to `>= 56` before match.
+                    // SAFETY: `in_ptr < in_fast_limit` guarantees >= 32 readable bytes.
+                    unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
+                }
+            }
+
+            // Handle exceptional entries (subtable pointer, EOB, or invalid symbol).
+            if (entry & HUFFDEC_EXCEPTIONAL) != 0 {
+                if (entry & HUFFDEC_SUBTABLE_POINTER) != 0 {
+                    if (bits & 63) < 48 {
+                        // SAFETY: `in_ptr <= in_fast_limit + 7`, >= 25 bytes remain.
+                        unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
+                    }
+                    bitbuf >>= LITLEN_TABLEBITS;
+                    bits = bits.wrapping_sub(LITLEN_TABLEBITS as u32);
+                    let sub_start = ((entry >> 16) & 0x1FFF) as usize;
+                    let sub_idx = _bzhi_u64(bitbuf, (entry >> 8) & 0xF) as usize;
+                    // SAFETY: `build_litlen_table` ensures `sub_start + sub_idx < LITLEN_TABLE_SIZE`.
+                    entry = unsafe { *ll_ptr.add(sub_start + sub_idx) };
+
+                    if (entry as i32) < 0 {
+                        // SAFETY: `out_ptr < out_fast_limit + 8 < out_end`.
+                        unsafe {
+                            *out_ptr = (entry >> 8) as u8;
+                            out_ptr = out_ptr.add(1);
+                        }
+                        bitbuf = bitbuf.wrapping_shr(entry);
+                        bits = bits.wrapping_sub(entry);
+                        // SAFETY: `in_ptr <= in_fast_limit + 14`, >= 18 bytes remain.
+                        unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
+                        // SAFETY: Masked index `< 2048 < LITLEN_TABLE_SIZE`.
+                        entry = unsafe { *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK) };
+                        continue;
+                    }
+                    if (entry & HUFFDEC_EXCEPTIONAL) != 0 {
+                        let cw_len = entry & 0xFF;
+                        if cw_len == 0 {
+                            return Err(Error::Malformed);
+                        }
+                        bitbuf = bitbuf.wrapping_shr(cw_len);
+                        bits = bits.wrapping_sub(cw_len);
+                        hit_eob = true;
+                        break;
+                    }
+                } else {
+                    let cw_len = entry & 0xFF;
+                    if cw_len == 0 {
+                        return Err(Error::Malformed);
+                    }
+                    bitbuf = bitbuf.wrapping_shr(cw_len);
+                    bits = bits.wrapping_sub(cw_len);
+                    hit_eob = true;
+                    break;
+                }
+            }
+
+            // Advance `bitbuf` past length+extra first so `offset_table` L1d load runs in parallel
+            // with BMI2 `bzhi`+`shrx` length decoding!
+            let saved_len = bitbuf;
+            bitbuf = bitbuf.wrapping_shr(entry);
+            bits = bits.wrapping_sub(entry);
+
+            // SAFETY: Masked index `< 512 < OFFSET_TABLE_SIZE`.
+            let mut oentry = unsafe { *off_ptr.add((bitbuf as usize) & OFFSET_TABLEMASK) };
+
+            let length = (((entry >> 16) & 0x1FF) as usize)
+                + (_bzhi_u64(saved_len, entry).wrapping_shr(entry >> 25) as usize);
+
+            if (oentry as i32) < 0 {
+                bitbuf >>= OFFSET_TABLEBITS;
+                bits = bits.wrapping_sub(OFFSET_TABLEBITS as u32);
+                let sub_start = ((oentry >> 16) & 0x7FFF) as usize;
+                let sub_idx = _bzhi_u64(bitbuf, (oentry >> 8) & 0xF) as usize;
+                // SAFETY: `build_offset_table` ensures `sub_start + sub_idx < OFFSET_TABLE_SIZE`.
+                oentry = unsafe { *off_ptr.add(sub_start + sub_idx) };
+            }
+
+            let saved_dist = bitbuf;
+            bitbuf = bitbuf.wrapping_shr(oentry);
+            bits = bits.wrapping_sub(oentry);
+            let dist = ((oentry >> 16) as usize)
+                + (_bzhi_u64(saved_dist, oentry).wrapping_shr((oentry >> 8) & 0xF) as usize);
+
+            // SAFETY: `out_ptr >= out_base`.
+            let written = unsafe { out_ptr.offset_from(out_base) } as usize;
+            if dist.wrapping_sub(1) >= written {
+                return Err(Error::Malformed);
+            }
+
+            // Preload next `entry` BEFORE refilling (when `bits >= 11`, ~99% of matches)
+            // so `entry` load overlaps with `refill_ptr` AND AVX2 match copy!
+            if (bits & 63) < LITLEN_TABLEBITS as u32 {
+                // SAFETY: At most 2 refills occurred so far (`in_ptr <= in_fast_limit + 14`, >= 18 bytes remain).
+                unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
+            }
+            // SAFETY: Masked index `< 2048 < LITLEN_TABLE_SIZE`.
+            entry = unsafe { *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK) };
+            // SAFETY: `in_ptr <= in_fast_limit + 21`, >= 11 bytes remain.
+            unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
+
+            // AVX2 64-byte wild match copy (`out_ptr` has >= 330 bytes slack; `length <= 258`).
+            // SAFETY: `1 <= dist <= written`, so `match_ptr >= out_base`.
+            let match_ptr = unsafe { out_ptr.sub(dist) };
+            // SAFETY: `out_ptr + length + 32 <= dst.len()`.
+            let match_end = unsafe { out_ptr.add(length) };
+
+            if dist >= 32 {
+                // Unconditional 64-byte AVX2 copy (two 32-byte steps, valid for all `dist >= 32`
+                // since the 2nd load reads at most `out_ptr + 32` which was just written).
+                // SAFETY: `match_ptr + 32 <= out_ptr` and `out_ptr + 64 <= dst.len()`.
+                unsafe {
+                    let v0 = _mm256_loadu_si256(match_ptr.cast::<__m256i>());
+                    _mm256_storeu_si256(out_ptr.cast::<__m256i>(), v0);
+                    let v1 = _mm256_loadu_si256(match_ptr.add(32).cast::<__m256i>());
+                    _mm256_storeu_si256(out_ptr.add(32).cast::<__m256i>(), v1);
+                }
+                if length > 64 {
+                    // SAFETY: `out_ptr + 64` is within `dst`; loop writes 32-byte wild chunks within slack.
+                    unsafe {
+                        let mut d = out_ptr.add(64);
+                        let mut s = match_ptr.add(64);
+                        while d < match_end {
+                            let v = _mm256_loadu_si256(s.cast::<__m256i>());
+                            _mm256_storeu_si256(d.cast::<__m256i>(), v);
+                            s = s.add(32);
+                            d = d.add(32);
+                        }
+                    }
+                }
+            } else if dist == 1 {
+                // Unconditional 64-byte AVX2 broadcast fill for RLE runs.
+                // SAFETY: `match_ptr == out_ptr - 1 >= out_base`, `out_ptr + 64 <= dst.len()`.
+                unsafe {
+                    let v = _mm256_set1_epi8(*match_ptr as i8);
+                    _mm256_storeu_si256(out_ptr.cast::<__m256i>(), v);
+                    _mm256_storeu_si256(out_ptr.add(32).cast::<__m256i>(), v);
+                    if length > 64 {
+                        let mut d = out_ptr.add(64);
+                        while d < match_end {
+                            _mm256_storeu_si256(d.cast::<__m256i>(), v);
+                            d = d.add(32);
+                        }
+                    }
+                }
+            } else if dist >= 16 {
+                // Overlapping `16 <= dist < 32`: two 16-byte SSE2 copies never alias.
+                // SAFETY: `match_ptr + 16 <= out_ptr`, `out_ptr + 32 <= dst.len()`.
+                unsafe {
+                    let v0 = _mm_loadu_si128(match_ptr.cast::<__m128i>());
+                    _mm_storeu_si128(out_ptr.cast::<__m128i>(), v0);
+                    let v1 = _mm_loadu_si128(match_ptr.add(16).cast::<__m128i>());
+                    _mm_storeu_si128(out_ptr.add(16).cast::<__m128i>(), v1);
+                    if length > 32 {
+                        let mut d = out_ptr.add(32);
+                        let mut s = match_ptr.add(32);
+                        while d < match_end {
+                            let v = _mm_loadu_si128(s.cast::<__m128i>());
+                            _mm_storeu_si128(d.cast::<__m128i>(), v);
+                            s = s.add(16);
+                            d = d.add(16);
+                        }
+                    }
+                }
+            } else {
+                // Overlapping `2 <= dist < 16`: copy `dist` bytes then double until `16 <= period <= 30`,
+                // then 32-byte wild copies.
+                // SAFETY: `match_ptr >= out_base` and `out_ptr + length + 32 <= dst.len()`.
+                unsafe {
+                    let mut d = out_ptr;
+                    for i in 0..dist {
+                        *d.add(i) = *match_ptr.add(i);
+                    }
+                    let mut period = dist;
+                    while period < 16 {
+                        for i in 0..period {
+                            *d.add(period + i) = *d.add(i);
+                        }
+                        period *= 2;
+                    }
+                    let s = d;
+                    d = d.add(period);
+                    while d < match_end {
+                        let v = _mm256_loadu_si256(s.cast::<__m256i>());
+                        _mm256_storeu_si256(d.cast::<__m256i>(), v);
+                        d = d.add(period);
+                    }
+                }
+            }
+
+            out_ptr = match_end;
+        }
+    }
+
+    // SAFETY: `in_ptr >= in_base` and both point within `src`.
+    *in_pos_io = unsafe { in_ptr.offset_from(in_base) } as usize;
+    *bitbuf_io = bitbuf;
+    // Restore canonical `bits <= 63` before returning to caller / tail loop.
+    *bits_io = bits & 63;
+    // SAFETY: `out_ptr >= out_base` and both point within `dst`.
+    *out_pos_io = unsafe { out_ptr.offset_from(out_base) } as usize;
+    Ok(hit_eob)
 }
