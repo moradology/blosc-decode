@@ -23,8 +23,9 @@
 //!
 //! # Entry points
 //!
-//! * [`decompress`], [`decompress_with`], [`decompress_into`], [`decompress_into_scratch`] and
-//!   [`decompress_into_with`] decode a whole buffer (the latter two reuse a [`Scratch`] across
+//! * [`decompress`], [`decompress_with`], [`decompress_with_scratch`], [`decompress_into`],
+//!   [`decompress_into_with_scratch`] and [`decompress_into_with`] decode a whole buffer
+//!   (the `_with_scratch` and `decompress_into_with` entry points reuse a [`Scratch`] across
 //!   calls to avoid steady-state allocations).
 //! * [`Header::parse`] inspects the 16-byte header without decoding anything.
 //! * [`Chunk`] decodes block by block, from the whole chunk ([`Chunk::open`]) or from a
@@ -53,7 +54,8 @@ pub mod shuffle;
 
 pub use blosc::{
     Chunk, Compressor, DecodeLimits, Encoding, Filter, Header, PrefixOpen, Scratch, decompress,
-    decompress_into, decompress_into_scratch, decompress_into_with, decompress_with,
+    decompress_into, decompress_into_with, decompress_into_with_scratch, decompress_with,
+    decompress_with_scratch,
 };
 pub use error::{Error, HeaderError, Unsupported};
 

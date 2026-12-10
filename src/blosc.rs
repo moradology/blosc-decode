@@ -412,7 +412,8 @@ impl Header {
 }
 
 /// Reusable scratch buffers and sub-codec decoder states for [`Chunk::decode_into`],
-/// [`Chunk::decode_block_into`], [`decompress_into_scratch`], and [`decompress_into_with`].
+/// [`Chunk::decode_block_into`], [`decompress_with_scratch`], [`decompress_into_with_scratch`],
+/// and [`decompress_into_with`].
 ///
 /// Buffers and sub-codec workspaces (`zlib`, `zstd`) are allocated lazily on first use and reused
 /// across blocks and chunks with zero steady-state heap allocations.
@@ -462,22 +463,12 @@ impl CodecScratch {
             slot @ None => slot.insert(flate2::Decompress::new(true)),
         }
     }
-
-    #[cfg(feature = "zstd")]
-    fn zstd_decoder(&mut self, stream_len: usize) -> &mut ruzstd::decoding::FrameDecoder {
-        self.zstd_max_stream_len = self.zstd_max_stream_len.max(stream_len);
-        self.zstd
-            .get_or_insert_with(|| alloc::boxed::Box::new(ruzstd::decoding::FrameDecoder::new()))
-    }
 }
 
 impl Clone for Scratch {
-    /// Clones the block staging buffer; cached sub-codec states are lazily created on demand.
+    /// Returns a fresh empty `Scratch`; buffers and sub-codec states are lazily created on demand.
     fn clone(&self) -> Self {
-        Self {
-            block_scratch: self.block_scratch.clone(),
-            codecs: CodecScratch::default(),
-        }
+        Self::new()
     }
 }
 
@@ -510,8 +501,10 @@ impl Scratch {
     /// Grow the block scratch to at least `len` bytes, allocating exactly (no amortized
     /// doubling) so its capacity stays within the working-memory estimate.
     fn ensure_len(&mut self, len: usize) {
-        let have = self.block_scratch.len();
-        if have < len {
+        if self.block_scratch.capacity() == 0 {
+            self.block_scratch = alloc::vec![0u8; len];
+        } else if self.block_scratch.len() < len {
+            let have = self.block_scratch.len();
             self.block_scratch.reserve_exact(len - have);
             self.block_scratch.resize(len, 0);
         }
@@ -1241,12 +1234,41 @@ pub fn decompress(src: &[u8]) -> Result<Vec<u8>, Error> {
 /// # Ok::<(), Error>(())
 /// ```
 pub fn decompress_with(src: &[u8], limits: DecodeLimits) -> Result<Vec<u8>, Error> {
+    decompress_with_scratch(src, limits, &mut Scratch::new())
+}
+
+/// Decompress a Blosc 1.x buffer into a new `Vec<u8>` under explicit [`DecodeLimits`], reusing
+/// `scratch` for filter staging and sub-codec workspaces across calls.
+///
+/// Like [`decompress_with`], both limits, the version policy and the whole block-offset/stream
+/// table are checked before allocating the output `Vec<u8>`.
+///
+/// # Errors
+///
+/// As for [`decompress_with`].
+///
+/// ```
+/// use blosc_decode::{DecodeLimits, Scratch, decompress_with_scratch};
+/// let mut buf = vec![2u8, 1, 0x02, 1];
+/// for v in [3u32, 3, 19] {
+///     buf.extend_from_slice(&v.to_le_bytes());
+/// }
+/// buf.extend_from_slice(b"abc");
+/// let mut scratch = Scratch::new();
+/// assert_eq!(decompress_with_scratch(&buf, DecodeLimits::new(16), &mut scratch)?, b"abc");
+/// # Ok::<(), blosc_decode::Error>(())
+/// ```
+pub fn decompress_with_scratch(
+    src: &[u8],
+    limits: DecodeLimits,
+    scratch: &mut Scratch,
+) -> Result<Vec<u8>, Error> {
     let chunk = Chunk::open(src, limits)?;
     if let Some(stored) = chunk.stored_bytes() {
         return Ok(stored.to_vec());
     }
     let mut out = alloc_output(chunk.header.nbytes)?;
-    chunk.decode_into(&mut out, &mut Scratch::new())?;
+    chunk.decode_into(&mut out, scratch)?;
     Ok(out)
 }
 
@@ -1288,7 +1310,7 @@ fn alloc_output(len: usize) -> Result<Vec<u8>, Error> {
 /// # Ok::<(), blosc_decode::Error>(())
 /// ```
 pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-    decompress_into_scratch(src, dst, &mut Scratch::new())
+    decompress_into_with_scratch(src, dst, &mut Scratch::new())
 }
 
 /// Decompress a Blosc 1.x buffer into `dst` reusing `scratch`, and return the decoded length.
@@ -1296,6 +1318,9 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
 /// Like [`decompress_into`], `dst.len()` is the decoded-size limit (with the working-memory
 /// limit derived from it as by [`DecodeLimits::new`]). Reusing `scratch` across calls avoids
 /// heap allocations in steady state across all sub-codecs (`blosclz`, `lz4`, `zlib`, `zstd`).
+/// For explicit [`DecodeLimits`], use [`decompress_into_with`]; to allocate an owned `Vec<u8>`
+/// while reusing `scratch`, use [`decompress_with_scratch`].
+///
 /// The contents of `dst` are unspecified after an error.
 ///
 /// # Errors
@@ -1303,7 +1328,7 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
 /// As for [`decompress_with`].
 ///
 /// ```
-/// use blosc_decode::{Scratch, decompress_into_scratch};
+/// use blosc_decode::{Scratch, decompress_into_with_scratch};
 /// let mut buf = vec![2u8, 1, 0x02, 1];
 /// for v in [3u32, 3, 19] {
 ///     buf.extend_from_slice(&v.to_le_bytes());
@@ -1311,11 +1336,11 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
 /// buf.extend_from_slice(b"abc");
 /// let mut out = [0u8; 8];
 /// let mut scratch = Scratch::new();
-/// let n = decompress_into_scratch(&buf, &mut out, &mut scratch)?;
+/// let n = decompress_into_with_scratch(&buf, &mut out, &mut scratch)?;
 /// assert_eq!(&out[..n], b"abc");
 /// # Ok::<(), blosc_decode::Error>(())
 /// ```
-pub fn decompress_into_scratch(
+pub fn decompress_into_with_scratch(
     src: &[u8],
     dst: &mut [u8],
     scratch: &mut Scratch,
@@ -1329,8 +1354,10 @@ pub fn decompress_into_scratch(
 /// Both `limits` and `dst.len()` are enforced before any payload is decompressed (returning
 /// [`Error::DecodedLimitExceeded`] / [`Error::WorkingLimitExceeded`] for limit violations and
 /// [`Error::OutputTooSmall`] if `dst` is shorter than the declared decoded size). Reusing
-/// `scratch` across calls avoids heap allocations in steady state. The contents of `dst` are
-/// unspecified after an error.
+/// `scratch` across calls avoids heap allocations in steady state. When `dst.len()` itself is the
+/// desired decoded limit, [`decompress_into_with_scratch`] is a shorter equivalent.
+///
+/// The contents of `dst` are unspecified after an error.
 ///
 /// # Errors
 ///
@@ -1419,11 +1446,19 @@ fn zstd_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Result<us
         return Err("truncated zstd frame");
     }
     check_zstd_frame_header(src, dst.len())?;
-    let dec = codecs.zstd_decoder(dst.len());
+    let had_zstd = codecs.zstd.is_some();
+    let dec = codecs
+        .zstd
+        .get_or_insert_with(|| alloc::boxed::Box::new(ruzstd::decoding::FrameDecoder::new()));
     dec.set_max_window_size(zstd_window_cap(dst.len()) as u64);
     let mut cursor = src;
-    dec.reset(&mut cursor)
-        .map_err(|_| "invalid zstd frame header")?;
+    if dec.reset(&mut cursor).is_err() {
+        if !had_zstd {
+            codecs.zstd = None;
+        }
+        return Err("invalid zstd frame header");
+    }
+    codecs.zstd_max_stream_len = codecs.zstd_max_stream_len.max(dst.len());
     let mut total = 0usize;
     loop {
         if !dec.is_finished() {
@@ -1438,7 +1473,7 @@ fn zstd_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Result<us
                 .read(&mut dst[total..])
                 .map_err(|_| "corrupt zstd frame")?;
             if n == 0 {
-                break;
+                return Err("corrupt zstd frame");
             }
             total += n;
         }

@@ -32,38 +32,13 @@ pub(crate) fn unshuffle_planes_4(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], dst
     }
 }
 
-/// Interleave eight byte planes into `dst[..count * 8]`, blocked 16 elements at a time
-/// with 4-plane word packing to avoid 8-stream scalar gathers.
+/// Interleave eight byte planes into `dst[..count * 8]`.
 pub(crate) fn unshuffle_planes_8(planes: [&[u8]; 8], dst: &mut [u8]) {
     let count = planes
         .iter()
         .map(|p| p.len())
         .fold(dst.len() / 8, usize::min);
-    let chunks: [&[[u8; 16]]; 8] = core::array::from_fn(|b| planes[b][..count].as_chunks::<16>().0);
-    let (dst_blocks, dst_rem) = dst[..count * 8].as_chunks_mut::<128>();
-
-    for (blk_idx, out_blk) in dst_blocks.iter_mut().enumerate() {
-        let q0 = pack_4_planes_16(
-            &chunks[0][blk_idx],
-            &chunks[1][blk_idx],
-            &chunks[2][blk_idx],
-            &chunks[3][blk_idx],
-        );
-        let q1 = pack_4_planes_16(
-            &chunks[4][blk_idx],
-            &chunks[5][blk_idx],
-            &chunks[6][blk_idx],
-            &chunks[7][blk_idx],
-        );
-        for (i, slot) in out_blk.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let w = u64::from(q0[i]) | (u64::from(q1[i]) << 32);
-            *slot = w.to_le_bytes();
-        }
-    }
-
-    let done = dst_blocks.len() * 16;
-    for (j, out) in dst_rem.chunks_exact_mut(8).enumerate() {
-        let i = done + j;
+    for (i, out) in dst[..count * 8].chunks_exact_mut(8).enumerate() {
         for b in 0..8 {
             out[b] = planes[b][i];
         }
@@ -292,20 +267,7 @@ fn unshuffle_tile256<const N: usize>(tile: &[[u8; 256]; N], dst: &mut [u8]) {
         return;
     }
     if N == 16 {
-        let (dst_blocks, _) = dst.as_chunks_mut::<256>();
-        for (blk_idx, out_blk) in dst_blocks.iter_mut().enumerate() {
-            let p = |k: usize| -> &[u8; 16] { &tile[k].as_chunks::<16>().0[blk_idx] };
-            let q0 = pack_4_planes_16(p(0), p(1), p(2), p(3));
-            let q1 = pack_4_planes_16(p(4), p(5), p(6), p(7));
-            let q2 = pack_4_planes_16(p(8), p(9), p(10), p(11));
-            let q3 = pack_4_planes_16(p(12), p(13), p(14), p(15));
-            for (i, slot) in out_blk.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-                let w0 = u64::from(q0[i]) | (u64::from(q1[i]) << 32);
-                let w1 = u64::from(q2[i]) | (u64::from(q3[i]) << 32);
-                slot[0..8].copy_from_slice(&w0.to_le_bytes());
-                slot[8..16].copy_from_slice(&w1.to_le_bytes());
-            }
-        }
+        unshuffle_planes_16(core::array::from_fn(|k| tile[k].as_slice()), dst);
         return;
     }
     for (i, out) in dst.chunks_exact_mut(N).enumerate() {
