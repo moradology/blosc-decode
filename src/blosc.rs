@@ -321,6 +321,9 @@ pub struct BloscBlockDecoder<'a> {
     hdr: BloscHeader,
     nblocks: usize,
     bstarts_end: usize,
+    /// Bytes of `src` that may be read: `hdr.cbytes` for a full open, `min(src.len(), cbytes)`
+    /// for a prefix open. (`hdr.cbytes` itself is always the true compressed size.)
+    available_len: usize,
     compcode: u8,
     do_shuffle: bool,
     do_bitshuffle: bool,
@@ -384,6 +387,7 @@ impl<'a> BloscBlockDecoder<'a> {
                 src,
                 hdr,
                 nblocks: 0,
+                available_len: hdr.cbytes,
                 bstarts_end: BLOSC_MIN_HEADER_LEN,
                 compcode: hdr.compcode(),
                 do_shuffle: false,
@@ -423,6 +427,7 @@ impl<'a> BloscBlockDecoder<'a> {
             hdr,
             nblocks,
             bstarts_end,
+            available_len: hdr.cbytes,
             compcode,
             do_shuffle,
             do_bitshuffle,
@@ -499,7 +504,7 @@ impl<'a> BloscBlockDecoder<'a> {
             typesize,
             nbytes,
             blocksize,
-            cbytes: src.len().min(cbytes),
+            cbytes,
         };
         let compcode = hdr.compcode();
         let do_shuffle = (hdr.flags & BLOSC_DOSHUFFLE) != 0 && hdr.typesize > 1;
@@ -510,6 +515,7 @@ impl<'a> BloscBlockDecoder<'a> {
             hdr,
             nblocks,
             bstarts_end,
+            available_len: src.len().min(cbytes),
             compcode,
             do_shuffle,
             do_bitshuffle,
@@ -544,7 +550,7 @@ impl<'a> BloscBlockDecoder<'a> {
     }
 
     /// Byte offset just past the last compressed stream of block `j`, after checking that the
-    /// block offset and every stream header/payload lie within `self.src[..self.hdr.cbytes]`.
+    /// block offset and every stream header/payload lie within `self.src[..self.available_len]`.
     fn block_envelope_end(&self, j: usize) -> Result<usize, &'static str> {
         let bsize = self
             .checked_block_len(j)
@@ -555,11 +561,13 @@ impl<'a> BloscBlockDecoder<'a> {
             .ok_or("block offset position overflow")?;
         let &off_bytes = self
             .src
-            .get(off_pos..self.hdr.cbytes)
+            .get(off_pos..self.available_len)
             .and_then(|s| s.first_chunk::<4>())
             .ok_or("truncated block offset")?;
         let bstart = i32::from_le_bytes(off_bytes);
-        if bstart < 0 || (bstart as usize) < self.bstarts_end || (bstart as usize) > self.hdr.cbytes
+        if bstart < 0
+            || (bstart as usize) < self.bstarts_end
+            || (bstart as usize) > self.available_len
         {
             return Err("block offset outside the compressed payload");
         }
@@ -575,7 +583,7 @@ impl<'a> BloscBlockDecoder<'a> {
         for _ in 0..nstreams {
             let &ct_bytes = self
                 .src
-                .get(pos..self.hdr.cbytes)
+                .get(pos..self.available_len)
                 .and_then(|s| s.first_chunk::<4>())
                 .ok_or("truncated stream header")?;
             let ct = i32::from_le_bytes(ct_bytes);
@@ -585,7 +593,7 @@ impl<'a> BloscBlockDecoder<'a> {
             pos = pos
                 .checked_add(4)
                 .and_then(|p| p.checked_add(ct as usize))
-                .filter(|&next| next <= self.hdr.cbytes)
+                .filter(|&next| next <= self.available_len)
                 .ok_or("truncated stream payload")?;
         }
         Ok(pos)
@@ -613,9 +621,16 @@ impl<'a> BloscBlockDecoder<'a> {
             && bsize == self.hdr.blocksize
     }
 
-    /// True if every compressed stream of block `j` lies completely within `self.src[..self.hdr.cbytes]`.
+    /// True if every compressed stream of block `j` lies completely within `self.src[..self.available_len]`.
     pub fn block_in_prefix(&self, j: usize) -> bool {
         self.block_envelope_end(j).is_ok()
+    }
+
+    /// The parsed Blosc header. `cbytes` is always the chunk's true compressed size, even when
+    /// the decoder was opened on a shorter prefix (see [`Self::open_prefix`]).
+    #[inline]
+    pub fn header(&self) -> &BloscHeader {
+        &self.hdr
     }
 
     #[inline]
@@ -710,13 +725,15 @@ impl<'a> BloscBlockDecoder<'a> {
             .ok_or_else(|| corrupt("block offset overflow"))?;
         let Some(&off_bytes) = self
             .src
-            .get(off_pos..self.hdr.cbytes)
+            .get(off_pos..self.available_len)
             .and_then(|s| s.first_chunk::<4>())
         else {
             return Err(corrupt(format!("truncated blosc block {j} offset")));
         };
         let bstart = i32::from_le_bytes(off_bytes);
-        if bstart < 0 || (bstart as usize) < self.bstarts_end || (bstart as usize) > self.hdr.cbytes
+        if bstart < 0
+            || (bstart as usize) < self.bstarts_end
+            || (bstart as usize) > self.available_len
         {
             return Err(corrupt(format!("invalid blosc block {j} offset {bstart}")));
         }
@@ -744,7 +761,7 @@ impl<'a> BloscBlockDecoder<'a> {
         if filter_block && nstreams == 1 {
             let Some(&ct_bytes) = self
                 .src
-                .get(pos..self.hdr.cbytes)
+                .get(pos..self.available_len)
                 .and_then(|s| s.first_chunk::<4>())
             else {
                 return Err(corrupt(format!("truncated stream header in block {j}")));
@@ -758,7 +775,7 @@ impl<'a> BloscBlockDecoder<'a> {
             let ctbytes = ctbytes_raw as usize;
             if ctbytes == bsize {
                 pos += 4;
-                if pos + ctbytes > self.hdr.cbytes {
+                if pos + ctbytes > self.available_len {
                     return Err(corrupt(format!(
                         "truncated stream payload in block {j} (need {ctbytes})"
                     )));
@@ -799,7 +816,7 @@ impl<'a> BloscBlockDecoder<'a> {
         for stream_dst in block_dst.chunks_exact_mut(stream_uncomp) {
             let Some(&ct_bytes) = self
                 .src
-                .get(pos..self.hdr.cbytes)
+                .get(pos..self.available_len)
                 .and_then(|s| s.first_chunk::<4>())
             else {
                 return Err(corrupt(format!("truncated stream header in block {j}")));
@@ -817,7 +834,7 @@ impl<'a> BloscBlockDecoder<'a> {
                 stream_dst.fill(0);
                 continue;
             }
-            if pos + ctbytes > self.hdr.cbytes {
+            if pos + ctbytes > self.available_len {
                 return Err(corrupt(format!(
                     "truncated stream payload in block {j} (need {ctbytes})"
                 )));

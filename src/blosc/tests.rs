@@ -546,8 +546,56 @@ fn open_prefix_rejects_delta_flag_like_open() {
     let full = BloscBlockDecoder::open(&buf, 64);
     assert!(matches!(full, Err(BloscError::Unsupported(_))), "{full:?}");
     let prefix = BloscBlockDecoder::open_prefix(&buf, buf.len() as u64, 64);
-    assert!(matches!(prefix, Err(BloscError::Unsupported(_))), "{prefix:?}");
+    assert!(
+        matches!(prefix, Err(BloscError::Unsupported(_))),
+        "{prefix:?}"
+    );
     // Also from a prefix that would otherwise be "too short".
     let prefix = BloscBlockDecoder::open_prefix(&buf[..20], buf.len() as u64, 64);
-    assert!(matches!(prefix, Err(BloscError::Unsupported(_))), "{prefix:?}");
+    assert!(
+        matches!(prefix, Err(BloscError::Unsupported(_))),
+        "{prefix:?}"
+    );
+}
+
+/// Two 8-byte blocks of verbatim (stored) streams, typesize 1, no filter.
+fn two_block_verbatim_chunk() -> Vec<u8> {
+    let first = 16 + 8;
+    let second = first + 4 + 8;
+    let cbytes = second + 4 + 8;
+    let mut buf = vec![2u8, 1, 0, 1];
+    for v in [16u32, 8, cbytes as u32, first as u32, second as u32] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for block in [[1u8; 8], [2u8; 8]] {
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&block);
+    }
+    buf
+}
+
+#[test]
+fn open_prefix_preserves_true_header_cbytes() {
+    let buf = two_block_verbatim_chunk();
+    let full = buf.len();
+    let prefix_len = 16 + 8 + 4 + 8; // block 0 only
+    let dec = BloscBlockDecoder::open_prefix(&buf[..prefix_len], full as u64, 16)
+        .unwrap()
+        .expect("prefix covers the block table");
+    assert_eq!(dec.header().cbytes, full);
+    assert_eq!(dec.header(), &BloscHeader::parse(&buf).unwrap());
+    assert!(dec.block_in_prefix(0));
+    assert!(!dec.block_in_prefix(1));
+    let mut out = [0u8; 8];
+    dec.decode_block_into(0, &mut out, &mut BloscScratch::default())
+        .unwrap();
+    assert_eq!(out, [1u8; 8]);
+    assert!(
+        dec.decode_block_into(1, &mut out, &mut BloscScratch::default())
+            .is_err()
+    );
+
+    let whole = BloscBlockDecoder::open(&buf, 16).unwrap();
+    assert_eq!(whole.header().cbytes, full);
+    assert!(whole.block_in_prefix(1));
 }
