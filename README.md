@@ -70,7 +70,9 @@ fn main() -> Result<(), Error> {
 
 ## Standalone zstd and zlib
 
-```rust
+With the default `zstd` feature:
+
+```rust,ignore
 use blosc_decode::zstd::{self, ZstdScratch};
 
 fn main() -> Result<(), zstd::Error> {
@@ -87,7 +89,7 @@ fn main() -> Result<(), zstd::Error> {
 }
 ```
 
-`zstd::decompress_frames_into` accepts concatenated frames and skips skippable frames; `zlib::decompress_into` takes a `zlib::ZlibScratch` and `zlib::adler32` exposes the checksum. Both error types are `#[non_exhaustive]`, `Copy` and implement `core::error::Error`.
+`zstd::decompress_frames_into` accepts concatenated frames and skips skippable frames; `zlib::decompress_into` takes a `zlib::ZlibScratch` and `zlib::adler32` exposes the checksum. Both error types are `#[non_exhaustive]`, `Copy`, `Hash` and implement `core::error::Error`; `ZstdScratch::shrink_to` caps its retained memory like `Scratch::shrink_to`.
 
 ## What this is not
 

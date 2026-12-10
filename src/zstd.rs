@@ -14,17 +14,18 @@
 //!
 //! ```
 //! use blosc_decode::zstd::{self, ZstdScratch};
-//! // A frame with Frame_Content_Size = 5: a raw block "hi", then an RLE block "!!!".
-//! let frame = [
-//!     0x28, 0xB5, 0x2F, 0xFD, 0x20, 5, 0x10, 0x00, 0x00, b'h', b'i', 0x1B, 0x00, 0x00, b'!',
-//! ];
-//! const MAX_WINDOW: usize = 8 << 20;
-//! let header = zstd::validate_frame_header(&frame, MAX_WINDOW)?;
-//! let mut out = vec![0u8; header.content_size().unwrap_or(0) as usize];
-//! let mut scratch = ZstdScratch::new(); // reuse across frames
+//! # fn main() -> Result<(), zstd::Error> {
+//! // A frame declaring a 5-byte content size: a raw block "hi", then an RLE block "!!!".
+//! let frame = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 5, 0x10, 0, 0, b'h', b'i', 0x1B, 0, 0, b'!'];
+//! const MAX_WINDOW: usize = 8 << 20; // reject frames that declare a larger window
+//!
+//! let size = zstd::validate_frame_header(&frame, MAX_WINDOW)?.content_size().unwrap_or(0);
+//! let mut out = vec![0u8; size as usize];
+//! let mut scratch = ZstdScratch::new(); // reuse across frames: no allocations once warm
 //! let n = zstd::decompress_into(&frame, &mut out, MAX_WINDOW, &mut scratch)?;
 //! assert_eq!(&out[..n], b"hi!!!");
-//! # Ok::<(), zstd::Error>(())
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Hostile input
@@ -52,6 +53,7 @@
 //! that reads each sequence with a single 8-byte bitstream reload and copies literals and
 //! matches with 16-byte wild copies while it is far from the end of the block; everything
 //! near the end of the block or out of the ordinary takes an exactly bounds-checked path.
+//! Raw literals are read in place from the input, so they cost no copy and no allocation.
 
 use alloc::vec::Vec;
 
@@ -86,7 +88,7 @@ const HUF_WEIGHT_MAX_SYMBOL: usize = 12;
 /// Why a Zstandard frame was rejected.
 ///
 /// The contents of the destination buffer are unspecified after an error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Error {
     /// The destination buffer is too small for the decoded payload (or for the
@@ -132,7 +134,7 @@ impl core::fmt::Display for Error {
 impl core::error::Error for Error {}
 
 /// A parsed and validated RFC 8878 frame header (see [`validate_frame_header`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FrameHeader {
     header_len: usize,
     window_size: u64,
@@ -199,7 +201,8 @@ struct HufFseEntry {
 }
 
 /// Reusable decoder workspace: FSE and Huffman tables (~14.5 KiB inline) plus a literals
-/// buffer that grows once to at most 128 KiB + 64 bytes.
+/// buffer for RLE- and Huffman-coded literals that grows once to at most 128 KiB + 64 bytes
+/// (raw literals are read in place and never touch it).
 ///
 /// Reusing one scratch across calls makes steady-state decoding allocation-free. A scratch
 /// carries no state between frames, so any frame can be decoded with any scratch.
@@ -339,6 +342,26 @@ impl ZstdScratch {
     pub fn clear(&mut self) {
         self.literals_buf = Vec::new();
         self.reset_frame();
+    }
+
+    /// Trim the literals buffer to at most `max_bytes` of capacity, e.g. after a frame with
+    /// unusually large blocks. A no-op if it is already that small, so steady-state reuse
+    /// never reallocates; `0` releases it entirely (like [`Self::clear`]).
+    ///
+    /// ```
+    /// let mut scratch = blosc_decode::zstd::ZstdScratch::new();
+    /// scratch.shrink_to(16 << 10);
+    /// assert!(scratch.allocated_bytes() <= 16 << 10);
+    /// ```
+    pub fn shrink_to(&mut self, max_bytes: usize) {
+        if self.literals_buf.capacity() > max_bytes {
+            if max_bytes == 0 {
+                self.literals_buf = Vec::new();
+            } else {
+                self.literals_buf.truncate(max_bytes);
+                self.literals_buf.shrink_to(max_bytes);
+            }
+        }
     }
 
     #[inline]
@@ -875,8 +898,9 @@ fn decode_frame(
 
 /// Where a block's decoded literals live.
 enum LiteralsSource<'a> {
-    /// `Raw_Literals_Block`: borrowed straight from the input.
-    Raw(&'a [u8]),
+    /// `Raw_Literals_Block`: the first `len` bytes of the borrowed slice, which runs on to
+    /// the end of the block so the sequence fastloop can over-read it.
+    Raw(&'a [u8], usize),
     /// RLE or Huffman literals decoded into `ZstdScratch::literals_buf[..len]`.
     Scratch(usize),
 }
@@ -900,7 +924,7 @@ fn decode_compressed_block(
     if num_seq == 0 {
         // Literals only: copy them straight to the output.
         let lits = match lits {
-            LiteralsSource::Raw(lits) => lits,
+            LiteralsSource::Raw(lits, len) => &lits[..len],
             LiteralsSource::Scratch(len) => &scratch.literals_buf[..len],
         };
         let Some(out) = dst.get_mut(out_pos..out_pos + lits.len()) else {
@@ -910,25 +934,23 @@ fn decode_compressed_block(
         return Ok(out_pos + lits.len());
     }
 
-    // The sequence executor relies on `LITERALS_SLACK` readable bytes past the literals, so
-    // raw literals are staged in the padded scratch buffer.
-    let lits_len = match lits {
-        LiteralsSource::Raw(lits) => {
-            scratch.prepare_literals_buf(lits.len());
-            scratch.literals_buf[..lits.len()].copy_from_slice(lits);
-            lits.len()
-        }
-        LiteralsSource::Scratch(len) => len,
+    // Raw literals are read in place: the fastloop's 16-byte wild literal copies over-read
+    // into the sequences section that follows them, and `lits_fast_end` sends any literal run
+    // ending less than 16 bytes before the end of the block to the exact path.
+    let (lits, lits_len) = match lits {
+        LiteralsSource::Raw(lits, len) => (lits, len),
+        LiteralsSource::Scratch(len) => (scratch.literals_buf.as_slice(), len),
     };
     let limits = SeqLimits {
         lits_len,
+        lits_fast_end: lits.len().saturating_sub(15).min(lits_len + 1),
         block_limit: out_pos.saturating_add(block_max_size).min(dst.len()),
         max_offset: usize::try_from(window_size).unwrap_or(usize::MAX),
     };
     execute_sequences(
         &seq_src[bitstream_offset..],
         num_seq,
-        &scratch.literals_buf,
+        lits,
         dst,
         out_pos,
         limits,
@@ -972,10 +994,10 @@ fn decode_literals<'a>(
             }
             if lit_type == 0 {
                 let end = hdr_len + regen_size;
-                let Some(lits) = src.get(hdr_len..end) else {
+                if end > src.len() {
                     return Err(Error::Malformed);
-                };
-                Ok((LiteralsSource::Raw(lits), end))
+                }
+                Ok((LiteralsSource::Raw(&src[hdr_len..], regen_size), end))
             } else {
                 let Some(&byte) = src.get(hdr_len) else {
                     return Err(Error::Malformed);
@@ -1289,34 +1311,40 @@ fn huf_decode_1stream(
     let mut op = 0usize;
     let out_len = dst.len();
 
-    // Fast loop: 4 symbols per reload while `ptr >= 8` and `op + 4 <= out_len`.
-    // Each symbol consumes <= 11 bits, so 4 symbols consume <= 44 bits; after reload
-    // `bits_consumed <= 7`, so `7 + 44 = 51 <= 64`.
-    while br.ptr >= 8 && op + 4 <= out_len {
-        let mut c = br.container << (br.bits_consumed & 63);
-        let e0 = table[(c >> 53) as usize];
-        let nb0 = (e0 & 0xFF) as u32;
-        c <<= nb0;
-        let e1 = table[(c >> 53) as usize];
-        let nb1 = (e1 & 0xFF) as u32;
-        c <<= nb1;
-        let e2 = table[(c >> 53) as usize];
-        let nb2 = (e2 & 0xFF) as u32;
-        c <<= nb2;
-        let e3 = table[(c >> 53) as usize];
-        let nb3 = (e3 & 0xFF) as u32;
-
-        dst[op] = (e0 >> 8) as u8;
-        dst[op + 1] = (e1 >> 8) as u8;
-        dst[op + 2] = (e2 >> 8) as u8;
-        dst[op + 3] = (e3 >> 8) as u8;
-        op += 4;
-
-        br.bits_consumed += nb0 + nb1 + nb2 + nb3;
+    // Fast loop: 5 symbols per reload while `ptr >= 8` and `op + 5 <= out_len`.
+    while br.ptr >= 8 && op + 5 <= out_len {
+        let (syms, consumed) = huf_decode_5(br.container, br.bits_consumed, table);
+        dst[op..op + 5].copy_from_slice(&syms);
+        op += 5;
+        br.bits_consumed = consumed;
         br.reload_fast();
     }
 
     huf_decode_tail(&mut br, &mut dst[op..], table)
+}
+
+/// Decode five symbols from `container`, starting `bits_consumed` (`<= 8`) bits below its
+/// top, returning them and the new `bits_consumed`.
+///
+/// A sentinel bit is planted at bit 0 and the container is shifted left as symbols are
+/// consumed, so the new position is just the sentinel's `trailing_zeros`: five symbols take
+/// at most 55 bits, `8 + 55 = 63` keeps the sentinel inside the word, and the lookups (which
+/// read at most down to bit `64 - 8 - 44 - 11 = 1`) never see it.
+#[inline(always)]
+fn huf_decode_5(
+    container: u64,
+    bits_consumed: u32,
+    table: &[u16; HUF_TABLE_SIZE],
+) -> ([u8; 5], u32) {
+    debug_assert!(bits_consumed <= 8);
+    let mut c = (container | 1) << (bits_consumed & 63);
+    let mut syms = [0u8; 5];
+    for sym in &mut syms {
+        let e = table[(c >> (64 - HUF_MAX_LOG)) as usize];
+        *sym = (e >> 8) as u8;
+        c = c.wrapping_shl(u32::from(e & 0xFF));
+    }
+    (syms, c.trailing_zeros())
 }
 
 /// Finish decoding a single Huffman stream to its exact end.
@@ -1530,12 +1558,22 @@ fn read_fse_norm_counts(
     let mut bit_buf = 0u64;
     let mut bit_count_in_buf = 0u32;
 
+    // Keep at least 33 bits buffered (more than any single read needs) with one 4-byte
+    // load while 4 bytes remain, falling back to bytes at the end of the input.
     macro_rules! refill {
         () => {
-            while bit_count_in_buf <= 56 && byte_pos < src.len() {
-                bit_buf |= u64::from(src[byte_pos]) << bit_count_in_buf;
-                byte_pos += 1;
-                bit_count_in_buf += 8;
+            if bit_count_in_buf <= 32 {
+                if let Some(chunk) = src.get(byte_pos..).and_then(<[u8]>::first_chunk::<4>) {
+                    bit_buf |= u64::from(u32::from_le_bytes(*chunk)) << bit_count_in_buf;
+                    byte_pos += 4;
+                    bit_count_in_buf += 32;
+                } else {
+                    while bit_count_in_buf <= 56 && byte_pos < src.len() {
+                        bit_buf |= u64::from(src[byte_pos]) << bit_count_in_buf;
+                        byte_pos += 1;
+                        bit_count_in_buf += 8;
+                    }
+                }
             }
         };
     }
@@ -1887,8 +1925,12 @@ fn parse_sequences_header(src: &[u8], tables: &mut SeqTables) -> Result<(usize, 
 /// Bounds for executing one block's sequences.
 #[derive(Clone, Copy)]
 struct SeqLimits {
-    /// Number of valid literal bytes (the literals slice holds `LITERALS_SLACK` more).
+    /// Number of valid literal bytes at the start of the literals slice.
     lits_len: usize,
+    /// Exclusive bound on the literal end position the fastloop accepts:
+    /// `min(lits_len + 1, lits.len() - 15)` (0 if `lits.len() < 16`), so its 16-byte wild
+    /// copies stay inside the literals slice.
+    lits_fast_end: usize,
     /// End of this block's output: `min(block start + Block_Maximum_Size, dst.len())`.
     block_limit: usize,
     /// Largest match offset the frame window allows.
@@ -1916,11 +1958,15 @@ fn top_bits(x: u64, n: u32) -> usize {
 /// Resolve an `Offset_Value` to a match offset and update the repeat-offset history
 /// (RFC 8878 Section 3.1.2.5).
 ///
-/// An invalid repeat (`rep[0] - 1 == 0`) yields offset 0, which the executors reject.
+/// `of_code` is the offset symbol (its `nb_add_bits`): `Offset_Value > 3` exactly when
+/// `of_code > 1`, and branching on the code resolves as soon as the table entry is loaded,
+/// without waiting for the extra bits. An invalid repeat (`rep[0] - 1 == 0`) yields offset
+/// 0, which the executors reject.
 #[inline(always)]
-fn resolve_offset(offset_value: u32, lit_len: usize, rep: &mut [usize; 3]) -> usize {
+fn resolve_offset(of_code: u8, offset_value: u32, lit_len: usize, rep: &mut [usize; 3]) -> usize {
+    debug_assert_eq!(of_code > 1, offset_value > 3);
     let [r0, r1, r2] = *rep;
-    if offset_value > 3 {
+    if of_code > 1 {
         let offset = offset_value as usize - 3;
         *rep = [offset, r0, r1];
         return offset;
@@ -2042,7 +2088,8 @@ fn execute_sequence_exact(
 }
 
 /// Decode and execute a block's sequences, writing literals and matches straight into
-/// `dst[out_pos..]`. `lits` holds `limits.lits_len` literals plus `LITERALS_SLACK` padding.
+/// `dst[out_pos..]`. `lits` starts with the block's `limits.lits_len` literals; any bytes
+/// after them are only over-read by wild copies (see [`SeqLimits::lits_fast_end`]).
 /// Returns the output position after the block.
 ///
 /// The fastloop decodes each sequence from a single 8-byte bitstream reload and executes
@@ -2064,7 +2111,9 @@ fn execute_sequences(
     rep: &mut [usize; 3],
     t: &SeqTables,
 ) -> Result<usize, Error> {
-    debug_assert!(lits.len() >= limits.lits_len + LITERALS_SLACK);
+    debug_assert!(limits.lits_len <= lits.len());
+    debug_assert!(limits.lits_fast_end <= limits.lits_len + 1);
+    debug_assert!(limits.lits_fast_end == 0 || limits.lits_fast_end + 15 <= lits.len());
     let mut br = BackBitReader::new(bitstream)?;
     if br.bits_remaining() < isize::from(t.ll.log) + isize::from(t.of.log) + isize::from(t.ml.log) {
         return Err(Error::Malformed);
@@ -2137,12 +2186,12 @@ fn execute_sequences(
             (ov, ml, ll)
         };
         seqs_left -= 1;
-        let offset = resolve_offset(offset_value, lit_len, &mut reps);
+        let offset = resolve_offset(of_e.nb_add_bits, offset_value, lit_len, &mut reps);
 
         let lit_end = lit_pos + lit_len;
         let match_start = out_pos + lit_len;
         let seq_end = match_start + match_len;
-        if lit_end > limits.lits_len
+        if lit_end >= limits.lits_fast_end
             || seq_end > fast_limit
             || offset.wrapping_sub(1) >= match_start.min(limits.max_offset)
         {
@@ -2210,7 +2259,12 @@ fn execute_sequences(
         let seq = Sequence {
             lit_len,
             match_len: (ml_e.base_value + ml_extra) as usize,
-            offset: resolve_offset(of_e.base_value + of_extra, lit_len, &mut reps),
+            offset: resolve_offset(
+                of_e.nb_add_bits,
+                of_e.base_value + of_extra,
+                lit_len,
+                &mut reps,
+            ),
         };
         (out_pos, lit_pos) = execute_sequence_exact(dst, out_pos, lits, lit_pos, seq, limits)?;
     }

@@ -2,7 +2,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{
-    Error, ZstdScratch, decompress_frames_into, decompress_into, validate_frame_header, xxh64,
+    Error, HUF_MAX_LOG, HUF_TABLE_SIZE, LL_BASELINE, LL_DEFAULT_DIST, LL_EXTRA_BITS, LL_MAX_LOG,
+    ML_BASELINE, ML_DEFAULT_DIST, ML_EXTRA_BITS, OF_DEFAULT_DIST, PREDEFINED_LL_TABLE,
+    PREDEFINED_ML_TABLE, PREDEFINED_OF_TABLE, SeqFseEntry, SeqKind, ZstdScratch,
+    build_const_seq_fse, build_fse_table, copy_match_short_offset, decode_huffman_tree,
+    decompress_frames_into, decompress_into, huf_decode_1stream, validate_frame_header, xxh64,
 };
 
 /// Helper: build a single-segment Zstd frame with optional checksum from raw block bytes.
@@ -620,16 +624,48 @@ fn error_and_scratch_traits() {
         assert!(as_error.to_string().starts_with("zstd") || as_error.to_string().contains("zstd"));
     }
 
-    let data = sample_data(1000, 0);
-    let frame = ruzstd_compress(&data, ruzstd::encoding::CompressionLevel::Fastest);
+    // `Hash` on the public value types.
+    let errors: std::collections::HashSet<Error> = [Error::Malformed, Error::Malformed].into();
+    assert_eq!(errors.len(), 1);
+    let rle = [0x28u8, 0xB5, 0x2F, 0xFD, 0x20, 4, 0x23, 0x00, 0x00, 7];
+    let headers: std::collections::HashSet<_> = [rle, rle]
+        .iter()
+        .map(|f| validate_frame_header(f, 1024).unwrap())
+        .collect();
+    assert_eq!(headers.len(), 1);
+
+    // A compressed block whose 200 literals are RLE-coded: they are decoded into the scratch's
+    // literals buffer, which therefore allocates.
+    let mut blk = vec![0x05 | (200 & 0xF) << 4, 200 >> 4, b'q', 0];
+    let mut blocks = Vec::new();
+    push_block_header(&mut blocks, true, 2, blk.len());
+    blocks.append(&mut blk);
+    let frame = make_frame(200, None, &blocks);
+    let data = vec![b'q'; 200];
+
     let mut scratch = ZstdScratch::default();
     let mut out = vec![0u8; data.len()];
     decompress_into(&frame, &mut out, 1 << 20, &mut scratch).unwrap();
-    assert!(scratch.allocated_bytes() > 0);
+    assert_eq!(out, data);
+    let warm = scratch.allocated_bytes();
+    assert!(warm >= 200);
     assert!(format!("{scratch:?}").starts_with("ZstdScratch"));
     let mut cloned = scratch.clone();
     out.fill(0);
     decompress_into(&frame, &mut out, 1 << 20, &mut cloned).unwrap();
+    assert_eq!(out, data);
+
+    // `shrink_to` is a no-op at or above the current capacity, trims below it, and `0`
+    // releases everything; the scratch stays usable throughout.
+    scratch.shrink_to(warm);
+    assert_eq!(scratch.allocated_bytes(), warm);
+    scratch.shrink_to(100);
+    assert!(scratch.allocated_bytes() <= 100);
+    decompress_into(&frame, &mut out, 1 << 20, &mut scratch).unwrap();
+    assert_eq!(out, data);
+    scratch.shrink_to(0);
+    assert_eq!(scratch.allocated_bytes(), 0);
+    decompress_into(&frame, &mut out, 1 << 20, &mut scratch).unwrap();
     assert_eq!(out, data);
     scratch.clear();
     assert_eq!(scratch.allocated_bytes(), 0);
@@ -681,5 +717,465 @@ fn hostile_mutations_never_panic() {
             Ok(len)
         );
         assert_eq!(&out[..len], &data[..]);
+    }
+}
+
+/// Largest Zstandard block (`MAX_BLOCK_SIZE`).
+const MAX_BLOCK: usize = super::MAX_BLOCK_SIZE;
+
+/// Deterministic xorshift generator for the property tests below.
+fn rng(seed: u64) -> impl FnMut() -> u64 {
+    let mut state = seed | 1;
+    move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    }
+}
+
+/// One sequence to encode: `(lit_len, offset, match_len)` with a real (non-repeat) offset.
+type Seq = (usize, usize, usize);
+
+/// `(code, extra-bit count, extra-bit value)` of `value` in a baseline/extra-bits table.
+fn length_code(baselines: &[u32], extra: &[u8], value: usize) -> (u8, u8, u32) {
+    let code = baselines
+        .iter()
+        .rposition(|&b| b as usize <= value)
+        .unwrap();
+    let rem = (value - baselines[code] as usize) as u32;
+    assert!(
+        rem < 1 << extra[code],
+        "{value} is not encodable with code {code}"
+    );
+    (code as u8, extra[code], rem)
+}
+
+/// A compressed block of raw literals `lits` and `seqs`, all three sequence tables in RLE mode
+/// (so every sequence must use the same literal-length, offset and match-length codes).
+fn raw_literals_rle_block(lits: &[u8], seqs: &[Seq]) -> Vec<u8> {
+    let codes = |&(ll, of, ml): &Seq| {
+        let ov = of + 3;
+        let of_code = (usize::BITS - 1 - ov.leading_zeros()) as u8;
+        (
+            length_code(&LL_BASELINE, &LL_EXTRA_BITS, ll),
+            (of_code, of_code, (ov - (1 << of_code)) as u32),
+            length_code(&ML_BASELINE, &ML_EXTRA_BITS, ml),
+        )
+    };
+    let (ll0, of0, ml0) = codes(&seqs[0]);
+    let mut chunks = Vec::new();
+    for seq in seqs {
+        let (ll, of, ml) = codes(seq);
+        assert_eq!(
+            (ll.0, of.0, ml.0),
+            (ll0.0, of0.0, ml0.0),
+            "RLE mode needs equal codes"
+        );
+        // Offset, match-length, literal-length extra bits; RLE states use no bits.
+        chunks.extend([(of.2, of.1), (ml.2, ml.1), (ll.2, ll.1)]);
+    }
+    let mut blk = Vec::new();
+    assert!(lits.len() < 1 << 12);
+    blk.extend_from_slice(&(((lits.len() as u16) << 4) | 0b0100).to_le_bytes());
+    blk.extend_from_slice(lits);
+    assert!(seqs.len() < 128);
+    blk.extend([seqs.len() as u8, 0x54, ll0.0, of0.0, ml0.0]);
+    blk.extend(build_back_bitstream(&chunks));
+    blk
+}
+
+/// Execute `seqs` and the trailing literals on top of `prefix` the obvious way.
+fn reference_output(prefix: &[u8], lits: &[u8], seqs: &[Seq]) -> Vec<u8> {
+    let mut out = prefix.to_vec();
+    let mut lit_pos = 0;
+    for &(ll, of, ml) in seqs {
+        out.extend_from_slice(&lits[lit_pos..lit_pos + ll]);
+        lit_pos += ll;
+        for _ in 0..ml {
+            out.push(out[out.len() - of]);
+        }
+    }
+    out.extend_from_slice(&lits[lit_pos..]);
+    out
+}
+
+/// Decode `prefix` (a raw block) followed by `block`, check the result against the reference
+/// model and `ruzstd`, and return the scratch used.
+fn check_prefix_and_block(prefix: &[u8], lits: &[u8], seqs: &[Seq], block: &[u8]) -> ZstdScratch {
+    let expected = reference_output(prefix, lits, seqs);
+    let mut blocks = Vec::new();
+    push_block_header(&mut blocks, false, 0, prefix.len());
+    blocks.extend_from_slice(prefix);
+    push_block_header(&mut blocks, true, 2, block.len());
+    blocks.extend_from_slice(block);
+    let frame = make_frame(expected.len(), Some(xxh64(&expected, 0) as u32), &blocks);
+
+    let mut scratch = ZstdScratch::new();
+    // Exactly sized output, so the end-of-output checks are exercised too.
+    let mut out = vec![0u8; expected.len()];
+    assert_eq!(
+        decompress_into(&frame, &mut out, usize::MAX, &mut scratch),
+        Ok(expected.len())
+    );
+    assert!(out == expected, "seqs {:?}", &seqs[..seqs.len().min(3)]);
+    assert_eq!(decode_with_ruzstd(&frame).unwrap(), expected);
+    scratch
+}
+
+#[test]
+fn short_offset_matches_in_fastloop_and_tail() {
+    let mut next = rng(7);
+    let prefix: Vec<u8> = (0..16).map(|_| next() as u8).collect();
+    for offset in 1..=15 {
+        for len in 3..=64 {
+            // 120 sequences of at least 2 extra bits each: the bitstream (>= 30 bytes) is long
+            // enough for the fastloop, and the last ~32 sequences take the exact tail path.
+            let seqs = vec![(1, offset, len); 120];
+            let lits: Vec<u8> = (0..120 + 48).map(|_| next() as u8).collect();
+            let block = raw_literals_rle_block(&lits, &seqs);
+            let scratch = check_prefix_and_block(&prefix, &lits, &seqs, &block);
+            // Raw literals are read in place: no literals buffer is allocated.
+            assert_eq!(scratch.allocated_bytes(), 0, "offset {offset} len {len}");
+        }
+    }
+}
+
+#[test]
+fn sequences_overrunning_raw_literals_are_rejected() {
+    let mut next = rng(13);
+    let prefix: Vec<u8> = (0..16).map(|_| next() as u8).collect();
+    let seqs = vec![(1, 8, 20); 120];
+    let lits: Vec<u8> = (0..120 + 40).map(|_| next() as u8).collect();
+    let mut out = vec![0u8; 16 + 120 * 21 + 40];
+    // Literal sections one byte short of what the sequences use (the overrun happens in the
+    // fastloop for the shorter ones and in the tail for the longer ones), or of exactly
+    // the right size with no trailing literals.
+    for lits_len in [1, 50, 100, 119, 120] {
+        let block = raw_literals_rle_block(&lits[..lits_len], &seqs);
+        let mut blocks = Vec::new();
+        push_block_header(&mut blocks, false, 0, prefix.len());
+        blocks.extend_from_slice(&prefix);
+        push_block_header(&mut blocks, true, 2, block.len());
+        blocks.extend_from_slice(&block);
+        let frame = make_frame(16 + 120 * 21 - 120 + lits_len, None, &blocks);
+        let result = decompress_into(&frame, &mut out, usize::MAX, &mut ZstdScratch::new());
+        if lits_len == 120 {
+            assert_eq!(result, Ok(16 + 120 * 21));
+        } else {
+            assert_eq!(result, Err(Error::Malformed), "{lits_len}");
+        }
+    }
+}
+
+#[test]
+fn copy_match_short_offset_matches_reference() {
+    let mut next = rng(11);
+    for offset in 1..=15 {
+        for len in 3..=80 {
+            for op in [offset, offset + 5, 40] {
+                // Room for the documented over-write of up to 16 bytes past the match.
+                let mut buf: Vec<u8> = (0..op + len + 16 + 8).map(|_| next() as u8).collect();
+                let mut expected = buf.clone();
+                for i in op..op + len {
+                    expected[i] = expected[i - offset];
+                }
+                copy_match_short_offset(&mut buf, op, offset, len);
+                assert_eq!(buf[..op + len], expected[..op + len], "{offset} {len} {op}");
+                assert_eq!(buf[op + len + 16..], expected[op + len + 16..]);
+            }
+        }
+    }
+}
+
+#[test]
+fn sequences_with_more_than_31_extra_bits() {
+    // 11 literal-length + 11 match-length + 10 offset extra bits = 32 per sequence: the
+    // fastloop hands these to `decode_long_sequence_bits`, the tail decodes them inline.
+    let mut next = rng(3);
+    let prefix: Vec<u8> = (0..2048).map(|_| next() as u8).collect();
+    let seqs: Vec<Seq> = (0..6)
+        .map(|_| {
+            (
+                2048 + (next() % 2048) as usize,
+                1021 + (next() % 1024) as usize,
+                2051 + (next() % 2048) as usize,
+            )
+        })
+        .collect();
+    let lit_total: usize = seqs.iter().map(|s| s.0).sum::<usize>() + 100;
+    let lits: Vec<u8> = (0..lit_total).map(|_| next() as u8).collect();
+    // Raw literals over 4095 bytes need the 3-byte literals header.
+    let short = raw_literals_rle_block(&[], &seqs);
+    let mut block = Vec::new();
+    block.extend_from_slice(&((lits.len() as u32) << 4 | 0b1100).to_le_bytes()[..3]);
+    block.extend_from_slice(&lits);
+    block.extend_from_slice(&short[2..]);
+    check_prefix_and_block(&prefix, &lits, &seqs, &block);
+
+    // A sequence with 15 + 16 + 27 = 58 extra bits followed by a short one, decoded by the
+    // tail loop (13-byte bitstream). The bit layout puts the long sequence at bit position 7
+    // after its reload, so `7 + 58 > 64` forces the mid-sequence reload. A valid offset with
+    // 27 extra bits needs a 128 MiB history (cheap RLE blocks here).
+    let history = 1usize << 27;
+    let mut blocks = Vec::new();
+    for i in 0..history / MAX_BLOCK {
+        push_block_header(&mut blocks, false, 1, MAX_BLOCK);
+        blocks.push(i as u8);
+    }
+    // Predefined tables: LL 34, OF 27 and ML 52 are "less than 1" probability symbols, whose
+    // states transition to any state, so both sequences can be steered freely.
+    let state_of = |table: &[SeqFseEntry], base: u32| {
+        table.iter().position(|e| e.base_value == base).unwrap() as u32
+    };
+    let (ll_long, ml_long) = (32768 + 1234, 65539 + 777);
+    let of_long = history + 2; // Offset_Value = 2^27 + 5: code 27
+    let (ll_short, of_short, ml_short) = (1, 100, 3); // codes 1, 6 (Offset_Value 103), 0
+    let ll_s = [
+        state_of(&PREDEFINED_LL_TABLE, 32768),
+        state_of(&PREDEFINED_LL_TABLE, 1),
+    ];
+    let of_s = [
+        state_of(&PREDEFINED_OF_TABLE, 1 << 27),
+        state_of(&PREDEFINED_OF_TABLE, 64),
+    ];
+    let ml_s = [
+        state_of(&PREDEFINED_ML_TABLE, 65539),
+        state_of(&PREDEFINED_ML_TABLE, 3),
+    ];
+    for (table, s) in [
+        (&PREDEFINED_LL_TABLE[..], ll_s[0]),
+        (&PREDEFINED_OF_TABLE[..], of_s[0]),
+        (&PREDEFINED_ML_TABLE[..], ml_s[0]),
+    ] {
+        let e = table[s as usize];
+        assert_eq!((e.next_state, 1usize << e.nb_bits), (0, table.len()));
+    }
+    let chunks = [
+        // Initial LL, OF, ML states.
+        (ll_s[0], 6),
+        (of_s[0], 5),
+        (ml_s[0], 6),
+        // Long sequence: offset, match-length, literal-length extra bits, then LL/ML/OF states.
+        ((of_long + 3 - (1 << 27)) as u32, 27),
+        (777, 16),
+        (1234, 15),
+        (ll_s[1], 6),
+        (ml_s[1], 6),
+        (of_s[1], 5),
+        // Short last sequence: 6 offset extra bits only.
+        ((of_short + 3 - 64) as u32, 6),
+    ];
+    let bitstream = build_back_bitstream(&chunks);
+    assert_eq!(bitstream.len(), 13);
+    let lits: Vec<u8> = (0..ll_long + ll_short + 9).map(|_| next() as u8).collect();
+    let mut block = Vec::new();
+    block.extend_from_slice(&((lits.len() as u32) << 4 | 0b1100).to_le_bytes()[..3]);
+    block.extend_from_slice(&lits);
+    block.extend([2, 0x00]); // two sequences, predefined modes
+    block.extend_from_slice(&bitstream);
+    push_block_header(&mut blocks, true, 2, block.len());
+    blocks.extend_from_slice(&block);
+    let total = history + lits.len() + ml_long + ml_short;
+    let frame = make_frame(total, None, &blocks);
+    let mut out = vec![0u8; total];
+    assert_eq!(
+        decompress_into(&frame, &mut out, usize::MAX, &mut ZstdScratch::new()),
+        Ok(total)
+    );
+    for (i, rle_block) in out[..history].chunks(MAX_BLOCK).enumerate() {
+        assert!(rle_block == [i as u8; MAX_BLOCK]);
+    }
+    let (mut pos, mut lit_pos) = (history, 0);
+    for (ll, offset, ml) in [(ll_long, of_long, ml_long), (ll_short, of_short, ml_short)] {
+        assert!(out[pos..pos + ll] == lits[lit_pos..lit_pos + ll]);
+        (pos, lit_pos) = (pos + ll, lit_pos + ll);
+        // `offset > ml`, so the match source does not overlap it.
+        let (head, tail) = out.split_at(pos);
+        assert!(tail[..ml] == head[pos - offset..pos - offset + ml]);
+        pos += ml;
+    }
+    assert!(out[pos..] == lits[lit_pos..]);
+    drop(out);
+
+    // 16 + 16 + 30 = 62 extra bits in the last (tail-decoded) sequence: the bits are read with
+    // a reload in between, and the result is rejected because the offset is out of range.
+    let seqs = [(65536, (1 << 30) + 5, 65539)];
+    let block = raw_literals_rle_block(&[], &seqs);
+    let mut blocks = Vec::new();
+    push_block_header(&mut blocks, true, 2, block.len());
+    blocks.extend_from_slice(&block);
+    let frame = make_frame(1000, None, &blocks);
+    let mut out = vec![0u8; 1000];
+    assert_eq!(
+        decompress_into(&frame, &mut out, 1 << 20, &mut ZstdScratch::new()),
+        Err(Error::Malformed)
+    );
+}
+
+#[test]
+fn fse_table_build_matches_reference_with_and_without_low_probability_symbols() {
+    fn runtime_table(counts: &[i16], log: u8, kind: SeqKind) -> Vec<SeqFseEntry> {
+        let mut table = vec![SeqFseEntry::default(); 1 << log];
+        build_fse_table(counts, log, |i, sym, next_state, nb_bits| {
+            let (base_value, nb_add_bits) = super::seq_symbol_info(kind, usize::from(sym));
+            table[i] = SeqFseEntry {
+                base_value,
+                next_state,
+                nb_add_bits,
+                nb_bits,
+            };
+        })
+        .unwrap();
+        table
+    }
+    fn same(a: &[SeqFseEntry], b: &[SeqFseEntry]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                (x.base_value, x.next_state, x.nb_add_bits, x.nb_bits)
+                    == (y.base_value, y.next_state, y.nb_add_bits, y.nb_bits)
+            })
+    }
+
+    // The predefined distributions all contain `-1` counts.
+    for (dist, log, kind, table) in [
+        (
+            &LL_DEFAULT_DIST[..],
+            6,
+            SeqKind::Ll,
+            &PREDEFINED_LL_TABLE[..],
+        ),
+        (
+            &OF_DEFAULT_DIST[..],
+            5,
+            SeqKind::Of,
+            &PREDEFINED_OF_TABLE[..],
+        ),
+        (
+            &ML_DEFAULT_DIST[..],
+            6,
+            SeqKind::Ml,
+            &PREDEFINED_ML_TABLE[..],
+        ),
+    ] {
+        assert!(dist.contains(&-1));
+        assert!(same(&runtime_table(dist, log, kind), table));
+    }
+
+    // Random distributions with and without `-1` counts, at every accuracy log.
+    let mut next = rng(5);
+    for log in 5..=LL_MAX_LOG {
+        for with_low_prob in [false, true] {
+            for _ in 0..50 {
+                let num_syms = 2 + (next() % 34) as usize;
+                let mut counts = vec![0i16; num_syms];
+                let mut remaining = 1i32 << log;
+                for c in &mut counts {
+                    if with_low_prob && next().is_multiple_of(4) && remaining > 1 {
+                        *c = -1;
+                        remaining -= 1;
+                    } else if next().is_multiple_of(5) {
+                        *c = 0;
+                    }
+                }
+                // Spread the rest over the symbols that are not `-1`/zero (at least one).
+                let open: Vec<usize> = (0..num_syms).filter(|&s| counts[s] != -1).collect();
+                for &s in &open {
+                    counts[s] = 0;
+                }
+                while remaining > 0 {
+                    let s = open[(next() as usize) % open.len()];
+                    let take = (1 + (next() % 40) as i32).min(remaining);
+                    counts[s] += take as i16;
+                    remaining -= take;
+                }
+                let mut reference = [SeqFseEntry::default(); 1 << LL_MAX_LOG];
+                let built = build_const_seq_fse::<{ 1 << LL_MAX_LOG }>(&counts, log, SeqKind::Ll);
+                reference[..1 << log].copy_from_slice(&built[..1 << log]);
+                assert!(
+                    same(
+                        &runtime_table(&counts, log, SeqKind::Ll),
+                        &reference[..1 << log]
+                    ),
+                    "log {log} counts {counts:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn huffman_1stream_five_symbol_decode_boundaries() {
+    // Weights 1..=11 for symbols 0..=10 plus an implicit weight 1 for symbol 11: code lengths
+    // 11, 10, ..., 1 and 11 bits, so five 11-bit symbols use the full 55-bit budget.
+    let mut tree = vec![127 + 11];
+    let weights: Vec<u8> = (1..=11).collect();
+    for pair in weights.chunks(2) {
+        tree.push(pair[0] << 4 | pair.get(1).copied().unwrap_or(0));
+    }
+    let mut scratch = ZstdScratch::new();
+    assert_eq!(decode_huffman_tree(&tree, &mut scratch), Ok(tree.len()));
+    let table = &scratch.huf_table;
+    // Canonical codes, read back from the decoding table.
+    let code = |sym: u8| {
+        let first = table.iter().position(|&e| (e >> 8) as u8 == sym).unwrap();
+        let nb = (table[first] & 0xFF) as u8;
+        ((first >> (HUF_MAX_LOG - usize::from(nb))) as u32, nb)
+    };
+    let codes: Vec<(u32, u8)> = (0..12).map(code).collect();
+    assert_eq!(codes[0].1, 11);
+    assert_eq!(codes[11].1, 11);
+    assert_eq!(table.len(), HUF_TABLE_SIZE);
+
+    let mut next = rng(9);
+    let mut pad8 = 0;
+    for len in 1..=96 {
+        for round in 0..24 {
+            // Mostly 11-bit symbols (0 and 11), sometimes anything.
+            let syms: Vec<u8> = (0..len)
+                .map(|_| match next() % 4 {
+                    0 => 0,
+                    1 => 11,
+                    _ if round % 2 == 0 => 11,
+                    _ => (next() % 12) as u8,
+                })
+                .collect();
+            let chunks: Vec<(u32, u8)> = syms.iter().map(|&s| codes[usize::from(s)]).collect();
+            let stream = build_back_bitstream(&chunks);
+            if *stream.last().unwrap() == 1 {
+                pad8 += 1;
+            }
+            let mut out = vec![0u8; len];
+            assert_eq!(huf_decode_1stream(&stream, &mut out, table), Ok(()));
+            assert_eq!(out, syms, "len {len}");
+            // One output byte more or less must not decode cleanly.
+            let mut longer = vec![0u8; len + 1];
+            assert!(huf_decode_1stream(&stream, &mut longer, table).is_err());
+            if len > 1 {
+                let mut shorter = vec![0u8; len - 1];
+                assert!(huf_decode_1stream(&stream, &mut shorter, table).is_err());
+            }
+        }
+    }
+    // Streams whose last byte is only the end marker start with `bits_consumed = 8`.
+    assert!(pad8 > 50, "{pad8}");
+}
+
+#[test]
+fn readme_zstd_example_matches_module_doctest() {
+    let readme = include_str!("../../README.md");
+    let module = include_str!("../zstd.rs");
+    let block = readme
+        .split("```rust,ignore\n")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .unwrap();
+    assert!(block.contains("zstd::decompress_into"));
+    for line in block.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        assert!(
+            module.contains(&format!("//! {line}\n"))
+                || module.contains(&format!("//! # {line}\n")),
+            "README line missing from the `zstd` module doctest: {line}"
+        );
     }
 }

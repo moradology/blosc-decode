@@ -34,7 +34,7 @@ const _: () = assert!(core::mem::size_of::<ZlibScratch>() <= 64 * 1024);
 /// Why [`decompress_into`] rejected a zlib stream.
 ///
 /// The contents of the destination buffer are unspecified after an error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Error {
     /// The destination buffer is too small for the decoded payload.

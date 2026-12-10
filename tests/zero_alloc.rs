@@ -326,12 +326,30 @@ fn standalone_zstd_steady_state_zero_allocs() {
     use blosc_decode::zstd::{ZstdScratch, decompress_frames_into, decompress_into};
     use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 
-    // Several 128 KiB blocks, so the literals buffer reaches its peak size on the cold call.
+    // `ruzstd` stores literals raw; the decoder reads them in place, so even the cold call
+    // allocates nothing.
     let raw = sample_data(300_000);
-    let frame = compress_to_vec(&raw[..], CompressionLevel::Fastest);
+    let ruzstd_frame = compress_to_vec(&raw[..], CompressionLevel::Fastest);
     let mut out = vec![0u8; 2 * raw.len()];
     let mut scratch = ZstdScratch::new();
-    assert_eq!(scratch.allocated_bytes(), 0);
+    let (n, raw_lits_allocs, _) =
+        measure_allocs(|| decompress_into(&ruzstd_frame, &mut out, 1 << 20, &mut scratch).unwrap());
+    assert_eq!(&out[..n], &raw[..]);
+    assert_eq!((raw_lits_allocs, scratch.allocated_bytes()), (0, 0));
+
+    // Three blocks of 100 000 RLE-coded literals each: these are decoded into the scratch's
+    // literals buffer, which reaches its peak size on the cold call.
+    let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0xA0]; // single segment, 4-byte content size
+    frame.extend_from_slice(&300_000u32.to_le_bytes());
+    let mut raw = Vec::new();
+    for (i, byte) in [b'x', b'y', b'z'].into_iter().enumerate() {
+        let block_header = u32::from(i == 2) | (2 << 1) | (5 << 3); // Compressed_Block, 5 B
+        frame.extend_from_slice(&block_header.to_le_bytes()[..3]);
+        let literals_header = (100_000u32 << 4) | (3 << 2) | 1; // RLE, 20-bit size
+        frame.extend_from_slice(&literals_header.to_le_bytes()[..3]);
+        frame.extend([byte, 0]); // the RLE byte, then zero sequences
+        raw.resize(raw.len() + 100_000, byte);
+    }
 
     let (n, cold_allocs, _) =
         measure_allocs(|| decompress_into(&frame, &mut out, 1 << 20, &mut scratch).unwrap());
