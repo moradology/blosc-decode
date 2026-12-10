@@ -1,9 +1,26 @@
-//! Pure-Rust, zero-allocation 1-shot RFC 1950 (zlib) + RFC 1951 (DEFLATE) decoder.
+//! Pure-Rust, zero-allocation, one-shot RFC 1950 (zlib) + RFC 1951 (DEFLATE) decoder.
 //!
-//! Designed around a reusable [`ZlibScratch`] workspace (`~14 KiB`, fits in L1d) and a
-//! `libdeflate`-style packed `u32` Huffman decode table with branchless 64-bit bitbuffer refill.
+//! [`decompress_into`] decodes a complete zlib stream into a caller-provided buffer using a
+//! reusable [`ZlibScratch`] workspace (~14 KiB of Huffman tables that fit in L1d, no heap
+//! allocation at all), so it suits any container that stores zlib streams with a known
+//! decoded size (Blosc, Zarr `zlib` chunks, TIFF deflate tiles, ...). [`adler32`] exposes
+//! the RFC 1950 checksum.
+//!
 //! Default builds are 100% `#![forbid(unsafe_code)]`; enabling `--features simd` on `x86_64`
 //! adds runtime-dispatched AVX2 Adler-32 and an AVX2+BMI2 DEFLATE fastloop.
+//!
+//! ```
+//! use blosc_decode::zlib::{ZlibScratch, adler32, decompress_into};
+//! // zlib stream holding one stored (uncompressed) DEFLATE block with "abc".
+//! let mut stream = vec![0x78, 0x01, 0x01, 0x03, 0x00, 0xFC, 0xFF, b'a', b'b', b'c'];
+//! stream.extend_from_slice(&adler32(b"abc").to_be_bytes());
+//!
+//! let mut scratch = ZlibScratch::new();
+//! let mut out = [0u8; 16];
+//! let n = decompress_into(&stream, &mut out, &mut scratch)?;
+//! assert_eq!(&out[..n], b"abc");
+//! # Ok::<(), blosc_decode::zlib::Error>(())
+//! ```
 
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod simd;
@@ -15,15 +32,34 @@ mod tests;
 const _: () = assert!(core::mem::size_of::<ZlibScratch>() <= 64 * 1024);
 
 /// Why [`decompress_into`] rejected a zlib stream.
+///
+/// The contents of the destination buffer are unspecified after an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Error {
-    /// Output buffer is too small for the decoded payload.
+#[non_exhaustive]
+pub enum Error {
+    /// The destination buffer is too small for the decoded payload.
     OutputTooSmall,
-    /// Malformed zlib header, DEFLATE bitstream, Huffman table, distance, or trailing bytes.
+    /// Truncated input, or a malformed zlib header, DEFLATE bitstream, Huffman table or
+    /// distance, or bytes between the end of the DEFLATE data and the Adler-32 trailer.
     Malformed,
-    /// RFC 1950 Adler-32 checksum mismatch.
+    /// The stream sets `FDICT` (requires a preset dictionary, which is unsupported).
+    UnsupportedDictionary,
+    /// The RFC 1950 Adler-32 trailer does not match the decoded output.
     BadChecksum,
 }
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::OutputTooSmall => "zlib output buffer too small",
+            Self::Malformed => "malformed or truncated zlib stream",
+            Self::UnsupportedDictionary => "zlib stream requires an unsupported preset dictionary",
+            Self::BadChecksum => "zlib Adler-32 checksum mismatch",
+        })
+    }
+}
+
+impl core::error::Error for Error {}
 
 // Huffman table dimensions: 11-bit litlen root (8 KiB) + 9-bit offset root (2 KiB)
 // keeps table rebuilds fast via sequential doubling while staying hot in L1d.
@@ -94,8 +130,11 @@ const DIST_EXTRA: [u8; 30] = [
     13,
 ];
 
-/// Reusable decode tables for 1-shot zlib/DEFLATE decompression (zero heap allocations per block).
-pub(crate) struct ZlibScratch {
+/// Reusable Huffman decode tables for [`decompress_into`] (~14 KiB inline, never allocates).
+///
+/// A scratch carries no state between streams; reuse one to avoid re-initializing the tables.
+#[derive(Clone)]
+pub struct ZlibScratch {
     litlen_table: [u32; LITLEN_TABLE_SIZE],
     offset_table: [u32; OFFSET_TABLE_SIZE],
     precode_table: [u32; PRECODE_TABLE_SIZE],
@@ -112,9 +151,16 @@ impl Default for ZlibScratch {
     }
 }
 
+impl core::fmt::Debug for ZlibScratch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ZlibScratch").finish_non_exhaustive()
+    }
+}
+
 impl ZlibScratch {
-    /// Create a zeroed scratch buffer.
-    pub(crate) fn new() -> Self {
+    /// Create a zeroed workspace.
+    #[must_use]
+    pub fn new() -> Self {
         Self {
             litlen_table: [0; LITLEN_TABLE_SIZE],
             offset_table: [0; OFFSET_TABLE_SIZE],
@@ -143,9 +189,14 @@ impl ZlibScratch {
     }
 }
 
-/// Compute RFC 1950 Adler-32 checksum over `data`.
+/// Compute the RFC 1950 Adler-32 checksum of `data`.
+///
+/// ```
+/// assert_eq!(blosc_decode::zlib::adler32(b"Wikipedia"), 0x11E6_0398);
+/// ```
 #[inline]
-pub(crate) fn adler32(data: &[u8]) -> u32 {
+#[must_use]
+pub fn adler32(data: &[u8]) -> u32 {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if data.len() >= 64 && crate::has_avx2() {
         // SAFETY: `crate::has_avx2()` verified AVX2 support.
@@ -864,8 +915,18 @@ fn copy_match_deflate_fast(dst: &mut [u8], op: usize, dist: usize, length: usize
     }
 }
 
-/// Decode a complete RFC 1950 zlib stream from `src` into `dst` using reusable `scratch`.
-pub(crate) fn decompress_into(
+/// Decode one complete RFC 1950 zlib stream (`src` holds exactly the stream: 2-byte header,
+/// DEFLATE data, 4-byte Adler-32 trailer) into `dst`, returning the number of bytes written.
+///
+/// Matches may reach back at most the window the header declares (`CINFO`).
+///
+/// # Errors
+///
+/// [`Error::OutputTooSmall`] if `dst` cannot hold the output, [`Error::BadChecksum`] for an
+/// Adler-32 mismatch, [`Error::UnsupportedDictionary`] if `FDICT` is set, and
+/// [`Error::Malformed`] for anything else (bad header, corrupt or truncated DEFLATE data,
+/// bytes after the final block). The contents of `dst` are unspecified after an error.
+pub fn decompress_into(
     src: &[u8],
     dst: &mut [u8],
     scratch: &mut ZlibScratch,
@@ -880,9 +941,11 @@ pub(crate) fn decompress_into(
     let cm = cmf & 0x0F;
     let cinfo = cmf >> 4;
     let fdict = (flg >> 5) & 1;
-    if cm != 8 || cinfo > 7 || fdict != 0 || !((cmf as u16) * 256 + (flg as u16)).is_multiple_of(31)
-    {
+    if cm != 8 || cinfo > 7 || !((cmf as u16) * 256 + (flg as u16)).is_multiple_of(31) {
         return Err(Error::Malformed);
+    }
+    if fdict != 0 {
+        return Err(Error::UnsupportedDictionary);
     }
 
     let window_size = 1usize << (cinfo + 8);

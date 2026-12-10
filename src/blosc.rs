@@ -1475,24 +1475,29 @@ fn inflate_zlib_into(
         crate::zlib::Error::OutputTooSmall => "zlib output exceeds expected block/stream size",
         crate::zlib::Error::Malformed => "malformed zlib stream",
         crate::zlib::Error::BadChecksum => "zlib Adler-32 checksum mismatch",
+        crate::zlib::Error::UnsupportedDictionary => "zlib stream requires a preset dictionary",
     })
 }
 
 #[cfg(feature = "zstd")]
 /// Decode a single zstd frame into exactly `dst`; extra output beyond `dst.len()` is an error.
 fn zstd_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Result<usize, &'static str> {
-    let map_zstd_err = |e: crate::zstd::Error| match e {
-        crate::zstd::Error::OutputTooSmall => "zstd output exceeds expected block/stream size",
-        crate::zstd::Error::Malformed => "malformed zstd frame",
-        crate::zstd::Error::BadChecksum => "zstd content checksum mismatch",
-        crate::zstd::Error::UnsupportedDictionary => {
-            "zstd frame requires an unsupported dictionary"
-        }
-        crate::zstd::Error::WindowTooLarge => "zstd frame window exceeds stream cap",
+    use crate::zstd::Error as E;
+    let map_zstd_err = |e: E| match e {
+        E::OutputTooSmall => "zstd output exceeds expected block/stream size",
+        E::BadChecksum => "zstd content checksum mismatch",
+        E::UnsupportedDictionary => "zstd frame requires an unsupported dictionary",
+        E::WindowTooLarge => "zstd frame window exceeds stream cap",
+        E::ContentSizeMismatch => "zstd frame content size does not match the stream size",
+        E::Malformed | E::BadMagic | E::SkippableFrame | E::TrailingData => "malformed zstd frame",
     };
-    let hdr = crate::zstd::validate_frame_header(src, Some(dst.len()), zstd_window_cap(dst.len()))
+    let hdr = crate::zstd::validate_frame_header(src, zstd_window_cap(dst.len()))
         .map_err(map_zstd_err)?;
-    crate::zstd::decompress_parsed_into(src, dst, hdr, codecs.zstd_scratch()).map_err(map_zstd_err)
+    if hdr.content_size().is_some_and(|n| n != dst.len() as u64) {
+        return Err(map_zstd_err(E::ContentSizeMismatch));
+    }
+    crate::zstd::decompress_validated_into(src, dst, &hdr, codecs.zstd_scratch())
+        .map_err(map_zstd_err)
 }
 
 /// Pure-Rust bounds-checked BloscLZ decoder (Blosc1 format).

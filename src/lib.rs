@@ -35,6 +35,10 @@
 //!   prefix of it ([`Chunk::open_prefix`]).
 //! * [`lz4::decompress_into`] decodes raw LZ4 blocks and [`shuffle`] holds the inverse
 //!   filters, both usable on their own.
+//! * `zstd::decompress_into` (feature `zstd`) decodes standalone RFC 8878 Zstandard frames and
+//!   `zlib::decompress_into` (feature `zlib`) standalone RFC 1950 zlib streams, each with a
+//!   reusable, allocation-free scratch workspace (`zstd::ZstdScratch`, `zlib::ZlibScratch`),
+//!   for formats such as Parquet, Zarr or TIFF that use these codecs without Blosc.
 //!
 //! ```
 //! # let mut buf = vec![2u8, 1, 0x02, 1];
@@ -55,9 +59,9 @@ mod error;
 pub mod lz4;
 pub mod shuffle;
 #[cfg(feature = "zlib")]
-mod zlib;
+pub mod zlib;
 #[cfg(feature = "zstd")]
-mod zstd;
+pub mod zstd;
 
 pub use blosc::{
     Chunk, Compressor, DecodeLimits, Encoding, Filter, Header, PrefixOpen, Scratch, decompress,
@@ -86,7 +90,7 @@ pub(crate) fn has_avx2() -> bool {
     }
 }
 
-/// Compiles and runs the README example as a doctest.
-#[cfg(doctest)]
+/// Compiles and runs the README examples as doctests (they use the default features).
+#[cfg(all(doctest, feature = "zlib", feature = "zstd"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;

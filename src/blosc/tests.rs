@@ -423,7 +423,7 @@ fn zstd_window_and_content_size_are_bounded() {
         })
     );
     assert_eq!(
-        crate::zstd::validate_frame_header(&huge_window, Some(64), zstd_window_cap(64)),
+        crate::zstd::validate_frame_header(&huge_window, zstd_window_cap(64)),
         Err(crate::zstd::Error::WindowTooLarge)
     );
     // The same frame with a 1 KiB window decodes.
@@ -441,12 +441,13 @@ fn zstd_window_and_content_size_are_bounded() {
         Err(Error::Codec {
             compressor: Compressor::Zstd,
             block: 0,
-            reason: "malformed zstd frame",
+            reason: "zstd frame content size does not match the stream size",
         })
     );
     assert_eq!(
-        crate::zstd::validate_frame_header(&wrong_fcs, Some(64), zstd_window_cap(64)),
-        Err(crate::zstd::Error::Malformed)
+        crate::zstd::validate_frame_header(&wrong_fcs, zstd_window_cap(64))
+            .map(|h| h.content_size()),
+        Ok(Some(65))
     );
 
     // Skippable frames are not zstd data frames.

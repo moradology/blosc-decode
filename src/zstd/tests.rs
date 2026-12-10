@@ -1,7 +1,9 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{Error, ZstdScratch, decompress_into, validate_frame_header, xxh64};
+use super::{
+    Error, ZstdScratch, decompress_frames_into, decompress_into, validate_frame_header, xxh64,
+};
 
 /// Helper: build a single-segment Zstd frame with optional checksum from raw block bytes.
 fn make_frame(content_size: usize, checksum: Option<u32>, blocks: &[u8]) -> Vec<u8> {
@@ -251,6 +253,13 @@ fn crafted_1stream_huffman_direct_weights_and_treeless_repeat() {
         decompress_into(&leak_frame, &mut leak_out, 1024, &mut scratch),
         Err(Error::Malformed)
     );
+    // ... including when it follows the tree-defining frame in a concatenation.
+    let concatenated = [&frame[..], &leak_frame[..]].concat();
+    let mut concat_out = vec![0u8; 24];
+    assert_eq!(
+        decompress_frames_into(&concatenated, &mut concat_out, 1024, &mut scratch),
+        Err(Error::Malformed)
+    );
 }
 
 #[test]
@@ -261,21 +270,21 @@ fn header_validation_and_malformed_edge_cases() {
     // Skippable frame rejected.
     let skippable = [0x50u8, 0x2A, 0x4D, 0x18, 0, 0, 0, 0];
     assert_eq!(
-        validate_frame_header(&skippable, None, 1024),
-        Err(Error::Malformed)
+        validate_frame_header(&skippable, 1024),
+        Err(Error::SkippableFrame)
     );
 
     // Reserved bit (0x08) set in frame header descriptor.
     let reserved_fhd = [0x28u8, 0xB5, 0x2F, 0xFD, 0x28, 4, 0x03, 0x00, 0x00];
     assert_eq!(
-        validate_frame_header(&reserved_fhd, None, 1024),
+        validate_frame_header(&reserved_fhd, 1024),
         Err(Error::Malformed)
     );
 
     // Non-zero dictionary ID rejected, zero dictionary ID accepted.
     let nonzero_dict = [0x28u8, 0xB5, 0x2F, 0xFD, 0x21, 0x01, 4, 0x03, 0x00, 0x00];
     assert_eq!(
-        validate_frame_header(&nonzero_dict, None, 1024),
+        validate_frame_header(&nonzero_dict, 1024),
         Err(Error::UnsupportedDictionary)
     );
     let zero_dict = [0x28u8, 0xB5, 0x2F, 0xFD, 0x21, 0x00, 4, 0x23, 0x00, 0x00, 7];
@@ -286,7 +295,7 @@ fn header_validation_and_malformed_edge_cases() {
     // Window cap enforced.
     let big_window = [0x28u8, 0xB5, 0x2F, 0xFD, 0x00, 17 << 3, 0x03, 0x02, 0, 9];
     assert_eq!(
-        validate_frame_header(&big_window, None, 1024),
+        validate_frame_header(&big_window, 1024),
         Err(Error::WindowTooLarge)
     );
 
@@ -303,7 +312,7 @@ fn header_validation_and_malformed_edge_cases() {
     trailing.push(0x00);
     assert_eq!(
         decompress_into(&trailing, &mut out, 1024, &mut scratch),
-        Err(Error::Malformed)
+        Err(Error::TrailingData)
     );
 
     // Reserved block type (3) rejected.
@@ -383,4 +392,294 @@ fn differential_against_ruzstd_on_blosc_reference_zstd_frames() {
         frames_checked >= 10,
         "expected >= 10 zstd streams checked, got {frames_checked}"
     );
+}
+
+/// Deterministic test data of the given flavour: 0 = text-like, 1 = zeros, 2 = noise,
+/// 3 = mixed runs/words/noise.
+fn sample_data(len: usize, flavour: u32) -> Vec<u8> {
+    const WORDS: [&[u8]; 8] = [
+        b"zarr ",
+        b"chunk ",
+        b"blosc ",
+        b"decode ",
+        b"parquet ",
+        b"page ",
+        b"\n",
+        b"0.125 ",
+    ];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(flavour);
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut out = Vec::with_capacity(len + 64);
+    while out.len() < len {
+        let r = next();
+        match (flavour, r % 16) {
+            (1, _) => out.push(0),
+            (2, _) => out.push(r as u8),
+            (0, _) | (3, 2..) => out.extend_from_slice(WORDS[(r >> 8) as usize % WORDS.len()]),
+            (_, 0) => out.extend(core::iter::repeat_n(
+                (r >> 8) as u8,
+                (r >> 16) as usize % 64,
+            )),
+            _ => out.extend((0..(r >> 16) % 32).map(|_| next() as u8)),
+        }
+    }
+    out.truncate(len);
+    out
+}
+
+fn ruzstd_compress(data: &[u8], level: ruzstd::encoding::CompressionLevel) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(data, level)
+}
+
+#[test]
+fn roundtrip_ruzstd_encoded_frames_of_many_shapes() {
+    use ruzstd::encoding::CompressionLevel;
+    let mut scratch = ZstdScratch::new();
+    for len in [0usize, 1, 7, 100, 4095, 70_000, 131_072 + 17, 400_000] {
+        for flavour in 0..4 {
+            let data = sample_data(len, flavour);
+            for level in [CompressionLevel::Uncompressed, CompressionLevel::Fastest] {
+                let frame = ruzstd_compress(&data, level);
+                let ctx = (len, flavour);
+                let header = validate_frame_header(&frame, usize::MAX).unwrap();
+                if let Some(size) = header.content_size() {
+                    assert_eq!(size, len as u64, "{ctx:?}");
+                }
+
+                let mut out = vec![0u8; len];
+                let n = decompress_into(&frame, &mut out, usize::MAX, &mut scratch);
+                assert_eq!(n, Ok(len), "{ctx:?}");
+                assert_eq!(out, data, "{ctx:?}");
+                assert_eq!(decode_with_ruzstd(&frame).unwrap(), data, "{ctx:?}");
+
+                if len > 0 {
+                    let mut short = vec![0u8; len - 1];
+                    assert_eq!(
+                        decompress_into(&frame, &mut short, usize::MAX, &mut scratch),
+                        Err(Error::OutputTooSmall),
+                        "{ctx:?}"
+                    );
+                }
+                if header.window_size() > 0 {
+                    let window = usize::try_from(header.window_size()).unwrap();
+                    assert_eq!(
+                        decompress_into(&frame, &mut out, window - 1, &mut scratch),
+                        Err(Error::WindowTooLarge),
+                        "{ctx:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn decompress_frames_into_concatenation_and_skippable_frames() {
+    use ruzstd::encoding::CompressionLevel;
+    let a = sample_data(5000, 0);
+    let b = sample_data(140_000, 3);
+    let frame_a = ruzstd_compress(&a, CompressionLevel::Fastest);
+    let frame_b = ruzstd_compress(&b, CompressionLevel::Fastest);
+    let skippable = |magic_low: u8, payload: &[u8]| {
+        let mut f = vec![0x50 | magic_low, 0x2A, 0x4D, 0x18];
+        f.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        f.extend_from_slice(payload);
+        f
+    };
+    let src = [
+        &skippable(0, b"metadata")[..],
+        &frame_a,
+        &skippable(0xF, b"")[..],
+        &frame_b,
+        &skippable(7, &[0xFF; 300])[..],
+    ]
+    .concat();
+
+    let mut scratch = ZstdScratch::new();
+    let mut out = vec![0u8; a.len() + b.len()];
+    let n = decompress_frames_into(&src, &mut out, 1 << 20, &mut scratch).unwrap();
+    assert_eq!(n, a.len() + b.len());
+    assert_eq!(&out[..a.len()], &a[..]);
+    assert_eq!(&out[a.len()..n], &b[..]);
+
+    // Empty input decodes to nothing; skippable-only input too.
+    assert_eq!(
+        decompress_frames_into(&[], &mut out, 1 << 20, &mut scratch),
+        Ok(0)
+    );
+    assert_eq!(
+        decompress_frames_into(&skippable(1, b"x"), &mut out, 1 << 20, &mut scratch),
+        Ok(0)
+    );
+
+    // Too little room for the second frame.
+    let mut short = vec![0u8; a.len() + b.len() - 1];
+    assert_eq!(
+        decompress_frames_into(&src, &mut short, 1 << 20, &mut scratch),
+        Err(Error::OutputTooSmall)
+    );
+
+    // Trailing bytes that are neither a frame nor a complete skippable frame.
+    let with_tail = |tail: &[u8]| [&frame_a[..], tail].concat();
+    let mut out_a = vec![0u8; a.len()];
+    for (tail, err) in [
+        (&[0u8, 1, 2][..], Error::Malformed),
+        (&[1u8, 2, 3, 4][..], Error::BadMagic),
+        (&skippable(2, b"abc")[..9], Error::Malformed),
+        (&[0x28, 0xB5, 0x2F, 0xFD][..], Error::Malformed),
+    ] {
+        assert_eq!(
+            decompress_frames_into(&with_tail(tail), &mut out_a, 1 << 20, &mut scratch),
+            Err(err),
+            "tail {tail:?}"
+        );
+    }
+
+    // The single-frame API rejects concatenations and skippable frames.
+    let two = [&frame_a[..], &frame_a[..]].concat();
+    assert_eq!(
+        decompress_into(&two, &mut out, 1 << 20, &mut scratch),
+        Err(Error::TrailingData)
+    );
+    assert_eq!(
+        decompress_into(&skippable(0, b"x"), &mut out, 1 << 20, &mut scratch),
+        Err(Error::SkippableFrame)
+    );
+    assert_eq!(
+        decompress_into(b"\x28\xB5\x2F\xFE....", &mut out, 1 << 20, &mut scratch),
+        Err(Error::BadMagic)
+    );
+}
+
+#[test]
+fn frame_header_fields() {
+    let magic = [0x28u8, 0xB5, 0x2F, 0xFD];
+    let header = |rest: &[u8]| validate_frame_header(&[&magic[..], rest].concat(), usize::MAX);
+
+    // Window descriptor (exponent 10, mantissa 3): 1 MiB + 3/8 MiB; no content size.
+    let h = header(&[0x04, (10 << 3) | 3]).unwrap();
+    assert_eq!(h.header_len(), 6);
+    assert_eq!(h.window_size(), (1 << 20) + 3 * (1 << 17));
+    assert_eq!(h.block_max_size(), 128 * 1024);
+    assert_eq!(h.content_size(), None);
+    assert!(h.has_checksum());
+
+    // Single segment with a 2-byte content size (stored minus 256): window = content size.
+    let h = header(&[0x60, 0x10, 0x00]).unwrap();
+    assert_eq!((h.header_len(), h.content_size()), (7, Some(256 + 16)));
+    assert_eq!((h.window_size(), h.block_max_size()), (272, 272));
+    assert!(!h.has_checksum());
+
+    // 8-byte content size with a window descriptor and a zero 4-byte dictionary ID.
+    let h = header(&[0xC3, 0x00, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    assert_eq!(h.header_len(), 4 + 1 + 1 + 4 + 8);
+    assert_eq!(h.content_size(), Some(0x0807_0605_0403_0201));
+    assert_eq!(h.window_size(), 1024);
+
+    // Truncated headers.
+    for len in 0..6 {
+        let bytes = [&magic[..], &[0x04, 0x50]].concat();
+        assert_eq!(
+            validate_frame_header(&bytes[..len], usize::MAX),
+            Err(Error::Malformed),
+            "len {len}"
+        );
+    }
+}
+
+#[test]
+fn content_size_mismatch_is_reported() {
+    // Declares 64 bytes but its only (RLE) block produces 60.
+    let frame = [0x28u8, 0xB5, 0x2F, 0xFD, 0x20, 64, 0xE3, 0x01, 0, 7];
+    let mut out = [0u8; 64];
+    assert_eq!(
+        decompress_into(&frame, &mut out, 1 << 20, &mut ZstdScratch::new()),
+        Err(Error::ContentSizeMismatch)
+    );
+}
+
+#[test]
+fn error_and_scratch_traits() {
+    for e in [
+        Error::OutputTooSmall,
+        Error::Malformed,
+        Error::BadMagic,
+        Error::SkippableFrame,
+        Error::BadChecksum,
+        Error::UnsupportedDictionary,
+        Error::WindowTooLarge,
+        Error::ContentSizeMismatch,
+        Error::TrailingData,
+    ] {
+        let as_error: &dyn core::error::Error = &e;
+        assert!(as_error.to_string().starts_with("zstd") || as_error.to_string().contains("zstd"));
+    }
+
+    let data = sample_data(1000, 0);
+    let frame = ruzstd_compress(&data, ruzstd::encoding::CompressionLevel::Fastest);
+    let mut scratch = ZstdScratch::default();
+    let mut out = vec![0u8; data.len()];
+    decompress_into(&frame, &mut out, 1 << 20, &mut scratch).unwrap();
+    assert!(scratch.allocated_bytes() > 0);
+    assert!(format!("{scratch:?}").starts_with("ZstdScratch"));
+    let mut cloned = scratch.clone();
+    out.fill(0);
+    decompress_into(&frame, &mut out, 1 << 20, &mut cloned).unwrap();
+    assert_eq!(out, data);
+    scratch.clear();
+    assert_eq!(scratch.allocated_bytes(), 0);
+    decompress_into(&frame, &mut out, 1 << 20, &mut scratch).unwrap();
+    assert_eq!(out, data);
+}
+
+/// Truncations and random byte corruptions of real frames must be rejected (or decode to
+/// some output) without panicking, and never report more output than `dst` holds.
+#[test]
+fn hostile_mutations_never_panic() {
+    use ruzstd::encoding::CompressionLevel;
+    let mut scratch = ZstdScratch::new();
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut rand = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as usize
+    };
+    for (len, flavour, mutations) in [(3000, 0, 3000), (3000, 3, 3000), (150_000, 3, 150)] {
+        let data = sample_data(len, flavour);
+        let frame = ruzstd_compress(&data, CompressionLevel::Fastest);
+        let mut out = vec![0u8; len + 64];
+        for cut in 0..frame.len().min(512) {
+            let truncated = &frame[..frame.len() - 1 - cut];
+            assert!(decompress_into(truncated, &mut out, 1 << 20, &mut scratch).is_err());
+        }
+        let mut corrupted = frame.clone();
+        for _ in 0..mutations {
+            corrupted.copy_from_slice(&frame);
+            for _ in 0..1 + rand() % 4 {
+                let i = rand() % corrupted.len();
+                corrupted[i] ^= 1 << (rand() % 8);
+            }
+            for n in [
+                decompress_into(&corrupted, &mut out, 1 << 20, &mut scratch),
+                decompress_frames_into(&corrupted, &mut out, 1 << 20, &mut scratch),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(n <= out.len());
+            }
+        }
+        // The scratch is still fully usable afterwards.
+        assert_eq!(
+            decompress_into(&frame, &mut out[..len], 1 << 20, &mut scratch),
+            Ok(len)
+        );
+        assert_eq!(&out[..len], &data[..]);
+    }
 }

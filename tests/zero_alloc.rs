@@ -286,3 +286,103 @@ fn steady_state_zero_allocs_all_codecs_and_filters() {
         );
     }
 }
+
+/// Deterministic, moderately compressible test data: pseudo-random words, runs and noise.
+#[cfg(any(feature = "zstd", feature = "zlib"))]
+fn sample_data(len: usize) -> Vec<u8> {
+    const WORDS: [&[u8]; 8] = [
+        b"zarr ",
+        b"chunk ",
+        b"blosc ",
+        b"decode ",
+        b"parquet ",
+        b"page ",
+        b"\n",
+        b"0.125 ",
+    ];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut out = Vec::with_capacity(len + 16);
+    while out.len() < len {
+        let r = next();
+        match r % 16 {
+            0 => out.extend(std::iter::repeat_n((r >> 8) as u8, (r >> 16) as usize % 64)),
+            1 => out.extend((0..(r >> 16) % 32).map(|_| next() as u8)),
+            _ => out.extend_from_slice(WORDS[(r >> 8) as usize % WORDS.len()]),
+        }
+    }
+    out.truncate(len);
+    out
+}
+
+#[cfg(feature = "zstd")]
+#[test]
+fn standalone_zstd_steady_state_zero_allocs() {
+    use blosc_decode::zstd::{ZstdScratch, decompress_frames_into, decompress_into};
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+    // Several 128 KiB blocks, so the literals buffer reaches its peak size on the cold call.
+    let raw = sample_data(300_000);
+    let frame = compress_to_vec(&raw[..], CompressionLevel::Fastest);
+    let mut out = vec![0u8; 2 * raw.len()];
+    let mut scratch = ZstdScratch::new();
+    assert_eq!(scratch.allocated_bytes(), 0);
+
+    let (n, cold_allocs, _) =
+        measure_allocs(|| decompress_into(&frame, &mut out, 1 << 20, &mut scratch).unwrap());
+    assert_eq!(&out[..n], &raw[..]);
+    assert!(cold_allocs >= 1 && scratch.allocated_bytes() > 0);
+
+    let (n, warm_allocs, warm_bytes) =
+        measure_allocs(|| decompress_into(&frame, &mut out, 1 << 20, &mut scratch).unwrap());
+    assert_eq!(&out[..n], &raw[..]);
+    assert_eq!(
+        warm_allocs, 0,
+        "warm decompress_into allocated {warm_bytes} B"
+    );
+
+    let two_frames = [&frame[..], &frame[..]].concat();
+    let (n, multi_allocs, _) = measure_allocs(|| {
+        decompress_frames_into(&two_frames, &mut out, 1 << 20, &mut scratch).unwrap()
+    });
+    assert_eq!(n, 2 * raw.len());
+    assert_eq!(&out[..raw.len()], &raw[..]);
+    assert_eq!(&out[raw.len()..n], &raw[..]);
+    assert_eq!(multi_allocs, 0, "warm decompress_frames_into allocated");
+
+    // `clear` releases the literals buffer; the next decode re-grows it once.
+    scratch.clear();
+    assert_eq!(scratch.allocated_bytes(), 0);
+    decompress_into(&frame, &mut out, 1 << 20, &mut scratch).unwrap();
+    let (_, rewarm_allocs, _) =
+        measure_allocs(|| decompress_into(&frame, &mut out, 1 << 20, &mut scratch).unwrap());
+    assert_eq!(rewarm_allocs, 0);
+}
+
+#[cfg(feature = "zlib")]
+#[test]
+fn standalone_zlib_never_allocates() {
+    use blosc_decode::zlib::{ZlibScratch, decompress_into};
+    use std::io::Write;
+
+    let raw = sample_data(200_000);
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&raw).unwrap();
+    let stream = enc.finish().unwrap();
+
+    let mut out = vec![0u8; raw.len()];
+    let (n, allocs, bytes) = measure_allocs(|| {
+        let mut scratch = ZlibScratch::new();
+        decompress_into(&stream, &mut out, &mut scratch).unwrap()
+    });
+    assert_eq!(&out[..n], &raw[..]);
+    assert_eq!(
+        allocs, 0,
+        "zlib decode (including scratch creation) allocated {bytes} B"
+    );
+}

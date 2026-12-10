@@ -1,12 +1,57 @@
-//! Pure-Rust, zero-steady-state-allocation, 1-shot RFC 8878 Zstandard decoder.
+//! Pure-Rust RFC 8878 Zstandard frame decoder: one-shot, allocation-free in steady state,
+//! `no_std + alloc`, and `#![forbid(unsafe_code)]`.
 //!
-//! Designed around a reusable [`ZstdScratch`] workspace (~144 KiB peak including the
-//! retained 128 KiB literals buffer, zero `malloc` in steady state), a 4-stream interleaved
-//! `u64` backward Huffman decoder, compile-time predefined FSE tables, and a fused FSE
-//! sequence decode + execution fastloop that writes directly into `dst` (no ring buffer or
-//! intermediate `Vec<Sequence>`).
+//! This is the decoder behind Blosc's `zstd` sub-codec, exposed for formats that store
+//! plain Zstandard frames (Parquet, Zarr v3 `zstd`, Arrow IPC, TIFF, ...). Frames are
+//! decoded straight into a caller-provided buffer, so the window costs no extra memory.
 //!
-//! 100% `#![forbid(unsafe_code)]` and `no_std + alloc` compatible.
+//! * [`decompress_into`] decodes exactly one frame; bytes after it are an error.
+//! * [`decompress_frames_into`] decodes concatenated frames and skips skippable frames.
+//! * [`validate_frame_header`] parses a frame header, e.g. to size the output buffer from
+//!   [`FrameHeader::content_size`] before decoding.
+//! * [`ZstdScratch`] holds the decoding tables and the literals buffer. Reusing one makes
+//!   decoding allocation-free after the first block; it carries no state between frames.
+//!
+//! ```
+//! use blosc_decode::zstd::{self, ZstdScratch};
+//! // A frame with Frame_Content_Size = 5: a raw block "hi", then an RLE block "!!!".
+//! let frame = [
+//!     0x28, 0xB5, 0x2F, 0xFD, 0x20, 5, 0x10, 0x00, 0x00, b'h', b'i', 0x1B, 0x00, 0x00, b'!',
+//! ];
+//! const MAX_WINDOW: usize = 8 << 20;
+//! let header = zstd::validate_frame_header(&frame, MAX_WINDOW)?;
+//! let mut out = vec![0u8; header.content_size().unwrap_or(0) as usize];
+//! let mut scratch = ZstdScratch::new(); // reuse across frames
+//! let n = zstd::decompress_into(&frame, &mut out, MAX_WINDOW, &mut scratch)?;
+//! assert_eq!(&out[..n], b"hi!!!");
+//! # Ok::<(), zstd::Error>(())
+//! ```
+//!
+//! # Hostile input
+//!
+//! Malformed, truncated or oversized input is rejected with an [`Error`]; it never panics
+//! and never touches memory outside `src`, `dst` and the scratch:
+//!
+//! * The declared window must not exceed the caller's `max_window`, and output never
+//!   exceeds `dst.len()` (a declared `Frame_Content_Size` larger than `dst` is rejected
+//!   before decoding).
+//! * Matches may not reach before the start of the frame's output or further back than the
+//!   frame window allows; block sizes, literal counts, Huffman and FSE tables, and the
+//!   bitstreams (which must be consumed exactly) are all validated.
+//! * The XXH64 content checksum is verified whenever the frame carries one.
+//! * Frames that need an external dictionary are rejected
+//!   ([`Error::UnsupportedDictionary`]).
+//!
+//! Bytes of `dst` past the returned length may be overwritten, and the contents of `dst` are
+//! unspecified after an error.
+//!
+//! # Implementation notes
+//!
+//! Literals use a 4-stream interleaved Huffman decoder with 11-bit single-symbol tables.
+//! Sequences are decoded and executed in one fused loop (no intermediate sequence buffer)
+//! that reads each sequence with a single 8-byte bitstream reload and copies literals and
+//! matches with 16-byte wild copies while it is far from the end of the block; everything
+//! near the end of the block or out of the ordinary takes an exactly bounds-checked path.
 
 use alloc::vec::Vec;
 
@@ -19,8 +64,8 @@ const ZSTD_MAGIC: u32 = 0xFD2F_B528;
 /// Maximum uncompressed size of a single Zstandard block (128 KiB).
 pub(crate) const MAX_BLOCK_SIZE: usize = 128 * 1024;
 
-/// Padding slack appended to `literals_buf` so the sequence fastloop can perform wild
-/// 16-byte / 32-byte copies without per-sequence end-of-literals checks.
+/// Readable padding after the literals of a block, so the sequence fastloop can copy
+/// literals in 16-byte chunks without per-sequence end-of-literals checks.
 const LITERALS_SLACK: usize = 64;
 
 /// Maximum Huffman table accuracy log (RFC 8878 Section 4.2.1.3).
@@ -38,34 +83,98 @@ const OF_MAX_SYMBOL: usize = 31;
 const ML_MAX_SYMBOL: usize = 52;
 const HUF_WEIGHT_MAX_SYMBOL: usize = 12;
 
-/// Why [`decompress_into`] or [`validate_frame_header`] rejected a Zstandard frame.
+/// Why a Zstandard frame was rejected.
+///
+/// The contents of the destination buffer are unspecified after an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Error {
-    /// Output buffer is too small for the decoded payload.
+#[non_exhaustive]
+pub enum Error {
+    /// The destination buffer is too small for the decoded payload (or for the
+    /// `Frame_Content_Size` the header declares).
     OutputTooSmall,
-    /// Malformed frame header, block header, Huffman tree, FSE table, sequence, or trailing bytes.
+    /// The input is truncated or contains a malformed frame header, block header, Huffman
+    /// tree, FSE table, sequence or bitstream.
     Malformed,
-    /// RFC 8878 XXH64 content checksum mismatch.
+    /// The input does not start with the Zstandard frame magic number (`28 B5 2F FD`).
+    BadMagic,
+    /// The input starts with a skippable frame where a Zstandard frame was required.
+    /// [`decompress_frames_into`] skips these.
+    SkippableFrame,
+    /// The XXH64 content checksum stored after the last block does not match the output.
     BadChecksum,
-    /// Frame requires an external dictionary (`Dictionary_ID != 0`).
+    /// The frame declares a non-zero `Dictionary_ID`; external dictionaries are unsupported.
     UnsupportedDictionary,
-    /// Declared window size exceeds the caller's cap.
+    /// The frame's window size exceeds the caller's `max_window` cap.
     WindowTooLarge,
+    /// The number of decoded bytes differs from the header's `Frame_Content_Size`.
+    ContentSizeMismatch,
+    /// Bytes follow the end of the frame (use [`decompress_frames_into`] for concatenated
+    /// frames).
+    TrailingData,
 }
 
-/// Parsed RFC 8878 frame header.
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::OutputTooSmall => "zstd output buffer too small",
+            Self::Malformed => "malformed or truncated zstd frame",
+            Self::BadMagic => "not a zstd frame (bad magic number)",
+            Self::SkippableFrame => "unexpected zstd skippable frame",
+            Self::BadChecksum => "zstd content checksum mismatch",
+            Self::UnsupportedDictionary => "zstd frame requires an unsupported dictionary",
+            Self::WindowTooLarge => "zstd frame window exceeds the configured cap",
+            Self::ContentSizeMismatch => "zstd decoded size differs from Frame_Content_Size",
+            Self::TrailingData => "trailing bytes after zstd frame",
+        })
+    }
+}
+
+impl core::error::Error for Error {}
+
+/// A parsed and validated RFC 8878 frame header (see [`validate_frame_header`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FrameHeader {
-    /// Byte offset where the first block header starts.
-    pub(crate) header_len: usize,
-    /// Effective window size in bytes.
-    pub(crate) window_size: u64,
-    /// Maximum allowed block size (`min(window_size, 128 KiB)`).
-    pub(crate) block_max_size: usize,
-    /// Declared `Frame_Content_Size`, if present.
-    pub(crate) content_size: Option<u64>,
-    /// Whether a 4-byte XXH64 content checksum follows the last block.
-    pub(crate) has_checksum: bool,
+pub struct FrameHeader {
+    header_len: usize,
+    window_size: u64,
+    block_max_size: usize,
+    content_size: Option<u64>,
+    has_checksum: bool,
+}
+
+impl FrameHeader {
+    /// Length in bytes of the frame header (magic number included); the first block header
+    /// starts at this offset.
+    #[must_use]
+    pub const fn header_len(&self) -> usize {
+        self.header_len
+    }
+
+    /// Effective window size in bytes: the most history a match may reference, and the
+    /// value checked against `max_window`. For single-segment frames this equals the
+    /// content size.
+    #[must_use]
+    pub const fn window_size(&self) -> u64 {
+        self.window_size
+    }
+
+    /// Largest decompressed size of any block in the frame: `min(window_size, 128 KiB)`.
+    #[must_use]
+    pub const fn block_max_size(&self) -> usize {
+        self.block_max_size
+    }
+
+    /// Declared `Frame_Content_Size` (exact decompressed size), if the header carries one.
+    #[must_use]
+    pub const fn content_size(&self) -> Option<u64> {
+        self.content_size
+    }
+
+    /// Whether a 4-byte XXH64 content checksum follows the last block (it is always
+    /// verified when present).
+    #[must_use]
+    pub const fn has_checksum(&self) -> bool {
+        self.has_checksum
+    }
 }
 
 /// Pre-baked sequence FSE table entry (8 bytes).
@@ -89,23 +198,111 @@ struct HufFseEntry {
     nb_bits: u8,
 }
 
-/// Reusable workspace for Zstandard decompression (~14.5 KiB inline + up to 128 KiB
-/// retained literals buffer). Zero heap allocations in steady state.
-#[derive(Debug)]
-pub(crate) struct ZstdScratch {
-    ll_table: [SeqFseEntry; 1 << LL_MAX_LOG],
-    of_table: [SeqFseEntry; 1 << OF_MAX_LOG],
-    ml_table: [SeqFseEntry; 1 << ML_MAX_LOG],
+/// Reusable decoder workspace: FSE and Huffman tables (~14.5 KiB inline) plus a literals
+/// buffer that grows once to at most 128 KiB + 64 bytes.
+///
+/// Reusing one scratch across calls makes steady-state decoding allocation-free. A scratch
+/// carries no state between frames, so any frame can be decoded with any scratch.
+///
+/// The struct is large; box it (`Box::new(ZstdScratch::new())`) if it should not live on the
+/// stack.
+#[derive(Clone)]
+pub struct ZstdScratch {
+    seq: SeqTables,
     huf_table: [u16; HUF_TABLE_SIZE],
     huf_fse_table: [HufFseEntry; 1 << HUF_FSE_MAX_LOG],
+    /// Decoded literals of the current block plus [`LITERALS_SLACK`] bytes of padding.
     literals_buf: Vec<u8>,
-    ll_log: u8,
-    of_log: u8,
-    ml_log: u8,
-    ll_ready: bool,
-    of_ready: bool,
-    ml_ready: bool,
+    /// Whether `huf_table` holds a tree usable by a Treeless literals section.
     huf_ready: bool,
+}
+
+/// FSE decoding tables of the sequences section (literal lengths, offsets, match lengths).
+#[derive(Clone)]
+struct SeqTables {
+    ll: SeqTable<{ 1 << LL_MAX_LOG }>,
+    of: SeqTable<{ 1 << OF_MAX_LOG }>,
+    ml: SeqTable<{ 1 << ML_MAX_LOG }>,
+}
+
+/// One sequence FSE decoding table and its accuracy log.
+#[derive(Clone)]
+struct SeqTable<const N: usize> {
+    entries: [SeqFseEntry; N],
+    log: u8,
+    /// Whether `entries` holds a table usable by `Repeat_Mode` in this frame.
+    ready: bool,
+}
+
+impl<const N: usize> SeqTable<N> {
+    const fn new() -> Self {
+        Self {
+            entries: [SeqFseEntry {
+                base_value: 0,
+                next_state: 0,
+                nb_add_bits: 0,
+                nb_bits: 0,
+            }; N],
+            log: 0,
+            ready: false,
+        }
+    }
+
+    /// Apply one `Literals_Lengths_Mode` / `Offsets_Mode` / `Match_Lengths_Mode` from the
+    /// sequences header, reading any table description from the start of `src`. Returns the
+    /// number of bytes consumed.
+    fn update(&mut self, mode: u8, src: &[u8], kind: SeqKind) -> Result<usize, Error> {
+        let consumed = match mode {
+            // Predefined_Mode
+            0 => {
+                let (table, log) = kind.predefined();
+                self.entries[..table.len()].copy_from_slice(table);
+                self.log = log;
+                0
+            }
+            // RLE_Mode: a single symbol, zero state bits.
+            1 => {
+                let Some(&sym) = src.first() else {
+                    return Err(Error::Malformed);
+                };
+                if usize::from(sym) > kind.max_symbol() {
+                    return Err(Error::Malformed);
+                }
+                let (base_value, nb_add_bits) = seq_symbol_info(kind, usize::from(sym));
+                self.entries[0] = SeqFseEntry {
+                    base_value,
+                    next_state: 0,
+                    nb_add_bits,
+                    nb_bits: 0,
+                };
+                self.log = 0;
+                1
+            }
+            // FSE_Compressed_Mode
+            2 => {
+                let (log, consumed) = read_seq_fse_table(src, kind, &mut self.entries)?;
+                self.log = log;
+                consumed
+            }
+            // Repeat_Mode
+            _ => {
+                if !self.ready {
+                    return Err(Error::Malformed);
+                }
+                0
+            }
+        };
+        self.ready = true;
+        Ok(consumed)
+    }
+}
+
+impl core::fmt::Debug for ZstdScratch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ZstdScratch")
+            .field("allocated_bytes", &self.allocated_bytes())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ZstdScratch {
@@ -115,44 +312,52 @@ impl Default for ZstdScratch {
 }
 
 impl ZstdScratch {
-    /// Create a fresh workspace with an empty literals buffer (allocated lazily on first
-    /// RLE/Huffman literals block).
-    pub(crate) fn new() -> Self {
+    /// Create a workspace. Does not allocate; the literals buffer is allocated on first use.
+    #[must_use]
+    pub fn new() -> Self {
         Self {
-            ll_table: [SeqFseEntry::default(); 1 << LL_MAX_LOG],
-            of_table: [SeqFseEntry::default(); 1 << OF_MAX_LOG],
-            ml_table: [SeqFseEntry::default(); 1 << ML_MAX_LOG],
+            seq: SeqTables {
+                ll: SeqTable::new(),
+                of: SeqTable::new(),
+                ml: SeqTable::new(),
+            },
             huf_table: [0u16; HUF_TABLE_SIZE],
             huf_fse_table: [HufFseEntry::default(); 1 << HUF_FSE_MAX_LOG],
             literals_buf: Vec::new(),
-            ll_log: 0,
-            of_log: 0,
-            ml_log: 0,
-            ll_ready: false,
-            of_ready: false,
-            ml_ready: false,
             huf_ready: false,
         }
     }
 
+    /// Heap bytes currently retained by this workspace (the literals buffer capacity; the
+    /// inline tables are not counted).
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        self.literals_buf.capacity()
+    }
+
+    /// Release the retained heap memory. The next decode re-allocates it on demand.
+    pub fn clear(&mut self) {
+        self.literals_buf = Vec::new();
+        self.reset_frame();
+    }
+
     #[inline]
     fn reset_frame(&mut self) {
-        self.ll_ready = false;
-        self.of_ready = false;
-        self.ml_ready = false;
+        self.seq.ll.ready = false;
+        self.seq.of.ready = false;
+        self.seq.ml.ready = false;
         self.huf_ready = false;
     }
 
-    /// Ensure `literals_buf` has at least `len + LITERALS_SLACK` bytes without shrinking
-    /// or reallocating once warmed to the peak literals size.
+    /// Ensure `literals_buf` holds at least `len + LITERALS_SLACK` bytes. It only ever
+    /// grows (exactly, to the largest literals section seen), so a warm scratch never
+    /// reallocates.
     #[inline]
     fn prepare_literals_buf(&mut self, len: usize) {
         let needed = len + LITERALS_SLACK;
         if self.literals_buf.len() < needed {
-            let extra = needed - self.literals_buf.capacity();
-            if extra > 0 {
-                self.literals_buf.reserve_exact(extra);
-            }
+            self.literals_buf
+                .reserve_exact(needed - self.literals_buf.len());
             self.literals_buf.resize(needed, 0);
         }
     }
@@ -206,6 +411,33 @@ enum SeqKind {
     Ll,
     Of,
     Ml,
+}
+
+impl SeqKind {
+    const fn max_symbol(self) -> usize {
+        match self {
+            Self::Ll => LL_MAX_SYMBOL,
+            Self::Of => OF_MAX_SYMBOL,
+            Self::Ml => ML_MAX_SYMBOL,
+        }
+    }
+
+    const fn max_log(self) -> u8 {
+        match self {
+            Self::Ll => LL_MAX_LOG,
+            Self::Of => OF_MAX_LOG,
+            Self::Ml => ML_MAX_LOG,
+        }
+    }
+
+    /// RFC 8878 predefined distribution table and its accuracy log.
+    fn predefined(self) -> (&'static [SeqFseEntry], u8) {
+        match self {
+            Self::Ll => (&PREDEFINED_LL_TABLE, 6),
+            Self::Of => (&PREDEFINED_OF_TABLE, 5),
+            Self::Ml => (&PREDEFINED_ML_TABLE, 6),
+        }
+    }
 }
 
 const fn seq_symbol_info(kind: SeqKind, sym: usize) -> (u32, u8) {
@@ -297,21 +529,38 @@ const PREDEFINED_ML_TABLE: [SeqFseEntry; 64] =
 // Frame header parsing & validation
 // ---------------------------------------------------------------------------
 
-/// Validate a Zstandard frame header before allocating [`ZstdScratch`].
+/// Parse and validate the Zstandard frame header at the start of `src`.
 ///
-/// Rejects skippable frames, bad magic, reserved bits, non-zero dictionary IDs,
-/// `Frame_Content_Size` mismatching `expected_size` (when provided), and windows
-/// exceeding `max_window`.
-pub(crate) fn validate_frame_header(
-    src: &[u8],
-    expected_size: Option<usize>,
-    max_window: usize,
-) -> Result<FrameHeader, Error> {
+/// Use this to learn a frame's [`content_size`](FrameHeader::content_size) (e.g. to size the
+/// output buffer) or window before decoding. Only the header bytes are read.
+///
+/// # Errors
+///
+/// * [`Error::Malformed`] if `src` ends inside the header or a reserved bit is set.
+/// * [`Error::BadMagic`] / [`Error::SkippableFrame`] if `src` does not start with a
+///   Zstandard frame.
+/// * [`Error::UnsupportedDictionary`] for a non-zero `Dictionary_ID`.
+/// * [`Error::WindowTooLarge`] if the window exceeds `max_window` bytes.
+///
+/// ```
+/// // Single-segment frame, 4-byte RLE block of 7s.
+/// let frame = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 4, 0x23, 0x00, 0x00, 7];
+/// let hdr = blosc_decode::zstd::validate_frame_header(&frame, 1 << 20)?;
+/// assert_eq!(hdr.content_size(), Some(4));
+/// assert_eq!(hdr.header_len(), 6);
+/// # Ok::<(), blosc_decode::zstd::Error>(())
+/// ```
+pub fn validate_frame_header(src: &[u8], max_window: usize) -> Result<FrameHeader, Error> {
     let Some((&magic_bytes, mut rest)) = src.split_first_chunk::<4>() else {
         return Err(Error::Malformed);
     };
-    if u32::from_le_bytes(magic_bytes) != ZSTD_MAGIC {
-        return Err(Error::Malformed);
+    let magic = u32::from_le_bytes(magic_bytes);
+    if magic != ZSTD_MAGIC {
+        return Err(if is_skippable_magic(magic) {
+            Error::SkippableFrame
+        } else {
+            Error::BadMagic
+        });
     }
 
     let Some((&fhd, r)) = rest.split_first() else {
@@ -373,11 +622,6 @@ pub(crate) fn validate_frame_header(
         if fcs_len == 2 {
             fcs += 256;
         }
-        if let Some(exp) = expected_size
-            && fcs != exp as u64
-        {
-            return Err(Error::Malformed);
-        }
         content_size = Some(fcs);
         if single_segment {
             window_size = fcs;
@@ -388,43 +632,143 @@ pub(crate) fn validate_frame_header(
         return Err(Error::WindowTooLarge);
     }
 
-    let block_max_size = window_size.min(MAX_BLOCK_SIZE as u64) as usize;
-    let header_len = src.len() - rest.len();
-
     Ok(FrameHeader {
-        header_len,
+        header_len: src.len() - rest.len(),
         window_size,
-        block_max_size,
+        block_max_size: window_size.min(MAX_BLOCK_SIZE as u64) as usize,
         content_size,
         has_checksum,
     })
 }
 
+/// Whether `magic` is one of the 16 skippable-frame magic numbers `0x184D2A50..=0x184D2A5F`.
+#[inline]
+const fn is_skippable_magic(magic: u32) -> bool {
+    magic & 0xFFFF_FFF0 == 0x184D_2A50
+}
+
 // ---------------------------------------------------------------------------
-// Public crate-internal entry points
+// Public entry points
 // ---------------------------------------------------------------------------
 
-/// Decode a single RFC 8878 Zstandard frame from `src` into `dst`, validating the header
-/// against `max_window`. Returns the number of bytes written.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn decompress_into(
+/// Decode exactly one Zstandard frame (`src` must contain the whole frame and nothing
+/// else) into `dst`, returning the number of bytes written.
+///
+/// `max_window` caps the frame's declared window size (the most history matches may
+/// reference); it is checked before decoding begins. Output is written directly into `dst`,
+/// so the window never costs extra memory, and a warm `scratch` makes the call
+/// allocation-free.
+///
+/// # Errors
+///
+/// Every [`validate_frame_header`] error, plus [`Error::OutputTooSmall`] if `dst` cannot
+/// hold the output, [`Error::BadChecksum`], [`Error::ContentSizeMismatch`],
+/// [`Error::TrailingData`] if bytes follow the frame, and [`Error::Malformed`] for any
+/// corrupt or truncated block. The contents of `dst` are unspecified after an error.
+///
+/// ```
+/// use blosc_decode::zstd::{ZstdScratch, decompress_into};
+/// // Single-segment frame: one raw block "hi" then one RLE block of three '!'.
+/// let frame = [
+///     0x28, 0xB5, 0x2F, 0xFD, 0x20, 5, // magic, descriptor, Frame_Content_Size = 5
+///     0x10, 0x00, 0x00, b'h', b'i', // Raw_Block, 2 bytes
+///     0x1B, 0x00, 0x00, b'!', // last RLE_Block, 3 bytes
+/// ];
+/// let mut scratch = ZstdScratch::new();
+/// let mut out = [0u8; 8];
+/// let n = decompress_into(&frame, &mut out, 1 << 20, &mut scratch)?;
+/// assert_eq!(&out[..n], b"hi!!!");
+/// # Ok::<(), blosc_decode::zstd::Error>(())
+/// ```
+pub fn decompress_into(
     src: &[u8],
     dst: &mut [u8],
     max_window: usize,
     scratch: &mut ZstdScratch,
 ) -> Result<usize, Error> {
-    let hdr = validate_frame_header(src, None, max_window)?;
-    decompress_parsed_into(src, dst, hdr, scratch)
+    let hdr = validate_frame_header(src, max_window)?;
+    decompress_validated_into(src, dst, &hdr, scratch)
 }
 
-/// Decode a Zstandard frame whose header has already been validated by
-/// [`validate_frame_header`].
-pub(crate) fn decompress_parsed_into(
+/// [`decompress_into`] for a frame whose header was already returned by
+/// [`validate_frame_header`] for this `src`.
+pub(crate) fn decompress_validated_into(
     src: &[u8],
     dst: &mut [u8],
-    hdr: FrameHeader,
+    hdr: &FrameHeader,
     scratch: &mut ZstdScratch,
 ) -> Result<usize, Error> {
+    let (consumed, written) = decode_frame(src, dst, hdr, scratch)?;
+    if consumed != src.len() {
+        return Err(Error::TrailingData);
+    }
+    Ok(written)
+}
+
+/// Decode a sequence of concatenated Zstandard frames and skippable frames (as written by
+/// `zstd` for multi-threaded or appended output) into `dst`, returning the total number of
+/// bytes written.
+///
+/// Each Zstandard frame is decoded independently (matches never reach into a previous
+/// frame's output) and must satisfy `max_window`. Skippable frames are skipped. An empty
+/// `src` decodes to 0 bytes, like `ZSTD_decompress`.
+///
+/// # Errors
+///
+/// As [`decompress_into`], except that trailing data and skippable frames are accepted;
+/// bytes that are neither a complete frame nor a complete skippable frame fail with
+/// [`Error::BadMagic`] or [`Error::Malformed`].
+///
+/// ```
+/// use blosc_decode::zstd::{ZstdScratch, decompress_frames_into};
+/// let rle = |b: u8| [0x28, 0xB5, 0x2F, 0xFD, 0x20, 2, 0x13, 0x00, 0x00, b];
+/// let skippable = [0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3];
+/// let src = [&rle(b'a')[..], &skippable, &rle(b'b')].concat();
+/// let mut out = [0u8; 4];
+/// let n = decompress_frames_into(&src, &mut out, 1 << 20, &mut ZstdScratch::new())?;
+/// assert_eq!(&out[..n], b"aabb");
+/// # Ok::<(), blosc_decode::zstd::Error>(())
+/// ```
+pub fn decompress_frames_into(
+    src: &[u8],
+    dst: &mut [u8],
+    max_window: usize,
+    scratch: &mut ZstdScratch,
+) -> Result<usize, Error> {
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    while in_pos < src.len() {
+        let rest = &src[in_pos..];
+        let Some((&magic_bytes, after_magic)) = rest.split_first_chunk::<4>() else {
+            return Err(Error::Malformed);
+        };
+        if is_skippable_magic(u32::from_le_bytes(magic_bytes)) {
+            let Some((&size_bytes, payload)) = after_magic.split_first_chunk::<4>() else {
+                return Err(Error::Malformed);
+            };
+            let size = u32::from_le_bytes(size_bytes) as usize;
+            if size > payload.len() {
+                return Err(Error::Malformed);
+            }
+            in_pos += 8 + size;
+            continue;
+        }
+        let hdr = validate_frame_header(rest, max_window)?;
+        let (consumed, written) = decode_frame(rest, &mut dst[out_pos..], &hdr, scratch)?;
+        in_pos += consumed;
+        out_pos += written;
+    }
+    Ok(out_pos)
+}
+
+/// Decode the frame at the start of `src` (header already validated), returning
+/// `(bytes consumed from src, bytes written to dst)`.
+fn decode_frame(
+    src: &[u8],
+    dst: &mut [u8],
+    hdr: &FrameHeader,
+    scratch: &mut ZstdScratch,
+) -> Result<(usize, usize), Error> {
     if let Some(fcs) = hdr.content_size
         && fcs > dst.len() as u64
     {
@@ -437,23 +781,22 @@ pub(crate) fn decompress_parsed_into(
     let mut rep = [1usize, 4, 8];
 
     loop {
-        if pos + 3 > src.len() {
+        let Some(&[b0, b1, b2]) = src.get(pos..pos + 3) else {
             return Err(Error::Malformed);
-        }
-        let bh =
-            u32::from(src[pos]) | (u32::from(src[pos + 1]) << 8) | (u32::from(src[pos + 2]) << 16);
+        };
+        let bh = u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16);
         pos += 3;
 
         let last_block = (bh & 1) != 0;
         let block_type = (bh >> 1) & 3;
         let block_size = (bh >> 3) as usize;
+        if block_size > hdr.block_max_size {
+            return Err(Error::Malformed);
+        }
 
         match block_type {
             0 => {
                 // Raw_Block
-                if block_size > hdr.block_max_size {
-                    return Err(Error::Malformed);
-                }
                 let Some(block_src) = src.get(pos..pos + block_size) else {
                     return Err(Error::Malformed);
                 };
@@ -465,10 +808,7 @@ pub(crate) fn decompress_parsed_into(
                 out_pos += block_size;
             }
             1 => {
-                // RLE_Block
-                if block_size > hdr.block_max_size {
-                    return Err(Error::Malformed);
-                }
+                // RLE_Block: `block_size` is the regenerated size; the payload is one byte.
                 let Some(&byte) = src.get(pos) else {
                     return Err(Error::Malformed);
                 };
@@ -481,9 +821,6 @@ pub(crate) fn decompress_parsed_into(
             }
             2 => {
                 // Compressed_Block
-                if block_size > hdr.block_max_size {
-                    return Err(Error::Malformed);
-                }
                 let Some(block_src) = src.get(pos..pos + block_size) else {
                     return Err(Error::Malformed);
                 };
@@ -513,37 +850,34 @@ pub(crate) fn decompress_parsed_into(
         }
     }
 
-    if hdr.has_checksum {
-        let Some((&ck_bytes, rest)) = src[pos..].split_first_chunk::<4>() else {
-            return Err(Error::Malformed);
-        };
-        if !rest.is_empty() {
-            return Err(Error::Malformed);
-        }
-        let expected_ck = u32::from_le_bytes(ck_bytes);
-        let actual_ck = xxh64(&dst[..out_pos], 0) as u32;
-        if actual_ck != expected_ck {
-            return Err(Error::BadChecksum);
-        }
-    } else if pos != src.len() {
-        return Err(Error::Malformed);
-    }
-
     if let Some(fcs) = hdr.content_size
         && out_pos as u64 != fcs
     {
-        return Err(Error::Malformed);
+        return Err(Error::ContentSizeMismatch);
     }
 
-    Ok(out_pos)
+    if hdr.has_checksum {
+        let Some(&ck_bytes) = src.get(pos..pos + 4).and_then(|s| s.first_chunk::<4>()) else {
+            return Err(Error::Malformed);
+        };
+        pos += 4;
+        if xxh64(&dst[..out_pos], 0) as u32 != u32::from_le_bytes(ck_bytes) {
+            return Err(Error::BadChecksum);
+        }
+    }
+
+    Ok((pos, out_pos))
 }
 
 // ---------------------------------------------------------------------------
 // Compressed block decoding: Literals + Sequences
 // ---------------------------------------------------------------------------
 
+/// Where a block's decoded literals live.
 enum LiteralsSource<'a> {
+    /// `Raw_Literals_Block`: borrowed straight from the input.
     Raw(&'a [u8]),
+    /// RLE or Huffman literals decoded into `ZstdScratch::literals_buf[..len]`.
     Scratch(usize),
 }
 
@@ -559,37 +893,48 @@ fn decode_compressed_block(
     if block_src.is_empty() {
         return Err(Error::Malformed);
     }
-    let (lit_source, seq_offset) = decode_literals(block_src, block_max_size, scratch)?;
+    let (lits, seq_offset) = decode_literals(block_src, block_max_size, scratch)?;
     let seq_src = &block_src[seq_offset..];
-    match lit_source {
-        LiteralsSource::Raw(lits) => decode_sequences(
-            seq_src,
-            lits,
-            lits.len(),
-            dst,
-            out_pos,
-            window_size,
-            block_max_size,
-            rep,
-            scratch,
-        ),
-        LiteralsSource::Scratch(lit_len) => {
-            // Split borrow: `scratch.literals_buf` holds the decoded literals (with +64B slack),
-            // while `decode_sequences` updates FSE tables in `scratch`.
-            // To keep borrows completely clean and zero-copy, parse sequence headers first,
-            // then borrow `&scratch.literals_buf` alongside `&scratch.{ll,of,ml}_table`.
-            decode_sequences_scratch_lits(
-                seq_src,
-                lit_len,
-                dst,
-                out_pos,
-                window_size,
-                block_max_size,
-                rep,
-                scratch,
-            )
-        }
+    let (num_seq, bitstream_offset) = parse_sequences_header(seq_src, &mut scratch.seq)?;
+
+    if num_seq == 0 {
+        // Literals only: copy them straight to the output.
+        let lits = match lits {
+            LiteralsSource::Raw(lits) => lits,
+            LiteralsSource::Scratch(len) => &scratch.literals_buf[..len],
+        };
+        let Some(out) = dst.get_mut(out_pos..out_pos + lits.len()) else {
+            return Err(Error::OutputTooSmall);
+        };
+        out.copy_from_slice(lits);
+        return Ok(out_pos + lits.len());
     }
+
+    // The sequence executor relies on `LITERALS_SLACK` readable bytes past the literals, so
+    // raw literals are staged in the padded scratch buffer.
+    let lits_len = match lits {
+        LiteralsSource::Raw(lits) => {
+            scratch.prepare_literals_buf(lits.len());
+            scratch.literals_buf[..lits.len()].copy_from_slice(lits);
+            lits.len()
+        }
+        LiteralsSource::Scratch(len) => len,
+    };
+    let limits = SeqLimits {
+        lits_len,
+        block_limit: out_pos.saturating_add(block_max_size).min(dst.len()),
+        max_offset: usize::try_from(window_size).unwrap_or(usize::MAX),
+    };
+    execute_sequences(
+        &seq_src[bitstream_offset..],
+        num_seq,
+        &scratch.literals_buf,
+        dst,
+        out_pos,
+        limits,
+        rep,
+        &scratch.seq,
+    )
 }
 
 fn decode_literals<'a>(
@@ -844,60 +1189,7 @@ fn decode_huffman_tree(src: &[u8], scratch: &mut ZstdScratch) -> Result<usize, E
         let Some(fse_data) = src.get(1..1 + comp_size) else {
             return Err(Error::Malformed);
         };
-        let (table_log, hdr_bytes) =
-            read_fse_huf_weights_table(fse_data, &mut scratch.huf_fse_table)?;
-        let stream = &fse_data[hdr_bytes..];
-        let mut br = BackBitReader::new(stream)?;
-        if br.bits_remaining() < 2 * (table_log as isize) {
-            return Err(Error::Malformed);
-        }
-        let mut state1 = br.read_bits_unchecked(table_log) as usize;
-        let mut state2 = br.read_bits_unchecked(table_log) as usize;
-        if !br.reload() {
-            return Err(Error::Malformed);
-        }
-
-        let mut n = 0usize;
-        let table = &scratch.huf_fse_table;
-        loop {
-            if n >= 255 {
-                return Err(Error::Malformed);
-            }
-            let e1 = table[state1];
-            weights[n] = e1.symbol;
-            n += 1;
-            if br.bits_remaining() < e1.nb_bits as isize {
-                if n >= 255 {
-                    return Err(Error::Malformed);
-                }
-                weights[n] = table[state2].symbol;
-                n += 1;
-                break;
-            }
-            state1 = e1.next_state as usize + br.read_bits_unchecked(e1.nb_bits) as usize;
-            if !br.reload() {
-                return Err(Error::Malformed);
-            }
-
-            if n >= 255 {
-                return Err(Error::Malformed);
-            }
-            let e2 = table[state2];
-            weights[n] = e2.symbol;
-            n += 1;
-            if br.bits_remaining() < e2.nb_bits as isize {
-                if n >= 255 {
-                    return Err(Error::Malformed);
-                }
-                weights[n] = table[state1].symbol;
-                n += 1;
-                break;
-            }
-            state2 = e2.next_state as usize + br.read_bits_unchecked(e2.nb_bits) as usize;
-            if !br.reload() {
-                return Err(Error::Malformed);
-            }
-        }
+        let n = decode_fse_weights(fse_data, &mut scratch.huf_fse_table, &mut weights)?;
         (n, 1 + comp_size)
     };
 
@@ -905,60 +1197,82 @@ fn decode_huffman_tree(src: &[u8], scratch: &mut ZstdScratch) -> Result<usize, E
         return Err(Error::Malformed);
     }
 
-    // Reconstruct the implicit last weight and verify Kraft inequality.
+    // Reconstruct the implicit last weight and verify the Kraft equality. Symbols are split
+    // into four quarters of 64 with separate weight histograms, which both breaks the
+    // store-to-load dependency of consecutive equal weights and gives each quarter its own
+    // starting positions for the fill below.
+    // (`weights[num_weights..]` is still zero.)
     let mut weight_sum = 0u32;
-    let mut rank_count = [0usize; HUF_MAX_LOG + 1];
-    for &w in &weights[..num_weights] {
-        if w as usize > HUF_MAX_LOG {
-            return Err(Error::Malformed);
+    let mut rank_count = [[0u16; 16]; 4];
+    let mut max_weight = 0u8;
+    for i in 0..64 {
+        for (q, counts) in rank_count.iter_mut().enumerate() {
+            let w = weights[q * 64 + i];
+            max_weight = max_weight.max(w);
+            counts[usize::from(w) & 15] += 1;
+            weight_sum += (1u32 << (w & 15)) >> 1;
         }
-        if w > 0 {
-            weight_sum += 1u32 << (w - 1);
-            rank_count[w as usize] += 1;
-        }
+    }
+    if usize::from(max_weight) > HUF_MAX_LOG {
+        return Err(Error::Malformed);
     }
     if weight_sum == 0 {
         return Err(Error::Malformed);
     }
-
     let table_log = (32 - weight_sum.leading_zeros()) as usize;
-    if table_log == 0 || table_log > HUF_MAX_LOG {
+    if table_log > HUF_MAX_LOG {
         return Err(Error::Malformed);
     }
     let leftover = (1u32 << table_log) - weight_sum;
     if !leftover.is_power_of_two() {
         return Err(Error::Malformed);
     }
+    // `leftover <= 2^(table_log - 1)`, so `last_weight <= table_log <= HUF_MAX_LOG`.
     let last_weight = leftover.trailing_zeros() as u8 + 1;
-    if last_weight as usize > HUF_MAX_LOG {
-        return Err(Error::Malformed);
-    }
     weights[num_weights] = last_weight;
-    rank_count[last_weight as usize] += 1;
-    let total_symbols = num_weights + 1;
+    rank_count[num_weights >> 6][usize::from(last_weight)] += 1;
 
-    // Build flat 11-bit canonical lookup table (2048 entries, 4 KiB).
-    // Entry layout: `(symbol << 8) | num_bits`.
+    // Build the flat 11-bit lookup table (2048 entries, 4 KiB) of `(symbol << 8) | nb_bits`.
+    // Codes are canonical: weight classes occupy consecutive ranges in increasing weight
+    // order, and within a class symbols appear in increasing order, each repeated
+    // `2^(weight - 1 + scale)` times. Every weight is at most `table_log`, because
+    // `2^(weight - 1) <= weight_sum < 2^table_log`.
     let scale = HUF_MAX_LOG - table_log;
-    let mut rank_idx = [0usize; HUF_MAX_LOG + 2];
-    let mut idx = 0usize;
+    let mut next_pos = [[0usize; HUF_MAX_LOG + 1]; 4];
+    let mut pos = 0usize;
     for w in 1..=HUF_MAX_LOG {
-        rank_idx[w] = idx;
-        idx += rank_count[w] << (w - 1 + scale);
+        for q in 0..4 {
+            next_pos[q][w] = pos;
+            pos += usize::from(rank_count[q][w]) << (w - 1 + scale);
+        }
     }
-    if idx != HUF_TABLE_SIZE {
+    if pos != HUF_TABLE_SIZE {
         return Err(Error::Malformed);
     }
-
-    let huf_table = &mut scratch.huf_table;
-    for (sym, &w) in weights[..total_symbols].iter().enumerate() {
-        if w > 0 {
-            let nb = (table_log + 1 - w as usize) as u16;
-            let entry = ((sym as u16) << 8) | nb;
-            let span = 1usize << (HUF_MAX_LOG - nb as usize);
-            let start = rank_idx[w as usize];
-            rank_idx[w as usize] = start + span;
-            huf_table[start..start + span].fill(entry);
+    // Fill the four quarters in lockstep: four independent position chains.
+    let table = &mut scratch.huf_table;
+    for i in 0..64 {
+        for (q, next_pos) in next_pos.iter_mut().enumerate() {
+            let sym = q * 64 + i;
+            let w = usize::from(weights[sym]);
+            if w == 0 {
+                continue;
+            }
+            let entry = ((sym as u16) << 8) | (table_log + 1 - w) as u16;
+            let span = 1usize << (w - 1 + scale);
+            let start = next_pos[w];
+            next_pos[w] = start + span;
+            let dst = &mut table[start..start + span];
+            match span {
+                1 => dst[0] = entry,
+                2 => dst.copy_from_slice(&[entry; 2]),
+                4 => dst.copy_from_slice(&[entry; 4]),
+                _ => {
+                    for chunk in dst.chunks_exact_mut(8) {
+                        chunk.copy_from_slice(&[entry; 8]);
+                    }
+                }
+            }
         }
     }
 
@@ -1005,24 +1319,42 @@ fn huf_decode_1stream(
     huf_decode_tail(&mut br, &mut dst[op..], table)
 }
 
-/// Finish decoding a single Huffman stream safely to exact end-of-stream.
+/// Finish decoding a single Huffman stream to its exact end.
 #[inline]
 fn huf_decode_tail(
     br: &mut BackBitReader<'_>,
     dst: &mut [u8],
     table: &[u16; HUF_TABLE_SIZE],
 ) -> Result<(), Error> {
-    for out_byte in dst.iter_mut() {
+    let mut op = 0usize;
+    // Four symbols (at most 44 bits) per checked reload while that many bits remain.
+    loop {
+        if !br.reload() {
+            return Err(Error::Malformed);
+        }
+        if op + 4 > dst.len() || br.bits_remaining() < 4 * HUF_MAX_LOG as isize {
+            break;
+        }
+        let mut c = br.container << br.bits_consumed;
+        for out in &mut dst[op..op + 4] {
+            let entry = table[(c >> (64 - HUF_MAX_LOG)) as usize];
+            *out = (entry >> 8) as u8;
+            c <<= entry & 0xFF;
+            br.bits_consumed += u32::from(entry & 0xFF);
+        }
+        op += 4;
+    }
+    for out in &mut dst[op..] {
         if !br.reload() {
             return Err(Error::Malformed);
         }
         let c = br.container << (br.bits_consumed & 63);
-        let entry = table[(c >> 53) as usize];
-        let nb = (entry & 0xFF) as u32;
+        let entry = table[(c >> (64 - HUF_MAX_LOG)) as usize];
+        let nb = u32::from(entry & 0xFF);
         if br.bits_remaining() < nb as isize {
             return Err(Error::Malformed);
         }
-        *out_byte = (entry >> 8) as u8;
+        *out = (entry >> 8) as u8;
         br.bits_consumed += nb;
     }
     if !br.is_exact_end() {
@@ -1306,124 +1638,198 @@ fn read_fse_norm_counts(
     Ok((accuracy_log, sym, bytes_consumed))
 }
 
-fn read_fse_huf_weights_table(
+/// Decode FSE-compressed Huffman weights (RFC 8878 Section 4.2.1.2) from `src` into
+/// `weights`, returning how many were decoded.
+fn decode_fse_weights(
     src: &[u8],
     table: &mut [HufFseEntry; 1 << HUF_FSE_MAX_LOG],
-) -> Result<(u8, usize), Error> {
+    weights: &mut [u8; 256],
+) -> Result<usize, Error> {
     let mut counts = [0i16; HUF_WEIGHT_MAX_SYMBOL + 1];
-    let (table_log, num_syms, bytes_consumed) =
+    let (table_log, num_syms, header_len) =
         read_fse_norm_counts(src, HUF_WEIGHT_MAX_SYMBOL, HUF_FSE_MAX_LOG, &mut counts)?;
+    build_fse_table(
+        &counts[..num_syms],
+        table_log,
+        |i, symbol, next_state, nb_bits| {
+            table[i] = HufFseEntry {
+                next_state,
+                symbol,
+                nb_bits,
+            };
+        },
+    )?;
 
+    let mut br = BackBitReader::new(&src[header_len..])?;
+    if br.bits_remaining() < 2 * (table_log as isize) {
+        return Err(Error::Malformed);
+    }
+    // Two interleaved states. States are below `1 << table_log <= 64` by construction; the
+    // mask keeps indexing panic-free regardless.
+    let mut state1 = br.read_bits_unchecked(table_log) as usize;
+    let mut state2 = br.read_bits_unchecked(table_log) as usize;
+    if !br.reload() {
+        return Err(Error::Malformed);
+    }
+    let mut n = 0usize;
+
+    // While at least 8 more bytes precede the container, the stream cannot end within the
+    // next four symbols (at most 6 bits each), so decode them without end-of-stream checks.
+    while br.ptr >= 8 && n + 4 <= 255 {
+        br.reload_fast();
+        for _ in 0..2 {
+            let e1 = table[state1 & 63];
+            weights[n] = e1.symbol;
+            state1 = usize::from(e1.next_state) + br.read_bits_unchecked(e1.nb_bits) as usize;
+            let e2 = table[state2 & 63];
+            weights[n + 1] = e2.symbol;
+            state2 = usize::from(e2.next_state) + br.read_bits_unchecked(e2.nb_bits) as usize;
+            n += 2;
+        }
+    }
+
+    // Tail: stop once the next state update would need more bits than remain, emitting
+    // the other state's final symbol.
+    loop {
+        if n >= 255 {
+            return Err(Error::Malformed);
+        }
+        let e1 = table[state1 & 63];
+        weights[n] = e1.symbol;
+        n += 1;
+        if br.bits_remaining() < e1.nb_bits as isize {
+            if n >= 255 {
+                return Err(Error::Malformed);
+            }
+            weights[n] = table[state2 & 63].symbol;
+            return Ok(n + 1);
+        }
+        state1 = usize::from(e1.next_state) + br.read_bits_unchecked(e1.nb_bits) as usize;
+        if !br.reload() {
+            return Err(Error::Malformed);
+        }
+
+        if n >= 255 {
+            return Err(Error::Malformed);
+        }
+        let e2 = table[state2 & 63];
+        weights[n] = e2.symbol;
+        n += 1;
+        if br.bits_remaining() < e2.nb_bits as isize {
+            if n >= 255 {
+                return Err(Error::Malformed);
+            }
+            weights[n] = table[state1 & 63].symbol;
+            return Ok(n + 1);
+        }
+        state2 = usize::from(e2.next_state) + br.read_bits_unchecked(e2.nb_bits) as usize;
+        if !br.reload() {
+            return Err(Error::Malformed);
+        }
+    }
+}
+
+/// Build an FSE decoding table from normalized `counts` (RFC 8878 Section 4.1.1), calling
+/// `emit(state, symbol, next_state_base, nb_bits)` for each of the `1 << table_log` states.
+fn build_fse_table(
+    counts: &[i16],
+    table_log: u8,
+    mut emit: impl FnMut(usize, u8, u16, u8),
+) -> Result<(), Error> {
+    const MAX_TABLE: usize = 1 << LL_MAX_LOG;
     let table_size = 1usize << table_log;
     let table_mask = table_size - 1;
     let step = (table_size >> 1) + (table_size >> 3) + 3;
-    let mut table_sym = [0u8; 1 << HUF_FSE_MAX_LOG];
-    let mut sym_next = [0u16; HUF_WEIGHT_MAX_SYMBOL + 1];
-    let mut high_threshold = table_size - 1;
+    // `symbols[state]`; 8 spare bytes absorb the over-writes of the fast spread.
+    let mut symbols = [0u8; MAX_TABLE + 8];
+    let mut sym_next = [0u16; 64];
 
-    for (s, &c) in counts[..num_syms].iter().enumerate() {
+    // "Less than 1" probability symbols take one state each at the top of the table.
+    let mut high_threshold = table_size - 1;
+    for (s, &c) in counts.iter().enumerate() {
         if c == -1 {
-            table_sym[high_threshold] = s as u8;
+            symbols[high_threshold] = s as u8;
             high_threshold = high_threshold.wrapping_sub(1);
             sym_next[s] = 1;
-        } else if c > 0 {
+        } else {
             sym_next[s] = c as u16;
         }
     }
 
-    let mut pos = 0usize;
-    for (s, &c) in counts[..num_syms].iter().enumerate() {
-        if c > 0 {
-            for _ in 0..c {
-                table_sym[pos] = s as u8;
-                pos = (pos + step) & table_mask;
-                while pos > high_threshold {
-                    pos = (pos + step) & table_mask;
+    if high_threshold == table_size - 1 {
+        // No low-probability symbols: lay the symbols down in order 8 bytes at a time, then
+        // scatter them with the fixed step, avoiding a data-dependent inner loop
+        // (libzstd `FSE_buildDTable_internal`).
+        let mut spread = [0u8; MAX_TABLE + 8];
+        let mut pos = 0usize;
+        for (s, &c) in counts.iter().enumerate() {
+            let run = [s as u8; 8];
+            let n = c as usize;
+            let mut i = 0;
+            loop {
+                spread[pos + i..pos + i + 8].copy_from_slice(&run);
+                i += 8;
+                if i >= n {
+                    break;
+                }
+            }
+            pos += n;
+        }
+        let mut position = 0usize;
+        for &sym in &spread[..table_size] {
+            symbols[position] = sym;
+            position = (position + step) & table_mask;
+        }
+    } else {
+        let mut position = 0usize;
+        for (s, &c) in counts.iter().enumerate() {
+            for _ in 0..c.max(0) {
+                symbols[position] = s as u8;
+                position = (position + step) & table_mask;
+                while position > high_threshold {
+                    position = (position + step) & table_mask;
                 }
             }
         }
-    }
-    if pos != 0 {
-        return Err(Error::Malformed);
-    }
-
-    for i in 0..table_size {
-        let sym = table_sym[i] as usize;
-        let next_state = sym_next[sym] as usize;
-        sym_next[sym] += 1;
-        let high_bit = 31 - (next_state as u32).leading_zeros();
-        let nb_bits = table_log - high_bit as u8;
-        let new_state_base = ((next_state << nb_bits) - table_size) as u16;
-        table[i] = HufFseEntry {
-            next_state: new_state_base,
-            symbol: sym as u8,
-            nb_bits,
-        };
+        if position != 0 {
+            return Err(Error::Malformed);
+        }
     }
 
-    Ok((table_log, bytes_consumed))
+    for (state, &sym) in symbols[..table_size].iter().enumerate() {
+        let next = &mut sym_next[usize::from(sym) & 63];
+        let next_state = u32::from(*next);
+        *next += 1;
+        let nb_bits = table_log - (31 - next_state.leading_zeros()) as u8;
+        let base = ((next_state << nb_bits) as usize - table_size) as u16;
+        emit(state, sym, base, nb_bits);
+    }
+    Ok(())
 }
 
+/// Read an FSE table description for a sequence field into `table`.
+/// Returns `(accuracy_log, bytes_consumed)`.
 fn read_seq_fse_table(
     src: &[u8],
-    max_symbol: usize,
-    max_log: u8,
     kind: SeqKind,
     table: &mut [SeqFseEntry],
 ) -> Result<(u8, usize), Error> {
     let mut counts = [0i16; 64];
     let (table_log, num_syms, bytes_consumed) =
-        read_fse_norm_counts(src, max_symbol, max_log, &mut counts)?;
-
-    let table_size = 1usize << table_log;
-    let table_mask = table_size - 1;
-    let step = (table_size >> 1) + (table_size >> 3) + 3;
-    let mut table_sym = [0u8; 512];
-    let mut sym_next = [0u16; 64];
-    let mut high_threshold = table_size - 1;
-
-    for (s, &c) in counts[..num_syms].iter().enumerate() {
-        if c == -1 {
-            table_sym[high_threshold] = s as u8;
-            high_threshold = high_threshold.wrapping_sub(1);
-            sym_next[s] = 1;
-        } else if c > 0 {
-            sym_next[s] = c as u16;
-        }
-    }
-
-    let mut pos = 0usize;
-    for (s, &c) in counts[..num_syms].iter().enumerate() {
-        if c > 0 {
-            for _ in 0..c {
-                table_sym[pos] = s as u8;
-                pos = (pos + step) & table_mask;
-                while pos > high_threshold {
-                    pos = (pos + step) & table_mask;
-                }
-            }
-        }
-    }
-    if pos != 0 {
-        return Err(Error::Malformed);
-    }
-
-    for i in 0..table_size {
-        let sym = table_sym[i] as usize;
-        let next_state = sym_next[sym] as usize;
-        sym_next[sym] += 1;
-        let high_bit = 31 - (next_state as u32).leading_zeros();
-        let nb_bits = table_log - high_bit as u8;
-        let new_state_base = ((next_state << nb_bits) - table_size) as u16;
-        let (base_value, nb_add_bits) = seq_symbol_info(kind, sym);
-        table[i] = SeqFseEntry {
-            base_value,
-            next_state: new_state_base,
-            nb_add_bits,
-            nb_bits,
-        };
-    }
-
+        read_fse_norm_counts(src, kind.max_symbol(), kind.max_log(), &mut counts)?;
+    build_fse_table(
+        &counts[..num_syms],
+        table_log,
+        |i, sym, next_state, nb_bits| {
+            let (base_value, nb_add_bits) = seq_symbol_info(kind, usize::from(sym));
+            table[i] = SeqFseEntry {
+                base_value,
+                next_state,
+                nb_add_bits,
+                nb_bits,
+            };
+        },
+    )?;
     Ok((table_log, bytes_consumed))
 }
 
@@ -1431,29 +1837,33 @@ fn read_seq_fse_table(
 // Sequences header parsing & fused FSE decode + execution fastloop
 // ---------------------------------------------------------------------------
 
-/// Parse the sequences header and update FSE tables in `scratch`.
-/// Returns `(num_sequences, bitstream_offset)`.
-fn parse_sequences_header(src: &[u8], scratch: &mut ZstdScratch) -> Result<(usize, usize), Error> {
+/// Parse the sequences section header and apply its table modes to `tables`.
+/// Returns `(Number_of_Sequences, offset of the sequence bitstream)`.
+fn parse_sequences_header(src: &[u8], tables: &mut SeqTables) -> Result<(usize, usize), Error> {
     let Some(&b0) = src.first() else {
         return Err(Error::Malformed);
     };
-    let (num_seq, mut pos) = if b0 == 0 {
-        if src.len() != 1 {
-            return Err(Error::Malformed);
+    let (num_seq, mut pos) = match b0 {
+        0 => {
+            // No sequences: the block must end here.
+            if src.len() != 1 {
+                return Err(Error::Malformed);
+            }
+            return Ok((0, 1));
         }
-        return Ok((0, 1));
-    } else if b0 < 128 {
-        (b0 as usize, 1)
-    } else if b0 < 255 {
-        if src.len() < 2 {
-            return Err(Error::Malformed);
+        1..=127 => (usize::from(b0), 1),
+        128..=254 => {
+            let Some(&b1) = src.get(1) else {
+                return Err(Error::Malformed);
+            };
+            ((usize::from(b0 - 128) << 8) + usize::from(b1), 2)
         }
-        ((((b0 - 128) as usize) << 8) + src[1] as usize, 2)
-    } else {
-        if src.len() < 3 {
-            return Err(Error::Malformed);
+        255 => {
+            let Some(&[b1, b2]) = src.get(1..3) else {
+                return Err(Error::Malformed);
+            };
+            (usize::from(u16::from_le_bytes([b1, b2])) + 0x7F00, 3)
         }
-        (src[1] as usize + ((src[2] as usize) << 8) + 0x7F00, 3)
     };
 
     let Some(&modes) = src.get(pos) else {
@@ -1464,340 +1874,331 @@ fn parse_sequences_header(src: &[u8], scratch: &mut ZstdScratch) -> Result<(usiz
     if (modes & 3) != 0 {
         return Err(Error::Malformed);
     }
-
-    let ll_mode = (modes >> 6) & 3;
-    let of_mode = (modes >> 4) & 3;
-    let ml_mode = (modes >> 2) & 3;
-
-    // 1. Literals Length table
-    match ll_mode {
-        0 => {
-            scratch.ll_table[..64].copy_from_slice(&PREDEFINED_LL_TABLE);
-            scratch.ll_log = 6;
-            scratch.ll_ready = true;
-        }
-        1 => {
-            let Some(&sym) = src.get(pos) else {
-                return Err(Error::Malformed);
-            };
-            pos += 1;
-            if sym as usize > LL_MAX_SYMBOL {
-                return Err(Error::Malformed);
-            }
-            let (base_value, nb_add_bits) = seq_symbol_info(SeqKind::Ll, sym as usize);
-            scratch.ll_table[0] = SeqFseEntry {
-                base_value,
-                next_state: 0,
-                nb_add_bits,
-                nb_bits: 0,
-            };
-            scratch.ll_log = 0;
-            scratch.ll_ready = true;
-        }
-        2 => {
-            let (log, n) = read_seq_fse_table(
-                &src[pos..],
-                LL_MAX_SYMBOL,
-                LL_MAX_LOG,
-                SeqKind::Ll,
-                &mut scratch.ll_table,
-            )?;
-            pos += n;
-            scratch.ll_log = log;
-            scratch.ll_ready = true;
-        }
-        _ => {
-            if !scratch.ll_ready {
-                return Err(Error::Malformed);
-            }
-        }
-    }
-
-    // 2. Offset table
-    match of_mode {
-        0 => {
-            scratch.of_table[..32].copy_from_slice(&PREDEFINED_OF_TABLE);
-            scratch.of_log = 5;
-            scratch.of_ready = true;
-        }
-        1 => {
-            let Some(&sym) = src.get(pos) else {
-                return Err(Error::Malformed);
-            };
-            pos += 1;
-            if sym as usize > OF_MAX_SYMBOL {
-                return Err(Error::Malformed);
-            }
-            let (base_value, nb_add_bits) = seq_symbol_info(SeqKind::Of, sym as usize);
-            scratch.of_table[0] = SeqFseEntry {
-                base_value,
-                next_state: 0,
-                nb_add_bits,
-                nb_bits: 0,
-            };
-            scratch.of_log = 0;
-            scratch.of_ready = true;
-        }
-        2 => {
-            let (log, n) = read_seq_fse_table(
-                &src[pos..],
-                OF_MAX_SYMBOL,
-                OF_MAX_LOG,
-                SeqKind::Of,
-                &mut scratch.of_table,
-            )?;
-            pos += n;
-            scratch.of_log = log;
-            scratch.of_ready = true;
-        }
-        _ => {
-            if !scratch.of_ready {
-                return Err(Error::Malformed);
-            }
-        }
-    }
-
-    // 3. Match Length table
-    match ml_mode {
-        0 => {
-            scratch.ml_table[..64].copy_from_slice(&PREDEFINED_ML_TABLE);
-            scratch.ml_log = 6;
-            scratch.ml_ready = true;
-        }
-        1 => {
-            let Some(&sym) = src.get(pos) else {
-                return Err(Error::Malformed);
-            };
-            pos += 1;
-            if sym as usize > ML_MAX_SYMBOL {
-                return Err(Error::Malformed);
-            }
-            let (base_value, nb_add_bits) = seq_symbol_info(SeqKind::Ml, sym as usize);
-            scratch.ml_table[0] = SeqFseEntry {
-                base_value,
-                next_state: 0,
-                nb_add_bits,
-                nb_bits: 0,
-            };
-            scratch.ml_log = 0;
-            scratch.ml_ready = true;
-        }
-        2 => {
-            let (log, n) = read_seq_fse_table(
-                &src[pos..],
-                ML_MAX_SYMBOL,
-                ML_MAX_LOG,
-                SeqKind::Ml,
-                &mut scratch.ml_table,
-            )?;
-            pos += n;
-            scratch.ml_log = log;
-            scratch.ml_ready = true;
-        }
-        _ => {
-            if !scratch.ml_ready {
-                return Err(Error::Malformed);
-            }
-        }
-    }
-
+    pos += tables.ll.update(modes >> 6, &src[pos..], SeqKind::Ll)?;
+    pos += tables
+        .of
+        .update((modes >> 4) & 3, &src[pos..], SeqKind::Of)?;
+    pos += tables
+        .ml
+        .update((modes >> 2) & 3, &src[pos..], SeqKind::Ml)?;
     Ok((num_seq, pos))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn decode_sequences(
-    seq_src: &[u8],
-    lits: &[u8],
+/// Bounds for executing one block's sequences.
+#[derive(Clone, Copy)]
+struct SeqLimits {
+    /// Number of valid literal bytes (the literals slice holds `LITERALS_SLACK` more).
     lits_len: usize,
-    dst: &mut [u8],
-    out_pos: usize,
-    window_size: u64,
-    block_max_size: usize,
-    rep: &mut [usize; 3],
-    scratch: &mut ZstdScratch,
-) -> Result<usize, Error> {
-    let (num_seq, bs_off) = parse_sequences_header(seq_src, scratch)?;
-    execute_sequences(
-        &seq_src[bs_off..],
-        num_seq,
-        lits,
-        lits_len,
-        dst,
-        out_pos,
-        window_size,
-        block_max_size,
-        rep,
-        &scratch.ll_table,
-        &scratch.of_table,
-        &scratch.ml_table,
-        scratch.ll_log,
-        scratch.of_log,
-        scratch.ml_log,
-    )
+    /// End of this block's output: `min(block start + Block_Maximum_Size, dst.len())`.
+    block_limit: usize,
+    /// Largest match offset the frame window allows.
+    max_offset: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn decode_sequences_scratch_lits(
-    seq_src: &[u8],
-    lits_len: usize,
-    dst: &mut [u8],
-    out_pos: usize,
-    window_size: u64,
-    block_max_size: usize,
-    rep: &mut [usize; 3],
-    scratch: &mut ZstdScratch,
-) -> Result<usize, Error> {
-    let (num_seq, bs_off) = parse_sequences_header(seq_src, scratch)?;
-    execute_sequences(
-        &seq_src[bs_off..],
-        num_seq,
-        &scratch.literals_buf,
-        lits_len,
-        dst,
-        out_pos,
-        window_size,
-        block_max_size,
-        rep,
-        &scratch.ll_table,
-        &scratch.of_table,
-        &scratch.ml_table,
-        scratch.ll_log,
-        scratch.of_log,
-        scratch.ml_log,
-    )
+/// A decoded sequence whose offset has been resolved against the repeat-offset history.
+#[derive(Clone, Copy)]
+struct Sequence {
+    lit_len: usize,
+    match_len: usize,
+    offset: usize,
 }
 
-/// Branchless extraction of `n` (`0..=32`) MSBs from `c`, shifting `c` left by `n`.
+/// Output bytes of headroom the fastloop requires past the end of a sequence. Its wild
+/// copies write at most 16 bytes past the end of a literal run or match.
+const FASTLOOP_OUT_SLACK: usize = 32;
+
+/// The `n` (`0..=63`) most significant bits of `x`.
 #[inline(always)]
-fn take_bits(c: &mut u64, n: u8) -> u32 {
-    let val = ((*c >> 1) >> (63 - n)) as u32;
-    *c <<= n;
-    val
+fn top_bits(x: u64, n: u32) -> usize {
+    ((x >> 1) >> (63 - n)) as usize
 }
 
-/// Branchless extraction of `n` (`0..=32`) MSBs from `c` without updating `c`.
+/// Resolve an `Offset_Value` to a match offset and update the repeat-offset history
+/// (RFC 8878 Section 3.1.2.5).
+///
+/// An invalid repeat (`rep[0] - 1 == 0`) yields offset 0, which the executors reject.
 #[inline(always)]
-fn peek_bits(c: u64, n: u8) -> u32 {
-    ((c >> 1) >> (63 - n)) as u32
+fn resolve_offset(offset_value: u32, lit_len: usize, rep: &mut [usize; 3]) -> usize {
+    let [r0, r1, r2] = *rep;
+    if offset_value > 3 {
+        let offset = offset_value as usize - 3;
+        *rep = [offset, r0, r1];
+        return offset;
+    }
+    // Repeat index into [r0, r1, r2, r0 - 1], shifted by one when `lit_len == 0`.
+    match offset_value as usize - usize::from(lit_len != 0) {
+        0 => r0,
+        1 => {
+            *rep = [r1, r0, r2];
+            r1
+        }
+        idx => {
+            let offset = if idx == 2 { r2 } else { r0.wrapping_sub(1) };
+            *rep = [offset, r0, r1];
+            offset
+        }
+    }
 }
 
+/// Decode the extra bits and next states of a sequence whose extra bits total more than
+/// 31 (only possible with very long lengths or offsets); needs a mid-sequence reload.
 #[cold]
 #[inline(never)]
-fn copy_match_long_fallback(dst: &mut [u8], op: usize, offset: usize, length: usize) {
-    crate::lz4::copy_match_fastloop(dst, op, offset, length);
-}
-
-#[cold]
-#[inline(never)]
-fn copy_small_offset_fallback(dst: &mut [u8], op: usize, offset: usize, length: usize) {
-    crate::lz4::copy_small_offset::<true>(dst, op, offset, length);
-}
-
-#[cold]
-#[inline(never)]
-fn copy_match_exact_fallback(dst: &mut [u8], op: usize, offset: usize, length: usize) {
-    crate::lz4::copy_match_general(dst, op, offset, length);
-}
-
-#[cold]
-#[inline(never)]
-fn decode_rare_seq_bits(
-    src: &[u8],
-    ptr: &mut usize,
-    container: &mut u64,
-    bits_consumed: &mut u32,
+fn decode_long_sequence_bits<'a>(
+    mut br: BackBitReader<'a>,
     ll_e: SeqFseEntry,
     of_e: SeqFseEntry,
     ml_e: SeqFseEntry,
-) -> Result<(u32, usize, usize, usize, usize, usize), Error> {
-    let mut br = BackBitReader {
-        src,
-        ptr: *ptr,
-        container: *container,
-        bits_consumed: *bits_consumed,
-    };
-    let add_bits = of_e.nb_add_bits + ml_e.nb_add_bits + ll_e.nb_add_bits;
+) -> Result<(BackBitReader<'a>, u32, usize, usize, [usize; 3]), Error> {
     let of_extra = br.read_bits_unchecked(of_e.nb_add_bits);
-    if add_bits > 56 {
-        if br.ptr >= 8 {
-            br.reload_fast();
-        } else if !br.reload() {
-            return Err(Error::Malformed);
-        }
+    if !br.reload() {
+        return Err(Error::Malformed);
     }
     let ml_extra = br.read_bits_unchecked(ml_e.nb_add_bits);
     let ll_extra = br.read_bits_unchecked(ll_e.nb_add_bits);
-
-    if br.ptr >= 8 {
-        br.reload_fast();
-    } else if !br.reload() {
+    if !br.reload() {
         return Err(Error::Malformed);
     }
     let ll_state = ll_e.next_state as usize + br.read_bits_unchecked(ll_e.nb_bits) as usize;
     let ml_state = ml_e.next_state as usize + br.read_bits_unchecked(ml_e.nb_bits) as usize;
     let of_state = of_e.next_state as usize + br.read_bits_unchecked(of_e.nb_bits) as usize;
-
-    *ptr = br.ptr;
-    *container = br.container;
-    *bits_consumed = br.bits_consumed;
     Ok((
+        br,
         of_e.base_value + of_extra,
         (ml_e.base_value + ml_extra) as usize,
         (ll_e.base_value + ll_extra) as usize,
-        ll_state,
-        ml_state,
-        of_state,
+        [ll_state, ml_state, of_state],
     ))
 }
 
+/// Copy a match whose `offset` is below 16 (so it overlaps its own output) to
+/// `dst[op..op + len]`. May write up to 16 bytes past `op + len`.
+#[inline(never)]
+fn copy_match_short_offset(dst: &mut [u8], op: usize, offset: usize, len: usize) {
+    let end = op + len;
+    if offset == 1 {
+        let pattern = [dst[op - 1]; 16];
+        for chunk in dst[op..op + len.next_multiple_of(16)].chunks_exact_mut(16) {
+            chunk.copy_from_slice(&pattern);
+        }
+        return;
+    }
+    // Write the first 8 bytes so that the remaining copy distance is a multiple of the
+    // offset that is at least 8 (libzstd `ZSTD_overlapCopy8`), then copy 8-byte chunks.
+    let mut src = op - offset;
+    if offset < 8 {
+        const ADVANCE: [usize; 8] = [0, 1, 2, 1, 4, 4, 4, 4];
+        const RETREAT: [usize; 8] = [8, 8, 8, 7, 8, 9, 10, 11];
+        for i in 0..4 {
+            dst[op + i] = dst[src + i];
+        }
+        src += ADVANCE[offset];
+        dst.copy_within(src..src + 4, op + 4);
+        src = src + 8 - RETREAT[offset];
+    } else {
+        dst.copy_within(src..src + 8, op);
+        src += 8;
+    }
+    let mut op = op + 8;
+    while op < end {
+        dst.copy_within(src..src + 8, op);
+        op += 8;
+        src += 8;
+    }
+}
+
+/// Validate and execute one sequence with exact copies (no writes past the sequence).
+/// Used near the end of a block and to classify errors. Returns the new output and literal
+/// positions.
 #[cold]
 #[inline(never)]
+fn execute_sequence_exact(
+    dst: &mut [u8],
+    out_pos: usize,
+    lits: &[u8],
+    lit_pos: usize,
+    seq: Sequence,
+    limits: SeqLimits,
+) -> Result<(usize, usize), Error> {
+    let lit_end = lit_pos + seq.lit_len;
+    if lit_end > limits.lits_len {
+        return Err(Error::Malformed);
+    }
+    let match_start = out_pos + seq.lit_len;
+    let seq_end = match_start + seq.match_len;
+    if seq_end > limits.block_limit {
+        return Err(if seq_end > dst.len() {
+            Error::OutputTooSmall
+        } else {
+            Error::Malformed
+        });
+    }
+    if seq.offset == 0 || seq.offset > match_start || seq.offset > limits.max_offset {
+        return Err(Error::Malformed);
+    }
+    dst[out_pos..match_start].copy_from_slice(&lits[lit_pos..lit_end]);
+    crate::lz4::copy_match_general(dst, match_start, seq.offset, seq.match_len);
+    Ok((seq_end, lit_end))
+}
+
+/// Decode and execute a block's sequences, writing literals and matches straight into
+/// `dst[out_pos..]`. `lits` holds `limits.lits_len` literals plus `LITERALS_SLACK` padding.
+/// Returns the output position after the block.
+///
+/// The fastloop decodes each sequence from a single 8-byte bitstream reload and executes
+/// it with 16-byte wild copies while the sequence ends at least [`FASTLOOP_OUT_SLACK`]
+/// bytes before the block limit. Decoding is bound by the latency of the FSE state chain
+/// (state -> table entry -> bit position -> next state), so the common sequence whose only
+/// extra bits are the offset's gets a dedicated path with a shorter chain. Everything else
+/// (the last sequences, the bitstream's first bytes, sequences near the output end, and
+/// invalid sequences) goes through the exactly-checked [`execute_sequence_exact`].
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn execute_sequences_tail(
-    mut br: BackBitReader<'_>,
-    mut seq_idx: usize,
+fn execute_sequences(
+    bitstream: &[u8],
     num_seq: usize,
     lits: &[u8],
-    lits_len: usize,
-    mut lit_pos: usize,
     dst: &mut [u8],
     mut out_pos: usize,
-    block_limit: usize,
-    max_offset: usize,
+    limits: SeqLimits,
     rep: &mut [usize; 3],
-    ll_table: &[SeqFseEntry; 1 << LL_MAX_LOG],
-    of_table: &[SeqFseEntry; 1 << OF_MAX_LOG],
-    ml_table: &[SeqFseEntry; 1 << ML_MAX_LOG],
-    mut ll_state: usize,
-    mut of_state: usize,
-    mut ml_state: usize,
+    t: &SeqTables,
 ) -> Result<usize, Error> {
-    let last_seq = num_seq - 1;
-    let mut rep0 = rep[0];
-    let mut rep1 = rep[1];
-    let mut rep2 = rep[2];
+    debug_assert!(lits.len() >= limits.lits_len + LITERALS_SLACK);
+    let mut br = BackBitReader::new(bitstream)?;
+    if br.bits_remaining() < isize::from(t.ll.log) + isize::from(t.of.log) + isize::from(t.ml.log) {
+        return Err(Error::Malformed);
+    }
+    let mut ll_state = br.read_bits_unchecked(t.ll.log) as usize;
+    let mut of_state = br.read_bits_unchecked(t.of.log) as usize;
+    let mut ml_state = br.read_bits_unchecked(t.ml.log) as usize;
 
-    while seq_idx < num_seq {
-        let ll_e = ll_table[ll_state & 511];
-        let of_e = of_table[of_state & 255];
-        let ml_e = ml_table[ml_state & 511];
+    let mut reps = *rep;
+    let mut lit_pos = 0usize;
+    let mut seqs_left = num_seq;
+    let fast_limit = limits.block_limit.saturating_sub(FASTLOOP_OUT_SLACK);
 
+    // Every iteration but a block's last sequence reloads 8 bytes, so it needs `ptr >= 8`;
+    // `bits_consumed <= 7` after the reload leaves 57 bits for at most 31 extra bits plus
+    // 9 + 9 + 8 state bits.
+    while seqs_left > 1 && br.ptr >= 8 {
+        let ll_e = t.ll.entries[ll_state & ((1 << LL_MAX_LOG) - 1)];
+        let of_e = t.of.entries[of_state & ((1 << OF_MAX_LOG) - 1)];
+        let ml_e = t.ml.entries[ml_state & ((1 << ML_MAX_LOG) - 1)];
+        br.reload_fast();
+
+        let ofa = u32::from(of_e.nb_add_bits);
+        let mla = u32::from(ml_e.nb_add_bits);
+        let lla = u32::from(ll_e.nb_add_bits);
+        let extra_bits = ofa + mla + lla;
+        let (offset_value, match_len, lit_len) = if (mla | lla) == 0 {
+            // Common case: only the offset has extra bits, so the state bits follow it
+            // directly (a shorter dependency chain).
+            let c = br.container << br.bits_consumed;
+            let of_extra = top_bits(c, ofa);
+            let s = c << ofa;
+            let lln = u32::from(ll_e.nb_bits);
+            let mln = u32::from(ml_e.nb_bits);
+            let ofn = u32::from(of_e.nb_bits);
+            ll_state = usize::from(ll_e.next_state) + top_bits(s, lln);
+            ml_state = usize::from(ml_e.next_state) + top_bits(s << lln, mln);
+            of_state = usize::from(of_e.next_state) + top_bits(s << (lln + mln), ofn);
+            br.bits_consumed += ofa + lln + mln + ofn;
+            (
+                of_e.base_value + of_extra as u32,
+                ml_e.base_value as usize,
+                ll_e.base_value as usize,
+            )
+        } else if extra_bits <= 31 {
+            // Extract all six fields from one MSB-aligned word: extra bits in
+            // offset/match/literal order, then the literal/match/offset state bits.
+            let c = br.container << br.bits_consumed;
+            let of_extra = top_bits(c, ofa);
+            let ml_extra = top_bits(c << ofa, mla);
+            let ll_extra = top_bits(c << (ofa + mla), lla);
+            let s = c << extra_bits;
+            let lln = u32::from(ll_e.nb_bits);
+            let mln = u32::from(ml_e.nb_bits);
+            let ofn = u32::from(of_e.nb_bits);
+            ll_state = usize::from(ll_e.next_state) + top_bits(s, lln);
+            ml_state = usize::from(ml_e.next_state) + top_bits(s << lln, mln);
+            of_state = usize::from(of_e.next_state) + top_bits(s << (lln + mln), ofn);
+            br.bits_consumed += extra_bits + lln + mln + ofn;
+            (
+                of_e.base_value + of_extra as u32,
+                ml_e.base_value as usize + ml_extra,
+                ll_e.base_value as usize + ll_extra,
+            )
+        } else {
+            let (next_br, ov, ml, ll, [lls, mls, ofs]) =
+                decode_long_sequence_bits(br, ll_e, of_e, ml_e)?;
+            br = next_br;
+            (ll_state, ml_state, of_state) = (lls, mls, ofs);
+            (ov, ml, ll)
+        };
+        seqs_left -= 1;
+        let offset = resolve_offset(offset_value, lit_len, &mut reps);
+
+        let lit_end = lit_pos + lit_len;
+        let match_start = out_pos + lit_len;
+        let seq_end = match_start + match_len;
+        if lit_end > limits.lits_len
+            || seq_end > fast_limit
+            || offset.wrapping_sub(1) >= match_start.min(limits.max_offset)
+        {
+            let seq = Sequence {
+                lit_len,
+                match_len,
+                offset,
+            };
+            (out_pos, lit_pos) = execute_sequence_exact(dst, out_pos, lits, lit_pos, seq, limits)?;
+            continue;
+        }
+
+        // Literals: one 16-byte wild copy covers almost all runs.
+        dst[out_pos..out_pos + 16].copy_from_slice(&lits[lit_pos..lit_pos + 16]);
+        let mut i = 16;
+        while i < lit_len {
+            dst[out_pos + i..out_pos + i + 16]
+                .copy_from_slice(&lits[lit_pos + i..lit_pos + i + 16]);
+            i += 16;
+        }
+        lit_pos = lit_end;
+
+        // Match: 16-byte chunks never overlap their source once `offset >= 16`.
+        if offset >= 16 {
+            let mut src = match_start - offset;
+            let mut op = match_start;
+            loop {
+                dst.copy_within(src..src + 16, op);
+                op += 16;
+                src += 16;
+                if op >= seq_end {
+                    break;
+                }
+            }
+        } else {
+            copy_match_short_offset(dst, match_start, offset, match_len);
+        }
+        out_pos = seq_end;
+    }
+
+    // Remaining sequences (at least the last one) with fully checked bitstream reads.
+    while seqs_left > 0 {
+        let ll_e = t.ll.entries[ll_state & ((1 << LL_MAX_LOG) - 1)];
+        let of_e = t.of.entries[of_state & ((1 << OF_MAX_LOG) - 1)];
+        let ml_e = t.ml.entries[ml_state & ((1 << ML_MAX_LOG) - 1)];
         if !br.reload() {
             return Err(Error::Malformed);
         }
-
         let of_extra = br.read_bits_unchecked(of_e.nb_add_bits);
         if of_e.nb_add_bits + ml_e.nb_add_bits + ll_e.nb_add_bits > 56 && !br.reload() {
             return Err(Error::Malformed);
         }
         let ml_extra = br.read_bits_unchecked(ml_e.nb_add_bits);
         let ll_extra = br.read_bits_unchecked(ll_e.nb_add_bits);
-
-        let offset_value = of_e.base_value + of_extra;
-        let match_len = (ml_e.base_value + ml_extra) as usize;
-        let lit_len = (ll_e.base_value + ll_extra) as usize;
-
-        if seq_idx < last_seq {
+        seqs_left -= 1;
+        if seqs_left > 0 {
             if !br.reload() {
                 return Err(Error::Malformed);
             }
@@ -1805,319 +2206,31 @@ fn execute_sequences_tail(
             ml_state = ml_e.next_state as usize + br.read_bits_unchecked(ml_e.nb_bits) as usize;
             of_state = of_e.next_state as usize + br.read_bits_unchecked(of_e.nb_bits) as usize;
         }
-
-        let offset = if offset_value > 3 {
-            let off = (offset_value - 3) as usize;
-            rep2 = rep1;
-            rep1 = rep0;
-            rep0 = off;
-            off
-        } else {
-            let idx = (offset_value as usize) - usize::from(lit_len != 0);
-            if idx == 0 {
-                rep0
-            } else {
-                let off = if idx == 1 {
-                    rep1
-                } else if idx == 2 {
-                    rep2
-                } else {
-                    if rep0 <= 1 {
-                        return Err(Error::Malformed);
-                    }
-                    rep0 - 1
-                };
-                rep2 = if idx == 1 { rep2 } else { rep1 };
-                rep1 = rep0;
-                rep0 = off;
-                off
-            }
+        let lit_len = (ll_e.base_value + ll_extra) as usize;
+        let seq = Sequence {
+            lit_len,
+            match_len: (ml_e.base_value + ml_extra) as usize,
+            offset: resolve_offset(of_e.base_value + of_extra, lit_len, &mut reps),
         };
-
-        let lit_end = lit_pos.checked_add(lit_len).ok_or(Error::Malformed)?;
-        if lit_end > lits_len {
-            return Err(Error::Malformed);
-        }
-        let match_start_pos = out_pos.checked_add(lit_len).ok_or(Error::Malformed)?;
-        let seq_end = match_start_pos
-            .checked_add(match_len)
-            .ok_or(Error::Malformed)?;
-        if seq_end > dst.len() {
-            return Err(Error::OutputTooSmall);
-        }
-        if seq_end > block_limit || offset == 0 || offset > match_start_pos || offset > max_offset {
-            return Err(Error::Malformed);
-        }
-
-        if lit_len > 0 {
-            dst[out_pos..match_start_pos].copy_from_slice(&lits[lit_pos..lit_end]);
-            lit_pos = lit_end;
-            out_pos = match_start_pos;
-        }
-        crate::lz4::copy_match_general(dst, out_pos, offset, match_len);
-        out_pos = seq_end;
-
-        seq_idx += 1;
+        (out_pos, lit_pos) = execute_sequence_exact(dst, out_pos, lits, lit_pos, seq, limits)?;
     }
-
     if !br.is_exact_end() {
         return Err(Error::Malformed);
     }
 
-    let rem_lits = lits_len - lit_pos;
-    if rem_lits > 0 {
-        let final_pos = out_pos.checked_add(rem_lits).ok_or(Error::Malformed)?;
-        if final_pos > dst.len() {
-            return Err(Error::OutputTooSmall);
-        }
-        if final_pos > block_limit {
-            return Err(Error::Malformed);
-        }
-        dst[out_pos..final_pos].copy_from_slice(&lits[lit_pos..lits_len]);
-        out_pos = final_pos;
-    }
-
-    rep[0] = rep0;
-    rep[1] = rep1;
-    rep[2] = rep2;
-    Ok(out_pos)
-}
-
-/// Fused FSE sequence decode + execution fastloop.
-///
-/// Decodes each sequence directly from the backward `u64` bitstream and immediately
-/// writes literals + match bytes into `dst` (zero intermediate `Vec<Sequence>`).
-#[allow(clippy::too_many_arguments)]
-fn execute_sequences(
-    bitstream: &[u8],
-    num_seq: usize,
-    lits: &[u8],
-    lits_len: usize,
-    dst: &mut [u8],
-    mut out_pos: usize,
-    window_size: u64,
-    block_max_size: usize,
-    rep: &mut [usize; 3],
-    ll_table: &[SeqFseEntry; 1 << LL_MAX_LOG],
-    of_table: &[SeqFseEntry; 1 << OF_MAX_LOG],
-    ml_table: &[SeqFseEntry; 1 << ML_MAX_LOG],
-    ll_log: u8,
-    of_log: u8,
-    ml_log: u8,
-) -> Result<usize, Error> {
-    if num_seq == 0 {
-        let Some(out_slice) = dst.get_mut(out_pos..out_pos + lits_len) else {
-            return Err(Error::OutputTooSmall);
-        };
-        out_slice.copy_from_slice(&lits[..lits_len]);
-        return Ok(out_pos + lits_len);
-    }
-
-    let mut br_init = BackBitReader::new(bitstream)?;
-    let init_bits = (ll_log as isize) + (of_log as isize) + (ml_log as isize);
-    if br_init.bits_remaining() < init_bits {
-        return Err(Error::Malformed);
-    }
-    let mut ll_state = br_init.read_bits_unchecked(ll_log) as usize;
-    let mut of_state = br_init.read_bits_unchecked(of_log) as usize;
-    let mut ml_state = br_init.read_bits_unchecked(ml_log) as usize;
-
-    // Keep bitstream cursor in scalar registers so it never spills to the stack in the hot loop.
-    let mut br_ptr = br_init.ptr;
-    let mut br_container = br_init.container;
-    let mut br_bits = br_init.bits_consumed;
-
-    let mut rep0 = rep[0];
-    let mut rep1 = rep[1];
-    let mut rep2 = rep[2];
-    let mut lit_pos = 0usize;
-    let block_limit = out_pos.saturating_add(block_max_size).min(dst.len());
-    let dst_fast_limit = block_limit.saturating_sub(64);
-    let max_offset = window_size as usize;
-
-    let mut seq_idx = 0usize;
-    let last_seq = num_seq - 1;
-
-    while seq_idx < last_seq && br_ptr >= 8 && out_pos <= dst_fast_limit {
-        let ll_e = ll_table[ll_state & 511];
-        let of_e = of_table[of_state & 255];
-        let ml_e = ml_table[ml_state & 511];
-
-        // Branchless 8-byte backward reload in registers.
-        let bytes = (br_bits >> 3) as usize;
-        br_ptr -= bytes;
-        br_bits &= 7;
-        let chunk: [u8; 8] = bitstream[br_ptr..br_ptr + 8].try_into().unwrap();
-        br_container = u64::from_le_bytes(chunk);
-
-        let (offset_value, match_len, lit_len) = if (ml_e.nb_add_bits | ll_e.nb_add_bits) == 0 {
-            let mut c = br_container << br_bits;
-            let of_extra = take_bits(&mut c, of_e.nb_add_bits);
-
-            ll_state = ll_e.next_state as usize + take_bits(&mut c, ll_e.nb_bits) as usize;
-            ml_state = ml_e.next_state as usize + take_bits(&mut c, ml_e.nb_bits) as usize;
-            of_state = of_e.next_state as usize + peek_bits(c, of_e.nb_bits) as usize;
-
-            br_bits +=
-                u32::from(of_e.nb_add_bits) + u32::from(ll_e.nb_bits + ml_e.nb_bits + of_e.nb_bits);
-
-            (
-                of_e.base_value + of_extra,
-                ml_e.base_value as usize,
-                ll_e.base_value as usize,
-            )
+    // Trailing literals after the last sequence.
+    let rest = &lits[lit_pos..limits.lits_len];
+    let end = out_pos + rest.len();
+    if end > limits.block_limit {
+        return Err(if end > dst.len() {
+            Error::OutputTooSmall
         } else {
-            let add_bits = of_e.nb_add_bits + ml_e.nb_add_bits + ll_e.nb_add_bits;
-            if add_bits <= 31 {
-                let mut c = br_container << br_bits;
-                let of_extra = take_bits(&mut c, of_e.nb_add_bits);
-                let ml_extra = take_bits(&mut c, ml_e.nb_add_bits);
-                let ll_extra = take_bits(&mut c, ll_e.nb_add_bits);
-
-                ll_state = ll_e.next_state as usize + take_bits(&mut c, ll_e.nb_bits) as usize;
-                ml_state = ml_e.next_state as usize + take_bits(&mut c, ml_e.nb_bits) as usize;
-                of_state = of_e.next_state as usize + peek_bits(c, of_e.nb_bits) as usize;
-
-                br_bits +=
-                    u32::from(add_bits) + u32::from(ll_e.nb_bits + ml_e.nb_bits + of_e.nb_bits);
-
-                (
-                    of_e.base_value + of_extra,
-                    (ml_e.base_value + ml_extra) as usize,
-                    (ll_e.base_value + ll_extra) as usize,
-                )
-            } else {
-                let (ov, ml, ll, nll, nml, nof) = decode_rare_seq_bits(
-                    bitstream,
-                    &mut br_ptr,
-                    &mut br_container,
-                    &mut br_bits,
-                    ll_e,
-                    of_e,
-                    ml_e,
-                )?;
-                ll_state = nll;
-                ml_state = nml;
-                of_state = nof;
-                (ov, ml, ll)
-            }
-        };
-
-        // Resolve offset with branchless `lit_len == 0` adjustment and `rep2` update.
-        let offset = if offset_value > 3 {
-            let off = (offset_value - 3) as usize;
-            rep2 = rep1;
-            rep1 = rep0;
-            rep0 = off;
-            off
-        } else {
-            let idx = (offset_value as usize) - usize::from(lit_len != 0);
-            if idx == 0 {
-                rep0
-            } else {
-                let off = if idx == 1 {
-                    rep1
-                } else if idx == 2 {
-                    rep2
-                } else {
-                    if rep0 <= 1 {
-                        return Err(Error::Malformed);
-                    }
-                    rep0 - 1
-                };
-                rep2 = if idx == 1 { rep2 } else { rep1 };
-                rep1 = rep0;
-                rep0 = off;
-                off
-            }
-        };
-
-        let lit_end = lit_pos + lit_len;
-        let match_start_pos = out_pos + lit_len;
-        let seq_end = match_start_pos + match_len;
-        let max_lookback = match_start_pos.min(max_offset);
-
-        if lit_end > lits_len || seq_end > block_limit || offset.wrapping_sub(1) >= max_lookback {
-            return Err(if seq_end > dst.len() {
-                Error::OutputTooSmall
-            } else {
-                Error::Malformed
-            });
-        }
-
-        if seq_end <= dst_fast_limit {
-            if lit_len <= 16 && lit_pos + 16 <= lits.len() {
-                dst[out_pos..out_pos + 16].copy_from_slice(&lits[lit_pos..lit_pos + 16]);
-            } else if lit_len > 0 {
-                dst[out_pos..match_start_pos].copy_from_slice(&lits[lit_pos..lit_end]);
-            }
-            lit_pos = lit_end;
-            out_pos = match_start_pos;
-
-            if offset >= 16 {
-                let match_pos = out_pos - offset;
-                dst.copy_within(match_pos..match_pos + 16, out_pos);
-                if match_len > 16 {
-                    if offset >= 32 && match_len <= 32 {
-                        dst.copy_within(match_pos + 16..match_pos + 32, out_pos + 16);
-                    } else {
-                        copy_match_long_fallback(dst, out_pos + 16, offset, match_len - 16);
-                    }
-                }
-            } else if offset == 1 {
-                let p16 = [dst[out_pos - 1]; 16];
-                dst[out_pos..out_pos + 16].copy_from_slice(&p16);
-                if match_len > 16 {
-                    dst[out_pos + 16..out_pos + 32].copy_from_slice(&p16);
-                    if match_len > 32 {
-                        copy_small_offset_fallback(dst, out_pos + 32, 1, match_len - 32);
-                    }
-                }
-            } else {
-                copy_small_offset_fallback(dst, out_pos, offset, match_len);
-            }
-            out_pos = seq_end;
-        } else {
-            if lit_len > 0 {
-                dst[out_pos..match_start_pos].copy_from_slice(&lits[lit_pos..lit_end]);
-                lit_pos = lit_end;
-                out_pos = match_start_pos;
-            }
-            copy_match_exact_fallback(dst, out_pos, offset, match_len);
-            out_pos = seq_end;
-        }
-
-        seq_idx += 1;
+            Error::Malformed
+        });
     }
-
-    rep[0] = rep0;
-    rep[1] = rep1;
-    rep[2] = rep2;
-
-    execute_sequences_tail(
-        BackBitReader {
-            src: bitstream,
-            ptr: br_ptr,
-            container: br_container,
-            bits_consumed: br_bits,
-        },
-        seq_idx,
-        num_seq,
-        lits,
-        lits_len,
-        lit_pos,
-        dst,
-        out_pos,
-        block_limit,
-        max_offset,
-        rep,
-        ll_table,
-        of_table,
-        ml_table,
-        ll_state,
-        of_state,
-        ml_state,
-    )
+    dst[out_pos..end].copy_from_slice(rest);
+    *rep = reps;
+    Ok(end)
 }
 
 // ---------------------------------------------------------------------------

@@ -11,6 +11,7 @@ Not yet published to crates.io.
 - **Hostile-input bounds:** before allocating, checks the declared output size (default cap 128 MiB) and an upper-bound estimate of total working memory — output, one block of filter scratch, and sub-codec workspace such as the zstd window (default cap 256 MiB) — against `DecodeLimits`, and validates the whole block-offset/stream table. zstd frames may not declare a window larger than their stream needs.
 - **c-blosc version policy:** like c-blosc 1.x, non-empty buffers must carry format version 2 and compressed buffers sub-codec version 1; anything else is `Error::Unsupported`.
 - **Partial reads:** `Chunk` decodes individual blocks, and `Chunk::open_prefix` opens a chunk from a prefix of it, saying exactly how many bytes it needs (`PrefixOpen::NeedMore { min_len }`) when the prefix is too short.
+- **Standalone codecs:** `blosc_decode::zstd` (RFC 8878 frames, including concatenated and skippable frames) and `blosc_decode::zlib` (RFC 1950 streams) expose the in-crate decoders directly, with reusable allocation-free scratch workspaces, for formats such as Parquet, Zarr or TIFF that use these codecs without Blosc.
 - **Structured errors:** `Error`, `HeaderError` and `Unsupported` are `Copy`, allocation-free enums to match on; `lz4::Error` tells a malformed block from one that does not fit the output.
 
 ## Cargo features
@@ -66,6 +67,27 @@ fn main() -> Result<(), Error> {
     Ok(())
 }
 ```
+
+## Standalone zstd and zlib
+
+```rust
+use blosc_decode::zstd::{self, ZstdScratch};
+
+fn main() -> Result<(), zstd::Error> {
+    // A frame declaring a 5-byte content size: a raw block "hi", then an RLE block "!!!".
+    let frame = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 5, 0x10, 0, 0, b'h', b'i', 0x1B, 0, 0, b'!'];
+    const MAX_WINDOW: usize = 8 << 20; // reject frames that declare a larger window
+
+    let size = zstd::validate_frame_header(&frame, MAX_WINDOW)?.content_size().unwrap_or(0);
+    let mut out = vec![0u8; size as usize];
+    let mut scratch = ZstdScratch::new(); // reuse across frames: no allocations once warm
+    let n = zstd::decompress_into(&frame, &mut out, MAX_WINDOW, &mut scratch)?;
+    assert_eq!(&out[..n], b"hi!!!");
+    Ok(())
+}
+```
+
+`zstd::decompress_frames_into` accepts concatenated frames and skips skippable frames; `zlib::decompress_into` takes a `zlib::ZlibScratch` and `zlib::adler32` exposes the checksum. Both error types are `#[non_exhaustive]`, `Copy` and implement `core::error::Error`.
 
 ## What this is not
 

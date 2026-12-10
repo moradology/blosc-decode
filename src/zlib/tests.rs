@@ -328,7 +328,7 @@ fn rejects_malformed_and_edge_errors() {
     fdict[1] = 0xBB; // 0x78BB % 31 == 0, bit 5 (FDICT) = 1
     assert_eq!(
         decompress_into(&fdict, &mut out, &mut scratch),
-        Err(Error::Malformed)
+        Err(Error::UnsupportedDictionary)
     );
 
     // Bad Adler-32 checksum.
@@ -471,4 +471,25 @@ fn rejects_match_distance_outside_declared_cinfo_window() {
             Err(Error::Malformed)
         );
     }
+}
+
+#[test]
+fn public_error_and_scratch_traits() {
+    for e in [
+        Error::OutputTooSmall,
+        Error::Malformed,
+        Error::UnsupportedDictionary,
+        Error::BadChecksum,
+    ] {
+        let as_error: &dyn core::error::Error = &e;
+        assert!(as_error.to_string().contains("zlib"));
+    }
+    let scratch = ZlibScratch::default();
+    assert!(format!("{scratch:?}").starts_with("ZlibScratch"));
+    let mut cloned = scratch.clone();
+    let mut stream = vec![0x78, 0x01, 0x01, 0x03, 0x00, 0xFC, 0xFF, b'a', b'b', b'c'];
+    stream.extend_from_slice(&adler32(b"abc").to_be_bytes());
+    let mut out = [0u8; 3];
+    assert_eq!(decompress_into(&stream, &mut out, &mut cloned), Ok(3));
+    assert_eq!(&out, b"abc");
 }
