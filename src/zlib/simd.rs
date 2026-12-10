@@ -1,4 +1,4 @@
-//! Opt-in runtime-dispatched AVX2 Adler-32 for the `zlib` decoder (`feature = "simd"`).
+//! Opt-in runtime-dispatched AVX2 Adler-32 and AVX2+BMI2 DEFLATE fastloop (`feature = "simd"`).
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
@@ -274,7 +274,7 @@ pub(super) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
             // Fast literal path: up to 4 root-table entries (up to 8 bytes with double-literals).
             // Starts with `(bits & 63) >= 56`; after 4 entries (`<= 44` bits), `(bits & 63) >= 12 >= 11`.
             if (entry as i32) < 0 {
-                // SAFETY: `out_ptr < out_fast_limit` guarantees >= 338 writable bytes.
+                // SAFETY: `out_ptr < out_fast_limit` guarantees >= 354 writable bytes.
                 unsafe {
                     if HAS_DOUBLE {
                         core::ptr::write_unaligned(
@@ -293,7 +293,7 @@ pub(super) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
                 entry = unsafe { *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK) };
 
                 if (entry as i32) < 0 {
-                    // SAFETY: At most 2 bytes written so far; >= 336 writable bytes remain.
+                    // SAFETY: At most 2 bytes written so far; >= 352 writable bytes remain.
                     unsafe {
                         if HAS_DOUBLE {
                             core::ptr::write_unaligned(
@@ -312,7 +312,7 @@ pub(super) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
                     entry = unsafe { *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK) };
 
                     if (entry as i32) < 0 {
-                        // SAFETY: At most 4 bytes written so far; >= 334 writable bytes remain.
+                        // SAFETY: At most 4 bytes written so far; >= 350 writable bytes remain.
                         unsafe {
                             if HAS_DOUBLE {
                                 core::ptr::write_unaligned(
@@ -331,7 +331,7 @@ pub(super) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
                         entry = unsafe { *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK) };
 
                         if (entry as i32) < 0 {
-                            // SAFETY: At most 6 bytes written so far; >= 332 writable bytes remain.
+                            // SAFETY: At most 6 bytes written so far; >= 348 writable bytes remain.
                             unsafe {
                                 if HAS_DOUBLE {
                                     core::ptr::write_unaligned(
@@ -454,7 +454,7 @@ pub(super) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
             // SAFETY: `in_ptr <= in_fast_limit + 21`, >= 11 bytes remain.
             unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
 
-            // AVX2 64-byte wild match copy (`out_ptr` has >= 330 bytes slack; `length <= 258`).
+            // AVX2 64-byte wild match copy (`out_ptr` has >= 346 bytes slack; `length <= 258`).
             // SAFETY: `1 <= dist <= written`, so `match_ptr >= out_base`.
             let match_ptr = unsafe { out_ptr.sub(dist) };
             // SAFETY: `out_ptr + length + 32 <= dst.len()`.

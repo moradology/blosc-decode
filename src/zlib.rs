@@ -3,7 +3,7 @@
 //! Designed around a reusable [`ZlibScratch`] workspace (`~14 KiB`, fits in L1d) and a
 //! `libdeflate`-style packed `u32` Huffman decode table with branchless 64-bit bitbuffer refill.
 //! Default builds are 100% `#![forbid(unsafe_code)]`; enabling `--features simd` on `x86_64`
-//! adds runtime-dispatched AVX2 Adler-32.
+//! adds runtime-dispatched AVX2 Adler-32 and an AVX2+BMI2 DEFLATE fastloop.
 
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod simd;
@@ -154,41 +154,43 @@ pub(crate) fn adler32(data: &[u8]) -> u32 {
     adler32_scalar(data)
 }
 
-/// Safe scalar RFC 1950 Adler-32 with SSE2-friendly 16-byte chunked sums.
+/// Safe scalar RFC 1950 Adler-32 with multiplier-free 8-lane `u16`/`u32` chunked accumulators.
+///
+/// Each 2048-byte chunk (`256` blocks of `8` bytes) keeps `v_s1: [u16; 8]` within `u16::MAX`
+/// (`256 * 255 = 65280 <= 65535`, fitting in one 128-bit XMM register) and accumulates
+/// `v_s2: [u32; 8]` with zero multiplications in the inner loop.
 fn adler32_scalar(data: &[u8]) -> u32 {
     const MOD_ADLER: u32 = 65521;
-    const NMAX: usize = 5552;
-    const W_HI: [u16; 8] = [16, 15, 14, 13, 12, 11, 10, 9];
-    const W_LO: [u16; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
+    const BLOCKS_PER_CHUNK: usize = 256;
+    const CHUNK_BYTES: usize = BLOCKS_PER_CHUNK * 8; // 2048
 
     let mut s1: u32 = 1;
     let mut s2: u32 = 0;
 
-    for chunk in data.chunks(NMAX) {
-        let (blocks, rem) = chunk.as_chunks::<16>();
-        let mut s1_acc: u32 = 0;
-        let mut s2_w: u32 = 0;
-
-        // Process up to 8 blocks (128 bytes) per u16 batch: max weighted lane <= 8 * 255 * 24 = 48960 <= u16::MAX.
-        for batch in blocks.chunks(8) {
-            let mut vw = [0u16; 8];
-            for b in batch {
-                s1_acc += s1;
-                let mut bs: u16 = 0;
+    for chunk in data.chunks(CHUNK_BYTES) {
+        let (blocks, rem) = chunk.as_chunks::<8>();
+        if !blocks.is_empty() {
+            let mut v_s1 = [0u16; 8];
+            let mut v_s2 = [0u32; 8];
+            for b in blocks {
                 for i in 0..8 {
-                    let a = b[i] as u16;
-                    let c = b[i + 8] as u16;
-                    bs += a + c;
-                    vw[i] += a * W_HI[i] + c * W_LO[i];
+                    v_s2[i] += v_s1[i] as u32;
+                    v_s1[i] += b[i] as u16;
                 }
-                s1 += bs as u32;
             }
-            for &w in &vw {
-                s2_w += w as u32;
+            let n_bytes = (blocks.len() as u32) * 8;
+            let mut sum_s1: u32 = 0;
+            let mut sum_s2_blk: u32 = 0;
+            let mut sum_s2_in: u32 = 0;
+            for i in 0..8 {
+                let lane_s1 = v_s1[i] as u32;
+                sum_s1 += lane_s1;
+                sum_s2_blk += v_s2[i];
+                sum_s2_in += lane_s1 * (8 - i as u32);
             }
+            s2 += s1 * n_bytes + (sum_s2_blk << 3) + sum_s2_in;
+            s1 += sum_s1;
         }
-        s2 += (s1_acc << 4) + s2_w;
-
         for &b in rem {
             s1 += b as u32;
             s2 += s1;
@@ -424,7 +426,37 @@ where
         return Ok(());
     }
 
-    // Populate subtables for lengths `(table_bits + 1)..=max_len`.
+    build_huffman_subtables(
+        &count,
+        &sorted,
+        sym_idx,
+        code,
+        table_bits,
+        max_len,
+        table,
+        make_entry,
+        make_subtable_ptr,
+    )
+}
+
+/// Shared subtable builder for lengths `(table_bits + 1)..=max_len`.
+#[allow(clippy::too_many_arguments)]
+fn build_huffman_subtables<F, G>(
+    count: &[u16; 16],
+    sorted: &[u16; 288],
+    mut sym_idx: usize,
+    mut code: u32,
+    table_bits: usize,
+    max_len: usize,
+    table: &mut [u32],
+    make_entry: F,
+    make_subtable_ptr: G,
+) -> Result<(), Error>
+where
+    F: Fn(u16, u32) -> u32,
+    G: Fn(usize, usize) -> u32,
+{
+    let root_size = 1usize << table_bits;
     let mut cur_prefix: u32 = u32::MAX;
     let mut subtable_next = root_size;
     let mut cur_subtable_base = root_size;
@@ -668,67 +700,23 @@ fn build_litlen_table(lens: &[u8], table: &mut [u32; LITLEN_TABLE_SIZE]) -> Resu
         return Ok(do_double);
     }
 
-    // Populate subtables for lengths `(LITLEN_TABLEBITS + 1)..=max_len`.
-    let mut cur_prefix: u32 = u32::MAX;
-    let mut subtable_next = ROOT_SIZE;
-    let mut cur_subtable_base = ROOT_SIZE;
-    let mut cur_subtable_size = 0usize;
-
-    for len in (LITLEN_TABLEBITS + 1)..=max_len {
-        let c = count[len] as usize;
-        if c > 0 {
-            let suffix_len = len - LITLEN_TABLEBITS;
-            let suffix_mask = (1u32 << suffix_len) - 1;
-            let suffix_shift = 16 - suffix_len;
-            let step = 1usize << suffix_len;
-
-            for rem_idx in 0..c {
-                let sym = sorted[sym_idx];
-                sym_idx += 1;
-                let prefix = code >> suffix_len;
-
-                if prefix != cur_prefix {
-                    cur_prefix = prefix;
-                    let rem_at_len = c - rem_idx;
-                    let mut sb = suffix_len;
-                    let mut avail = (1i32 << sb) - (rem_at_len as i32);
-                    while avail > 0 {
-                        sb += 1;
-                        if LITLEN_TABLEBITS + sb > max_len {
-                            break;
-                        }
-                        avail = (avail << 1) - (count[LITLEN_TABLEBITS + sb] as i32);
-                    }
-                    let sub_size = 1usize << sb;
-                    if subtable_next + sub_size > table.len() {
-                        return Err(Error::Malformed);
-                    }
-                    cur_subtable_base = subtable_next;
-                    cur_subtable_size = sub_size;
-                    subtable_next += sub_size;
-
-                    let rev_prefix =
-                        ((prefix as u16).reverse_bits() >> (16 - LITLEN_TABLEBITS)) as usize;
-                    table[rev_prefix] = HUFFDEC_EXCEPTIONAL
-                        | HUFFDEC_SUBTABLE_POINTER
-                        | ((cur_subtable_base as u32) << 16)
-                        | ((sb as u32) << 8)
-                        | (LITLEN_TABLEBITS as u32);
-                }
-
-                let entry = make_litlen_entry(sym, suffix_len as u32);
-                let rev_suffix =
-                    (((code & suffix_mask) as u16).reverse_bits() >> suffix_shift) as usize;
-                let mut pos = rev_suffix;
-                while pos < cur_subtable_size {
-                    table[cur_subtable_base + pos] = entry;
-                    pos += step;
-                }
-                code += 1;
-            }
-        }
-        code <<= 1;
-    }
+    build_huffman_subtables(
+        &count,
+        &sorted,
+        sym_idx,
+        code,
+        LITLEN_TABLEBITS,
+        max_len,
+        table,
+        make_litlen_entry,
+        |sub_start, sub_bits| {
+            HUFFDEC_EXCEPTIONAL
+                | HUFFDEC_SUBTABLE_POINTER
+                | ((sub_start as u32) << 16)
+                | ((sub_bits as u32) << 8)
+                | (LITLEN_TABLEBITS as u32)
+        },
+    )?;
 
     Ok(do_double)
 }
@@ -1094,7 +1082,6 @@ fn decode_huffman_block(
 
     let mut hit_eob = false;
 
-    let _ = has_double;
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     let mut ran_simd = false;
     #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
@@ -1135,147 +1122,31 @@ fn decode_huffman_block(
         ran_simd = true;
     }
 
-    // --- Safe fastloop with preloaded `entry`, double-literal packing, and 1-refill lit->match ---
+    // --- Safe fastloop (monomorphized on `has_double` so high-entropy blocks emit 1B stores) ---
     if !ran_simd && src.len() > FASTLOOP_IN_MARGIN && dst.len() > FASTLOOP_OUT_MARGIN {
-        let in_fast_limit = src.len() - FASTLOOP_IN_MARGIN;
-        let out_fast_limit = dst.len() - FASTLOOP_OUT_MARGIN;
-
-        if in_pos < in_fast_limit && out_pos < out_fast_limit {
-            refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
-            let mut entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
-
-            while in_pos < in_fast_limit && out_pos < out_fast_limit {
-                // Fast literal path: up to 4 root-table literal lookups (up to 8 bytes with double-literals)
-                // per refill (`<= 44` bits consumed from `>= 56` bits).
-                if (entry as i32) < 0 {
-                    let b0 = ((entry >> 8) as u16).to_le_bytes();
-                    let n0 = ((entry >> 24) & 3) as usize;
-                    bitbuf = bitbuf.wrapping_shr(entry);
-                    bits -= entry & 0xFF;
-                    entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
-                    dst[out_pos..out_pos + 2].copy_from_slice(&b0);
-                    out_pos += n0;
-
-                    if (entry as i32) < 0 {
-                        let b1 = ((entry >> 8) as u16).to_le_bytes();
-                        let n1 = ((entry >> 24) & 3) as usize;
-                        bitbuf = bitbuf.wrapping_shr(entry);
-                        bits -= entry & 0xFF;
-                        entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
-                        dst[out_pos..out_pos + 2].copy_from_slice(&b1);
-                        out_pos += n1;
-
-                        if (entry as i32) < 0 {
-                            let b2 = ((entry >> 8) as u16).to_le_bytes();
-                            let n2 = ((entry >> 24) & 3) as usize;
-                            bitbuf = bitbuf.wrapping_shr(entry);
-                            bits -= entry & 0xFF;
-                            entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
-                            dst[out_pos..out_pos + 2].copy_from_slice(&b2);
-                            out_pos += n2;
-
-                            if (entry as i32) < 0 {
-                                let b3 = ((entry >> 8) as u16).to_le_bytes();
-                                let n3 = ((entry >> 24) & 3) as usize;
-                                bitbuf = bitbuf.wrapping_shr(entry);
-                                bits -= entry & 0xFF;
-                                entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
-                                dst[out_pos..out_pos + 2].copy_from_slice(&b3);
-                                out_pos += n3;
-                                refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
-                                continue;
-                            }
-                        }
-                        // Decoded 2 or 3 literal entries (`<= 33` bits): refill before match.
-                        refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
-                    }
-                }
-
-                // Handle exceptional entries (subtable pointer, EOB, or invalid symbol).
-                if (entry & HUFFDEC_EXCEPTIONAL) != 0 {
-                    if (entry & HUFFDEC_SUBTABLE_POINTER) != 0 {
-                        if bits < 48 {
-                            refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
-                        }
-                        bitbuf >>= LITLEN_TABLEBITS;
-                        bits -= LITLEN_TABLEBITS as u32;
-                        let sub_start = ((entry >> 16) & 0x1FFF) as usize;
-                        let sub_mask = (1usize << ((entry >> 8) & 0xF)) - 1;
-                        entry = litlen_table[sub_start + ((bitbuf as usize) & sub_mask)];
-
-                        if (entry as i32) < 0 {
-                            let lit = (entry >> 8) as u8;
-                            bitbuf = bitbuf.wrapping_shr(entry);
-                            bits -= entry & 0xFF;
-                            dst[out_pos] = lit;
-                            out_pos += 1;
-                            refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
-                            entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
-                            continue;
-                        }
-                        if (entry & HUFFDEC_EXCEPTIONAL) != 0 {
-                            let cw_len = entry & 0xFF;
-                            if cw_len == 0 {
-                                return Err(Error::Malformed);
-                            }
-                            bitbuf = bitbuf.wrapping_shr(cw_len);
-                            bits -= cw_len;
-                            hit_eob = true;
-                            break;
-                        }
-                    } else {
-                        let cw_len = entry & 0xFF;
-                        if cw_len == 0 {
-                            return Err(Error::Malformed);
-                        }
-                        bitbuf = bitbuf.wrapping_shr(cw_len);
-                        bits -= cw_len;
-                        hit_eob = true;
-                        break;
-                    }
-                }
-
-                // Advance `bitbuf` past length+extra first so `offset_table` load overlaps length decode.
-                let saved_len = bitbuf;
-                bitbuf = bitbuf.wrapping_shr(entry);
-                bits -= entry & 0xFF;
-
-                let mut oentry = offset_table[(bitbuf as usize) & OFFSET_TABLEMASK];
-                let length = (((entry >> 16) & 0x1FF) as usize)
-                    + ((saved_len.wrapping_shr(entry >> 25) as usize)
-                        & (((entry >> 8) & 0x1F) as usize));
-
-                if (oentry as i32) < 0 {
-                    bitbuf >>= OFFSET_TABLEBITS;
-                    bits -= OFFSET_TABLEBITS as u32;
-                    let sub_start = ((oentry >> 16) & 0x7FFF) as usize;
-                    let sub_mask = (1usize << ((oentry >> 8) & 0xF)) - 1;
-                    oentry = offset_table[sub_start + ((bitbuf as usize) & sub_mask)];
-                }
-
-                let saved_dist = bitbuf;
-                bitbuf = bitbuf.wrapping_shr(oentry);
-                bits -= oentry & 0xFF;
-                let extra_bits = (oentry >> 12) & 0xF;
-                let dist = ((oentry >> 16) as usize)
-                    + ((saved_dist.wrapping_shr((oentry >> 8) & 0xF) as usize)
-                        & ((1usize << extra_bits) - 1));
-
-                if dist.wrapping_sub(1) >= out_pos {
-                    return Err(Error::Malformed);
-                }
-
-                // Preload next `litlen_table` entry before refilling so load overlaps refill + copy!
-                if bits < LITLEN_TABLEBITS as u32 {
-                    refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
-                }
-                entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
-                refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
-
-                copy_match_deflate_fast(dst, out_pos, dist, length);
-                out_pos += length;
-            }
-        }
+        hit_eob = if has_double {
+            decode_huffman_fastloop_safe::<true>(
+                src,
+                &mut in_pos,
+                &mut bitbuf,
+                &mut bits,
+                dst,
+                &mut out_pos,
+                litlen_table,
+                offset_table,
+            )?
+        } else {
+            decode_huffman_fastloop_safe::<false>(
+                src,
+                &mut in_pos,
+                &mut bitbuf,
+                &mut bits,
+                dst,
+                &mut out_pos,
+                litlen_table,
+                offset_table,
+            )?
+        };
     }
 
     // Clear any over-read bits sitting above `bits` in `bitbuf` before entering slow loop or exiting.
@@ -1301,6 +1172,210 @@ fn decode_huffman_block(
     *bits_io = bits;
     *out_pos_io = out_pos;
     Ok(())
+}
+
+/// Safe-Rust DEFLATE Huffman fastloop, monomorphized on `HAS_DOUBLE` so high-entropy / fixed
+/// blocks emit single-byte literal stores with constant `+1` increments.
+#[allow(clippy::too_many_arguments)]
+fn decode_huffman_fastloop_safe<const HAS_DOUBLE: bool>(
+    src: &[u8],
+    in_pos_io: &mut usize,
+    bitbuf_io: &mut u64,
+    bits_io: &mut u32,
+    dst: &mut [u8],
+    out_pos_io: &mut usize,
+    litlen_table: &[u32; LITLEN_TABLE_SIZE],
+    offset_table: &[u32; OFFSET_TABLE_SIZE],
+) -> Result<bool, Error> {
+    const FASTLOOP_IN_MARGIN: usize = 32;
+    const FASTLOOP_OUT_MARGIN: usize = 258 + 64 + 32;
+
+    let mut in_pos = *in_pos_io;
+    let mut bitbuf = *bitbuf_io;
+    let mut bits = *bits_io;
+    let mut out_pos = *out_pos_io;
+
+    let in_fast_limit = src.len() - FASTLOOP_IN_MARGIN;
+    let out_fast_limit = dst.len() - FASTLOOP_OUT_MARGIN;
+    let mut hit_eob = false;
+
+    if in_pos < in_fast_limit && out_pos < out_fast_limit {
+        refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
+        let mut entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+
+        while in_pos < in_fast_limit && out_pos < out_fast_limit {
+            // Fast literal path: up to 4 root-table literal lookups (up to 8 bytes with double-literals)
+            // per refill (`<= 44` bits consumed from `>= 56` bits).
+            if (entry as i32) < 0 {
+                if HAS_DOUBLE {
+                    let b0 = ((entry >> 8) as u16).to_le_bytes();
+                    let n0 = ((entry >> 24) & 3) as usize;
+                    bitbuf = bitbuf.wrapping_shr(entry);
+                    bits -= entry & 0xFF;
+                    entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+                    dst[out_pos..out_pos + 2].copy_from_slice(&b0);
+                    out_pos += n0;
+                } else {
+                    let lit0 = (entry >> 8) as u8;
+                    bitbuf = bitbuf.wrapping_shr(entry);
+                    bits -= entry & 0xFF;
+                    entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+                    dst[out_pos] = lit0;
+                    out_pos += 1;
+                }
+
+                if (entry as i32) < 0 {
+                    if HAS_DOUBLE {
+                        let b1 = ((entry >> 8) as u16).to_le_bytes();
+                        let n1 = ((entry >> 24) & 3) as usize;
+                        bitbuf = bitbuf.wrapping_shr(entry);
+                        bits -= entry & 0xFF;
+                        entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+                        dst[out_pos..out_pos + 2].copy_from_slice(&b1);
+                        out_pos += n1;
+                    } else {
+                        let lit1 = (entry >> 8) as u8;
+                        bitbuf = bitbuf.wrapping_shr(entry);
+                        bits -= entry & 0xFF;
+                        entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+                        dst[out_pos] = lit1;
+                        out_pos += 1;
+                    }
+
+                    if (entry as i32) < 0 {
+                        if HAS_DOUBLE {
+                            let b2 = ((entry >> 8) as u16).to_le_bytes();
+                            let n2 = ((entry >> 24) & 3) as usize;
+                            bitbuf = bitbuf.wrapping_shr(entry);
+                            bits -= entry & 0xFF;
+                            entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+                            dst[out_pos..out_pos + 2].copy_from_slice(&b2);
+                            out_pos += n2;
+                        } else {
+                            let lit2 = (entry >> 8) as u8;
+                            bitbuf = bitbuf.wrapping_shr(entry);
+                            bits -= entry & 0xFF;
+                            entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+                            dst[out_pos] = lit2;
+                            out_pos += 1;
+                        }
+
+                        if (entry as i32) < 0 {
+                            if HAS_DOUBLE {
+                                let b3 = ((entry >> 8) as u16).to_le_bytes();
+                                let n3 = ((entry >> 24) & 3) as usize;
+                                bitbuf = bitbuf.wrapping_shr(entry);
+                                bits -= entry & 0xFF;
+                                entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+                                dst[out_pos..out_pos + 2].copy_from_slice(&b3);
+                                out_pos += n3;
+                            } else {
+                                let lit3 = (entry >> 8) as u8;
+                                bitbuf = bitbuf.wrapping_shr(entry);
+                                bits -= entry & 0xFF;
+                                entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+                                dst[out_pos] = lit3;
+                                out_pos += 1;
+                            }
+                            refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
+                            continue;
+                        }
+                    }
+                    // Decoded 2 or 3 literal entries (`<= 33` bits): refill before match.
+                    refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
+                }
+            }
+
+            // Handle exceptional entries (subtable pointer, EOB, or invalid symbol).
+            if (entry & HUFFDEC_EXCEPTIONAL) != 0 {
+                if (entry & HUFFDEC_SUBTABLE_POINTER) != 0 {
+                    if bits < 48 {
+                        refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
+                    }
+                    bitbuf >>= LITLEN_TABLEBITS;
+                    bits -= LITLEN_TABLEBITS as u32;
+                    let sub_start = ((entry >> 16) & 0x1FFF) as usize;
+                    let sub_mask = EXTRA_MASK[((entry >> 8) & 0xF) as usize];
+                    entry = litlen_table[sub_start + ((bitbuf as usize) & sub_mask)];
+
+                    if (entry as i32) < 0 {
+                        let lit = (entry >> 8) as u8;
+                        bitbuf = bitbuf.wrapping_shr(entry);
+                        bits -= entry & 0xFF;
+                        dst[out_pos] = lit;
+                        out_pos += 1;
+                        refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
+                        entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+                        continue;
+                    }
+                    if (entry & HUFFDEC_EXCEPTIONAL) != 0 {
+                        let cw_len = entry & 0xFF;
+                        if cw_len == 0 {
+                            return Err(Error::Malformed);
+                        }
+                        bitbuf = bitbuf.wrapping_shr(cw_len);
+                        bits -= cw_len;
+                        hit_eob = true;
+                        break;
+                    }
+                } else {
+                    let cw_len = entry & 0xFF;
+                    if cw_len == 0 {
+                        return Err(Error::Malformed);
+                    }
+                    bitbuf = bitbuf.wrapping_shr(cw_len);
+                    bits -= cw_len;
+                    hit_eob = true;
+                    break;
+                }
+            }
+
+            // Advance `bitbuf` past length+extra first so `offset_table` load overlaps length decode.
+            let saved_len = bitbuf;
+            bitbuf = bitbuf.wrapping_shr(entry);
+            bits -= entry & 0xFF;
+
+            let mut oentry = offset_table[(bitbuf as usize) & OFFSET_TABLEMASK];
+            let length = (((entry >> 16) & 0x1FF) as usize)
+                + ((saved_len.wrapping_shr(entry >> 25) as usize)
+                    & (((entry >> 8) & 0x1F) as usize));
+
+            if (oentry as i32) < 0 {
+                bitbuf >>= OFFSET_TABLEBITS;
+                bits -= OFFSET_TABLEBITS as u32;
+                let sub_start = ((oentry >> 16) & 0x7FFF) as usize;
+                let sub_mask = EXTRA_MASK[((oentry >> 8) & 0xF) as usize];
+                oentry = offset_table[sub_start + ((bitbuf as usize) & sub_mask)];
+            }
+
+            let saved_dist = bitbuf;
+            bitbuf = bitbuf.wrapping_shr(oentry);
+            bits -= oentry & 0xFF;
+            let dist = ((oentry >> 16) as usize)
+                + ((saved_dist.wrapping_shr((oentry >> 8) & 0xF) as usize)
+                    & EXTRA_MASK[((oentry >> 12) & 0xF) as usize]);
+
+            if dist.wrapping_sub(1) >= out_pos {
+                return Err(Error::Malformed);
+            }
+
+            // Preload next `litlen_table` entry before refilling so load overlaps refill + copy.
+            if bits < LITLEN_TABLEBITS as u32 {
+                refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
+            }
+            entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+            refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
+
+            copy_match_deflate_fast(dst, out_pos, dist, length);
+            out_pos += length;
+        }
+    }
+
+    *in_pos_io = in_pos;
+    *bitbuf_io = bitbuf;
+    *bits_io = bits;
+    *out_pos_io = out_pos;
+    Ok(hit_eob)
 }
 
 /// Exact byte-by-byte tail/fallback Huffman decoder for the final bytes of a block or tiny inputs.
