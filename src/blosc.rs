@@ -420,6 +420,255 @@ impl Header {
         }
     }
 
+    /// Byte range of the decoded output that block `j` produces, or `None` if
+    /// `j >= nblocks()`. The last block may be shorter than [`Self::blocksize`].
+    #[inline]
+    pub const fn block_range(&self, j: usize) -> Option<Range<usize>> {
+        if j >= self.nblocks() {
+            return None;
+        }
+        let start = j * self.blocksize;
+        let rem = self.nbytes - start;
+        let len = if rem < self.blocksize {
+            rem
+        } else {
+            self.blocksize
+        };
+        Some(start..start + len)
+    }
+
+    /// Maximum decoded length of any block (`min(blocksize, nbytes)`, 0 when empty).
+    ///
+    /// Use this, not [`Self::blocksize`], to size per-block output buffers: a crafted header may
+    /// declare `blocksize >> nbytes`.
+    #[inline]
+    pub const fn max_block_len(&self) -> usize {
+        if self.blocksize < self.nbytes {
+            self.blocksize
+        } else {
+            self.nbytes
+        }
+    }
+
+    /// Byte range within the chunk holding the block-offset table (`16..16 + 4 * nblocks`) for
+    /// [`Encoding::Compressed`] chunks, or `None` for [`Encoding::Empty`] and
+    /// [`Encoding::Stored`] chunks.
+    #[inline]
+    pub const fn block_table_range(&self) -> Option<Range<usize>> {
+        match self.encoding {
+            Encoding::Compressed { .. } => {
+                // `Header::parse` validated that `16 + 4 * nblocks <= cbytes`.
+                Some(Self::LEN..Self::LEN + 4 * self.nblocks())
+            }
+            Encoding::Empty | Encoding::Stored => None,
+        }
+    }
+
+    /// Upper-bound estimate of the working memory needed to decode a single block via
+    /// [`Self::decode_block_slice_into`] (filter scratch + sub-codec workspace, excluding the
+    /// caller's output buffer).
+    ///
+    /// Bounded-memory streaming callers can compare `max_block_len() +
+    /// block_working_bytes_estimate()` against their staging budget before fetching blocks.
+    #[inline]
+    pub fn block_working_bytes_estimate(&self) -> usize {
+        block_extra_working_bytes(self)
+    }
+
+    /// Byte offset within the chunk where block `j`'s payload starts.
+    ///
+    /// For [`Encoding::Compressed`] chunks, `table` must be the block-offset table bytes from
+    /// [`Self::block_table_range`] (at least `4 * (j + 1)` bytes). For [`Encoding::Stored`]
+    /// chunks, `table` is ignored and `Header::LEN + j * blocksize` is returned.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BlockOutOfRange`] if `j >= nblocks()`, [`Error::OutOfPrefix`] if `table` does
+    /// not contain entry `j`, or [`Error::Corrupt`] if the offset lies outside the compressed
+    /// payload.
+    pub fn block_compressed_offset(&self, table: &[u8], j: usize) -> Result<usize, Error> {
+        let Some(range) = self.block_range(j) else {
+            return Err(Error::BlockOutOfRange {
+                index: j,
+                nblocks: self.nblocks(),
+            });
+        };
+        match self.encoding {
+            Encoding::Empty => Err(Error::BlockOutOfRange {
+                index: j,
+                nblocks: 0,
+            }),
+            Encoding::Stored => Ok(Self::LEN + range.start),
+            Encoding::Compressed { .. } => {
+                let off_pos = 4 * j;
+                let Some(&off_bytes) = table.get(off_pos..).and_then(|s| s.first_chunk::<4>())
+                else {
+                    return Err(Error::OutOfPrefix {
+                        block: j,
+                        available: table.len(),
+                    });
+                };
+                let bstart = i32::from_le_bytes(off_bytes);
+                let table_end = Self::LEN + 4 * self.nblocks();
+                if bstart < 0 || (bstart as usize) < table_end || (bstart as usize) > self.cbytes {
+                    return Err(Error::Corrupt {
+                        block: Some(j),
+                        reason: "block offset outside the compressed payload",
+                    });
+                }
+                Ok(bstart as usize)
+            }
+        }
+    }
+
+    /// Byte range within the chunk covering block `j`'s compressed (or stored) payload, suitable
+    /// for issuing an exact range read for block `j` without fetching earlier blocks.
+    ///
+    /// For [`Encoding::Compressed`] chunks, `table` must cover the full block-offset table
+    /// ([`Self::block_table_range`]); the end of block `j` is bounded by the smallest block
+    /// offset strictly greater than block `j`'s offset, or [`Self::cbytes`] if block `j` is the
+    /// last block in the payload. For [`Encoding::Stored`] chunks, `table` is ignored.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BlockOutOfRange`] if `j >= nblocks()`, [`Error::OutOfPrefix`] if `table` is
+    /// shorter than `4 * nblocks()`, or [`Error::Corrupt`] if any block offset lies outside the
+    /// compressed payload.
+    pub fn block_compressed_range(&self, table: &[u8], j: usize) -> Result<Range<usize>, Error> {
+        let Some(range) = self.block_range(j) else {
+            return Err(Error::BlockOutOfRange {
+                index: j,
+                nblocks: self.nblocks(),
+            });
+        };
+        match self.encoding {
+            Encoding::Empty => Err(Error::BlockOutOfRange {
+                index: j,
+                nblocks: 0,
+            }),
+            Encoding::Stored => Ok(Self::LEN + range.start..Self::LEN + range.end),
+            Encoding::Compressed { .. } => {
+                let nblocks = self.nblocks();
+                let needed = 4 * nblocks;
+                if table.len() < needed {
+                    return Err(Error::OutOfPrefix {
+                        block: j,
+                        available: table.len(),
+                    });
+                }
+                let start = self.block_compressed_offset(table, j)?;
+                let table_end = Self::LEN + needed;
+                let mut end = self.cbytes;
+                for k in 0..nblocks {
+                    if k == j {
+                        continue;
+                    }
+                    let pos = 4 * k;
+                    let raw = i32::from_le_bytes([
+                        table[pos],
+                        table[pos + 1],
+                        table[pos + 2],
+                        table[pos + 3],
+                    ]);
+                    if raw < 0 || (raw as usize) < table_end || (raw as usize) > self.cbytes {
+                        return Err(Error::Corrupt {
+                            block: Some(k),
+                            reason: "block offset outside the compressed payload",
+                        });
+                    }
+                    let off = raw as usize;
+                    if off > start && off < end {
+                        end = off;
+                    }
+                }
+                Ok(start..end)
+            }
+        }
+    }
+
+    /// Decode block `j` from a disjoint slice `block_bytes` starting at block `j`'s payload
+    /// offset (see [`Self::block_compressed_offset`] / [`Self::block_compressed_range`]), writing
+    /// the decoded block into `out[..decoded_len]` and returning
+    /// `(decoded_len, consumed_compressed_bytes)`.
+    ///
+    /// Unlike [`Chunk::decode_block_into`], callers do not need to retain bytes `0..bstart[j]` in
+    /// memory — enabling bounded-memory push streaming (discarding earlier blocks as they finish)
+    /// and partial-chunk range reads.
+    ///
+    /// If `block_bytes` is a partial prefix of block `j` that does not yet contain all of its
+    /// streams, this returns [`Error::OutOfPrefix`] so push-streaming callers can buffer more
+    /// input and retry.
+    ///
+    /// The contents of `out` are unspecified after an error.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BlockOutOfRange`] if `j >= nblocks()`, [`Error::OutputTooSmall`] if `out` is
+    /// shorter than the block's decoded length, [`Error::OutOfPrefix`] if `block_bytes` does not
+    /// contain the full block, [`Error::Corrupt`] for a bad stream envelope, and [`Error::Codec`]
+    /// for a stream that fails to decode.
+    pub fn decode_block_slice_into(
+        &self,
+        j: usize,
+        block_bytes: &[u8],
+        out: &mut [u8],
+        scratch: &mut Scratch,
+    ) -> Result<(usize, usize), Error> {
+        let Some(range) = self.block_range(j) else {
+            return Err(Error::BlockOutOfRange {
+                index: j,
+                nblocks: self.nblocks(),
+            });
+        };
+        let bsize = range.len();
+        let Some(out) = out.get_mut(..bsize) else {
+            return Err(Error::OutputTooSmall {
+                needed: bsize,
+                got: out.len(),
+            });
+        };
+        match self.encoding {
+            Encoding::Empty => Err(Error::BlockOutOfRange {
+                index: j,
+                nblocks: 0,
+            }),
+            Encoding::Stored => {
+                let stored = block_bytes.get(..bsize).ok_or(Error::OutOfPrefix {
+                    block: j,
+                    available: block_bytes.len(),
+                })?;
+                out.copy_from_slice(stored);
+                Ok((bsize, bsize))
+            }
+            Encoding::Compressed { compressor, filter } => {
+                let table_end = Self::LEN + 4 * self.nblocks();
+                let max_cbytes = self.cbytes.saturating_sub(table_end);
+                let is_split = is_split_block(self, bsize);
+                let typesize = self.typesize();
+                if is_split && !bsize.is_multiple_of(typesize) {
+                    return Err(Error::Corrupt {
+                        block: Some(j),
+                        reason: "split block is not a multiple of typesize",
+                    });
+                }
+                let nstreams = if is_split { typesize } else { 1 };
+                let streams = BlockStreams {
+                    src: block_bytes,
+                    cbytes: max_cbytes,
+                    block: j,
+                    pos: 0,
+                    remaining: nstreams,
+                    nstreams,
+                    stream_uncomp: bsize / nstreams,
+                };
+                let consumed = decode_compressed_block_streams(
+                    self, j, streams, out, scratch, compressor, filter,
+                )?;
+                Ok((bsize, consumed))
+            }
+        }
+    }
+
     /// End of the block-offset table (`16 + 4 * nblocks`), or `None` on overflow.
     fn table_end(&self) -> Option<usize> {
         self.nblocks()
@@ -808,13 +1057,7 @@ impl<'a> Chunk<'a> {
     /// `j >= nblocks()`. The last block may be shorter than [`Header::blocksize`].
     #[inline]
     pub fn block_range(&self, j: usize) -> Option<Range<usize>> {
-        if j >= self.nblocks {
-            return None;
-        }
-        // `j < nblocks = ceil(nbytes / blocksize)`, so `j * blocksize < nbytes`.
-        let start = j * self.header.blocksize;
-        let end = start + (self.header.nbytes - start).min(self.header.blocksize);
-        Some(start..end)
+        self.header.block_range(j)
     }
 
     /// Maximum decoded length of any block (`min(blocksize, nbytes)`, 0 when empty).
@@ -823,7 +1066,7 @@ impl<'a> Chunk<'a> {
     /// declare `blocksize >> nbytes`.
     #[inline]
     pub fn max_block_len(&self) -> usize {
-        self.header.blocksize.min(self.header.nbytes)
+        self.header.max_block_len()
     }
 
     /// Whether every byte [`Self::decode_block_into`] needs for block `j` is readable.
@@ -1017,189 +1260,112 @@ impl<'a> Chunk<'a> {
         compressor: Compressor,
         filter: Filter,
     ) -> Result<(), Error> {
-        let mut streams = self.parse_block_streams(j)?;
-        let bsize = out.len();
-        let typesize = self.header.typesize();
-        let BlockStreams {
-            nstreams,
-            stream_uncomp,
-            ..
-        } = streams;
+        let streams = self.parse_block_streams(j)?;
+        decode_compressed_block_streams(
+            &self.header,
+            j,
+            streams,
+            out,
+            scratch,
+            compressor,
+            filter,
+        )?;
+        Ok(())
+    }
+}
 
-        // A bitshuffle block whose element count is not a multiple of 8 was stored as-is.
-        let filter = match filter {
-            Filter::BitShuffle if !blosc_block_is_bitshuffled(bsize, typesize) => Filter::None,
-            f => f,
-        };
+/// Decode one compressed block from `streams` into `out` (exact block length), returning
+/// `streams.pos` after reading the block's streams.
+fn decode_compressed_block_streams(
+    header: &Header,
+    j: usize,
+    mut streams: BlockStreams<'_>,
+    out: &mut [u8],
+    scratch: &mut Scratch,
+    compressor: Compressor,
+    filter: Filter,
+) -> Result<usize, Error> {
+    let bsize = out.len();
+    let typesize = header.typesize();
+    let BlockStreams {
+        nstreams,
+        stream_uncomp,
+        ..
+    } = streams;
 
-        // Fast path: unsplit verbatim/zero filtered block — unshuffle/unbitshuffle directly from
-        // the borrowed input slice into `out`, skipping `block_scratch` entirely.
-        if filter != Filter::None && nstreams == 1 {
-            match streams.clone().next_stream()? {
-                StreamSlice::Verbatim(comp_slice) => {
-                    if filter == Filter::Shuffle {
-                        unshuffle_slice(comp_slice, out, typesize);
-                    } else {
-                        // `block_scratch` is otherwise unused on this path, so it doubles as the
-                        // bit-transpose buffer for non-standard element widths. Size it up front
-                        // so `unbitshuffle_slice` stays within the working-memory budget.
-                        let needed = unbitshuffle_scratch_len(comp_slice.len(), typesize);
-                        if needed > 0 {
-                            scratch.ensure_len(needed)?;
-                        }
-                        unbitshuffle_slice(
-                            comp_slice,
-                            out,
-                            typesize,
-                            &mut scratch.block_scratch[..needed],
-                        );
+    // A bitshuffle block whose element count is not a multiple of 8 was stored as-is.
+    let filter = match filter {
+        Filter::BitShuffle if !blosc_block_is_bitshuffled(bsize, typesize) => Filter::None,
+        f => f,
+    };
+
+    // Fast path: unsplit verbatim/zero filtered block — unshuffle/unbitshuffle directly from
+    // the borrowed input slice into `out`, skipping `block_scratch` entirely.
+    if filter != Filter::None && nstreams == 1 {
+        let mut probe = streams.clone();
+        match probe.next_stream()? {
+            StreamSlice::Verbatim(comp_slice) => {
+                if filter == Filter::Shuffle {
+                    unshuffle_slice(comp_slice, out, typesize);
+                } else {
+                    // `block_scratch` is otherwise unused on this path, so it doubles as the
+                    // bit-transpose buffer for non-standard element widths. Size it up front
+                    // so `unbitshuffle_slice` stays within the working-memory budget.
+                    let needed = unbitshuffle_scratch_len(comp_slice.len(), typesize);
+                    if needed > 0 {
+                        scratch.ensure_len(needed)?;
                     }
-                    return Ok(());
+                    unbitshuffle_slice(
+                        comp_slice,
+                        out,
+                        typesize,
+                        &mut scratch.block_scratch[..needed],
+                    );
                 }
-                StreamSlice::ZeroRun => {
-                    // Filtering all zeros produces all zeros.
-                    out.fill(0);
-                    return Ok(());
-                }
-                StreamSlice::Compressed(_) => {}
+                return Ok(probe.pos);
             }
-        }
-
-        // Fast path: split filtered block with standard element width (2, 4, 8, 16).
-        // Verbatim planes are read directly from `src` without copying into `block_scratch`,
-        // and an all-zero block fills `out` directly without touching `block_scratch`.
-        if nstreams > 1 && filter != Filter::None && matches!(typesize, 2 | 4 | 8 | 16) {
-            #[derive(Clone, Copy)]
-            enum PlaneSrc<'a> {
-                Zero,
-                Verbatim(&'a [u8]),
-                Scratch,
-            }
-            let mut plane_srcs = [PlaneSrc::Zero; BLOSC_MAX_SPLITS];
-            let mut any_non_zero = false;
-            let mut any_zero = false;
-            let mut scratch_ready = false;
-
-            for (k, slot) in plane_srcs[..nstreams].iter_mut().enumerate() {
-                match streams.next_stream()? {
-                    StreamSlice::ZeroRun => {
-                        *slot = PlaneSrc::Zero;
-                        any_zero = true;
-                    }
-                    StreamSlice::Verbatim(comp_slice) => {
-                        *slot = PlaneSrc::Verbatim(comp_slice);
-                        any_non_zero = true;
-                    }
-                    StreamSlice::Compressed(comp_slice) => {
-                        any_non_zero = true;
-                        if !scratch_ready {
-                            scratch.ensure_len(bsize)?;
-                            scratch_ready = true;
-                        }
-                        let start = k * stream_uncomp;
-                        let stream_dst = &mut scratch.block_scratch[start..start + stream_uncomp];
-                        if let Err(reason) = decompress_blosc_stream(
-                            compressor,
-                            comp_slice,
-                            stream_dst,
-                            &mut scratch.codecs,
-                        ) {
-                            return Err(Error::Codec {
-                                compressor,
-                                block: j,
-                                reason,
-                            });
-                        }
-                        *slot = PlaneSrc::Scratch;
-                    }
-                }
-            }
-
-            if !any_non_zero {
+            StreamSlice::ZeroRun => {
+                // Filtering all zeros produces all zeros.
                 out.fill(0);
-                return Ok(());
+                return Ok(probe.pos);
             }
-
-            if any_zero {
-                if !scratch_ready {
-                    scratch.ensure_len(bsize)?;
-                }
-                for (k, &src_kind) in plane_srcs[..nstreams].iter().enumerate() {
-                    if matches!(src_kind, PlaneSrc::Zero) {
-                        let start = k * stream_uncomp;
-                        scratch.block_scratch[start..start + stream_uncomp].fill(0);
-                    }
-                }
-            }
-
-            let scratch_buf = &scratch.block_scratch;
-            let plane = |k: usize| -> &[u8] {
-                match plane_srcs[k] {
-                    PlaneSrc::Verbatim(s) => s,
-                    PlaneSrc::Scratch | PlaneSrc::Zero => {
-                        let start = k * stream_uncomp;
-                        &scratch_buf[start..start + stream_uncomp]
-                    }
-                }
-            };
-
-            match filter {
-                Filter::Shuffle => match typesize {
-                    2 => unshuffle_planes_2(plane(0), plane(1), out),
-                    4 => unshuffle_planes_4(plane(0), plane(1), plane(2), plane(3), out),
-                    8 => unshuffle_planes_8(core::array::from_fn(plane), out),
-                    16 => unshuffle_planes_16(core::array::from_fn(plane), out),
-                    _ => unreachable!(),
-                },
-                Filter::BitShuffle => {
-                    let n_groups = stream_uncomp / 8;
-                    match typesize {
-                        2 => unbitshuffle_tiled_planes::<2>(
-                            core::array::from_fn(plane),
-                            out,
-                            n_groups,
-                        ),
-                        4 => unbitshuffle_tiled_planes::<4>(
-                            core::array::from_fn(plane),
-                            out,
-                            n_groups,
-                        ),
-                        8 => unbitshuffle_tiled_planes::<8>(
-                            core::array::from_fn(plane),
-                            out,
-                            n_groups,
-                        ),
-                        16 => unbitshuffle_tiled_planes::<16>(
-                            core::array::from_fn(plane),
-                            out,
-                            n_groups,
-                        ),
-                        _ => unreachable!(),
-                    }
-                }
-                Filter::None => unreachable!(),
-            }
-            return Ok(());
+            StreamSlice::Compressed(_) => {}
         }
+    }
 
-        // Decode into scratch whenever a filter follows or several streams could fail part-way.
-        let staged = filter != Filter::None || nstreams > 1;
-        if staged {
-            scratch.ensure_len(bsize)?;
+    // Fast path: split filtered block with standard element width (2, 4, 8, 16).
+    // Verbatim planes are read directly from `src` without copying into `block_scratch`,
+    // and an all-zero block fills `out` directly without touching `block_scratch`.
+    if nstreams > 1 && filter != Filter::None && matches!(typesize, 2 | 4 | 8 | 16) {
+        #[derive(Clone, Copy)]
+        enum PlaneSrc<'a> {
+            Zero,
+            Verbatim(&'a [u8]),
+            Scratch,
         }
-        let block_dst = if staged {
-            &mut scratch.block_scratch[..bsize]
-        } else {
-            &mut *out
-        };
+        let mut plane_srcs = [PlaneSrc::Zero; BLOSC_MAX_SPLITS];
+        let mut any_non_zero = false;
+        let mut any_zero = false;
+        let mut scratch_ready = false;
 
-        for stream_dst in block_dst.chunks_exact_mut(stream_uncomp) {
+        for (k, slot) in plane_srcs[..nstreams].iter_mut().enumerate() {
             match streams.next_stream()? {
-                // Zero-run optimization: stream is all zero bytes.
-                StreamSlice::ZeroRun => stream_dst.fill(0),
-                // Stored verbatim because compression did not shrink it.
-                StreamSlice::Verbatim(comp_slice) => stream_dst.copy_from_slice(comp_slice),
+                StreamSlice::ZeroRun => {
+                    *slot = PlaneSrc::Zero;
+                    any_zero = true;
+                }
+                StreamSlice::Verbatim(comp_slice) => {
+                    *slot = PlaneSrc::Verbatim(comp_slice);
+                    any_non_zero = true;
+                }
                 StreamSlice::Compressed(comp_slice) => {
+                    any_non_zero = true;
+                    if !scratch_ready {
+                        scratch.ensure_len(bsize)?;
+                        scratch_ready = true;
+                    }
+                    let start = k * stream_uncomp;
+                    let stream_dst = &mut scratch.block_scratch[start..start + stream_uncomp];
                     if let Err(reason) = decompress_blosc_stream(
                         compressor,
                         comp_slice,
@@ -1212,21 +1378,105 @@ impl<'a> Chunk<'a> {
                             reason,
                         });
                     }
+                    *slot = PlaneSrc::Scratch;
                 }
             }
         }
 
-        match filter {
-            Filter::None if staged => out.copy_from_slice(&scratch.block_scratch[..bsize]),
-            Filter::None => {}
-            Filter::Shuffle => unshuffle_slice(&scratch.block_scratch[..bsize], out, typesize),
-            // Reuses `block_scratch` as the transpose buffer: no second block-sized buffer.
-            Filter::BitShuffle => {
-                unbitshuffle_in_place_src(&mut scratch.block_scratch[..bsize], out, typesize);
+        if !any_non_zero {
+            out.fill(0);
+            return Ok(streams.pos);
+        }
+
+        if any_zero {
+            if !scratch_ready {
+                scratch.ensure_len(bsize)?;
+            }
+            for (k, &src_kind) in plane_srcs[..nstreams].iter().enumerate() {
+                if matches!(src_kind, PlaneSrc::Zero) {
+                    let start = k * stream_uncomp;
+                    scratch.block_scratch[start..start + stream_uncomp].fill(0);
+                }
             }
         }
-        Ok(())
+
+        let scratch_buf = &scratch.block_scratch;
+        let plane = |k: usize| -> &[u8] {
+            match plane_srcs[k] {
+                PlaneSrc::Verbatim(s) => s,
+                PlaneSrc::Scratch | PlaneSrc::Zero => {
+                    let start = k * stream_uncomp;
+                    &scratch_buf[start..start + stream_uncomp]
+                }
+            }
+        };
+
+        match filter {
+            Filter::Shuffle => match typesize {
+                2 => unshuffle_planes_2(plane(0), plane(1), out),
+                4 => unshuffle_planes_4(plane(0), plane(1), plane(2), plane(3), out),
+                8 => unshuffle_planes_8(core::array::from_fn(plane), out),
+                16 => unshuffle_planes_16(core::array::from_fn(plane), out),
+                _ => unreachable!(),
+            },
+            Filter::BitShuffle => {
+                let n_groups = stream_uncomp / 8;
+                match typesize {
+                    2 => unbitshuffle_tiled_planes::<2>(core::array::from_fn(plane), out, n_groups),
+                    4 => unbitshuffle_tiled_planes::<4>(core::array::from_fn(plane), out, n_groups),
+                    8 => unbitshuffle_tiled_planes::<8>(core::array::from_fn(plane), out, n_groups),
+                    16 => {
+                        unbitshuffle_tiled_planes::<16>(core::array::from_fn(plane), out, n_groups)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Filter::None => unreachable!(),
+        }
+        return Ok(streams.pos);
     }
+
+    // Decode into scratch whenever a filter follows or several streams could fail part-way.
+    let staged = filter != Filter::None || nstreams > 1;
+    if staged {
+        scratch.ensure_len(bsize)?;
+    }
+    let block_dst = if staged {
+        &mut scratch.block_scratch[..bsize]
+    } else {
+        &mut *out
+    };
+
+    for stream_dst in block_dst.chunks_exact_mut(stream_uncomp) {
+        match streams.next_stream()? {
+            // Zero-run optimization: stream is all zero bytes.
+            StreamSlice::ZeroRun => stream_dst.fill(0),
+            // Stored verbatim because compression did not shrink it.
+            StreamSlice::Verbatim(comp_slice) => stream_dst.copy_from_slice(comp_slice),
+            StreamSlice::Compressed(comp_slice) => {
+                if let Err(reason) =
+                    decompress_blosc_stream(compressor, comp_slice, stream_dst, &mut scratch.codecs)
+                {
+                    return Err(Error::Codec {
+                        compressor,
+                        block: j,
+                        reason,
+                    });
+                }
+            }
+        }
+    }
+
+    match filter {
+        Filter::None if staged => out.copy_from_slice(&scratch.block_scratch[..bsize]),
+        Filter::None => {}
+        Filter::Shuffle => unshuffle_slice(&scratch.block_scratch[..bsize], out, typesize),
+        // Reuses `block_scratch` as the transpose buffer: no second block-sized buffer.
+        Filter::BitShuffle => {
+            unbitshuffle_in_place_src(&mut scratch.block_scratch[..bsize], out, typesize);
+        }
+    }
+    Ok(streams.pos)
 }
 
 /// Whether a block of `bsize` bytes of a chunk with `header` was split into `typesize` streams.
@@ -1240,10 +1490,10 @@ fn is_split_block(header: &Header, bsize: usize) -> bool {
         && bsize == header.blocksize
 }
 
-/// See [`Chunk::working_bytes_estimate`].
-fn working_bytes_estimate(header: &Header) -> usize {
-    let block = header.blocksize.min(header.nbytes);
-    let extra = match header.encoding {
+/// Filter scratch + sub-codec workspace for a single block (excludes decoded output).
+fn block_extra_working_bytes(header: &Header) -> usize {
+    let block = header.max_block_len();
+    match header.encoding {
         Encoding::Empty | Encoding::Stored => 0,
         Encoding::Compressed { compressor, filter } => {
             let has_split_blocks =
@@ -1255,8 +1505,14 @@ fn working_bytes_estimate(header: &Header) -> usize {
             };
             scratch.saturating_add(codec_workspace_bytes(compressor, block))
         }
-    };
-    header.nbytes.saturating_add(extra)
+    }
+}
+
+/// See [`Chunk::working_bytes_estimate`].
+fn working_bytes_estimate(header: &Header) -> usize {
+    header
+        .nbytes
+        .saturating_add(block_extra_working_bytes(header))
 }
 
 /// One compressed stream of a block, classified by its envelope header.

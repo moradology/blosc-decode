@@ -1473,3 +1473,134 @@ fn small_trailing_block_does_not_allocate_max_block_len() {
         assert_eq!(scratch.block_scratch.capacity(), trailing as usize);
     }
 }
+
+#[test]
+fn header_disjoint_block_slice_streaming_and_errors() {
+    // 1. Empty chunk
+    let mut empty = vec![2u8, 1, 0, 4];
+    for v in [0u32, 0, 16] {
+        empty.extend_from_slice(&v.to_le_bytes());
+    }
+    let hdr = Header::parse(&empty).unwrap();
+    assert_eq!(hdr.nblocks(), 0);
+    assert_eq!(hdr.max_block_len(), 0);
+    assert_eq!(hdr.block_range(0), None);
+    assert_eq!(hdr.block_table_range(), None);
+    assert_eq!(hdr.block_working_bytes_estimate(), 0);
+    assert!(matches!(
+        hdr.block_compressed_offset(&[], 0),
+        Err(Error::BlockOutOfRange {
+            index: 0,
+            nblocks: 0
+        })
+    ));
+    assert!(matches!(
+        hdr.decode_block_slice_into(0, &[], &mut [], &mut Scratch::new()),
+        Err(Error::BlockOutOfRange {
+            index: 0,
+            nblocks: 0
+        })
+    ));
+
+    // 2. Stored (memcpy'd) chunk with 2 blocks (4 + 2 bytes)
+    let mut stored = vec![2u8, 1, BLOSC_MEMCPYED, 1];
+    for v in [6u32, 4, 22] {
+        stored.extend_from_slice(&v.to_le_bytes());
+    }
+    stored.extend_from_slice(b"abcdef");
+    let hdr = Header::parse(&stored[..Header::LEN]).unwrap();
+    assert_eq!(hdr.block_table_range(), None);
+    assert_eq!(hdr.block_working_bytes_estimate(), 0);
+    assert_eq!(hdr.block_compressed_range(&[], 0).unwrap(), 16..20);
+    assert_eq!(hdr.block_compressed_range(&[], 1).unwrap(), 20..22);
+    let mut out = [0u8; 4];
+    let mut scratch = Scratch::new();
+    // Truncated slice -> OutOfPrefix
+    assert!(matches!(
+        hdr.decode_block_slice_into(0, &stored[16..19], &mut out, &mut scratch),
+        Err(Error::OutOfPrefix {
+            block: 0,
+            available: 3
+        })
+    ));
+    assert_eq!(
+        hdr.decode_block_slice_into(0, &stored[16..20], &mut out, &mut scratch),
+        Ok((4, 4))
+    );
+    assert_eq!(&out[..4], b"abcd");
+    assert_eq!(
+        hdr.decode_block_slice_into(1, &stored[20..22], &mut out, &mut scratch),
+        Ok((2, 2))
+    );
+    assert_eq!(&out[..2], b"ef");
+
+    // 3. Compressed chunk: push-streaming partial block returns OutOfPrefix until complete,
+    //    and consumes exact compressed bytes.
+    let blocksize: u32 = 16;
+    let nbytes: u32 = 32;
+    let flags = BLOSC_DOSHUFFLE | BLOSC_NON_SPLIT;
+    let blosclz_payload: [u8; 5] = [0x00, 0x5A, 7 << 5, 6, 0];
+    let bstart0: u32 = 24;
+    let bstart1: u32 = 28; // block 0 is a 4-byte zero-run stream
+    let cbytes: u32 = bstart1 + 4 + blosclz_payload.len() as u32;
+    let mut buf = Vec::with_capacity(cbytes as usize);
+    buf.extend_from_slice(&[2, 1, flags, 4]);
+    buf.extend_from_slice(&nbytes.to_le_bytes());
+    buf.extend_from_slice(&blocksize.to_le_bytes());
+    buf.extend_from_slice(&cbytes.to_le_bytes());
+    buf.extend_from_slice(&bstart0.to_le_bytes());
+    buf.extend_from_slice(&bstart1.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&(blosclz_payload.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&blosclz_payload);
+
+    let hdr = Header::parse(&buf[..Header::LEN]).unwrap();
+    let table_range = hdr.block_table_range().unwrap();
+    assert_eq!(table_range, 16..24);
+    let table = &buf[table_range];
+    assert_eq!(hdr.block_compressed_range(table, 0).unwrap(), 24..28);
+    assert_eq!(
+        hdr.block_compressed_range(table, 1).unwrap(),
+        28..(cbytes as usize)
+    );
+    assert!(hdr.block_working_bytes_estimate() >= 16);
+
+    // Truncated table -> OutOfPrefix
+    assert!(matches!(
+        hdr.block_compressed_range(&table[..4], 0),
+        Err(Error::OutOfPrefix {
+            block: 0,
+            available: 4
+        })
+    ));
+
+    // Corrupt offset in table -> Corrupt
+    let mut bad_table = table.to_vec();
+    bad_table[4..8].copy_from_slice(&(cbytes + 1).to_le_bytes());
+    assert!(matches!(
+        hdr.block_compressed_range(&bad_table, 0),
+        Err(Error::Corrupt { block: Some(1), .. })
+    ));
+
+    // Push-streaming block 1 byte-by-byte
+    let block1 = &buf[28..];
+    let mut block_out = [0u8; 16];
+    for len in 0..block1.len() {
+        assert!(matches!(
+            hdr.decode_block_slice_into(1, &block1[..len], &mut block_out, &mut scratch),
+            Err(Error::OutOfPrefix { block: 1, .. })
+        ));
+    }
+    assert_eq!(
+        hdr.decode_block_slice_into(1, block1, &mut block_out, &mut scratch),
+        Ok((16, block1.len()))
+    );
+    assert_eq!(block_out, [0x5A; 16]);
+
+    // OutputTooSmall
+    let mut tiny = [0u8; 8];
+    assert!(matches!(
+        hdr.decode_block_slice_into(1, block1, &mut tiny, &mut scratch),
+        Err(Error::OutputTooSmall { needed: 16, got: 8 })
+    ));
+}

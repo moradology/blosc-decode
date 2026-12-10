@@ -30,7 +30,10 @@
 //!   matching [`Scratch::decompress`], [`Scratch::decompress_with`], [`Scratch::decompress_into`],
 //!   and [`Scratch::decompress_into_with`] methods for zero steady-state allocations across calls
 //!   (plus [`Scratch::shrink_to`] and [`Scratch::clear`] to bound retained memory).
-//! * [`Header::parse`] inspects the 16-byte header without decoding anything.
+//! * [`Header::parse`] inspects the 16-byte header without decoding anything, and
+//!   [`Header::block_table_range`] / [`Header::block_compressed_range`] /
+//!   [`Header::decode_block_slice_into`] decode individual blocks from disjoint slices without
+//!   retaining earlier blocks in memory.
 //! * [`Chunk`] decodes block by block, from the whole chunk ([`Chunk::open`]) or from a
 //!   prefix of it ([`Chunk::open_prefix`]).
 //! * [`lz4::decompress_into`] decodes raw LZ4 blocks and [`shuffle`] holds the inverse

@@ -404,3 +404,54 @@ fn standalone_zlib_never_allocates() {
         "zlib decode (including scratch creation) allocated {bytes} B"
     );
 }
+
+#[cfg(all(feature = "zlib", feature = "zstd"))]
+#[test]
+fn disjoint_block_slice_decode_zero_alloc_warm() {
+    use blosc_decode::{Header, Scratch};
+
+    let fixtures: &[&[u8]] = &[
+        include_bytes!("fixtures/blosc_reference/zstd_bitshuffle_f4_4096.blosc"),
+        include_bytes!("fixtures/blosc_reference/zlib_shuffle_f4_4096.blosc"),
+        include_bytes!("fixtures/blosc_reference/lz4_bitshuffle_i4_19387_bs65536.blosc"),
+        include_bytes!("fixtures/blosc_reference/blosclz_bitshuffle_f8_1001.blosc"),
+    ];
+
+    let mut scratch = Scratch::new();
+    let max_block = fixtures
+        .iter()
+        .map(|f| Header::parse(&f[..Header::LEN]).unwrap().max_block_len())
+        .max()
+        .unwrap();
+    let mut out = vec![0u8; max_block];
+
+    // Warm up scratch across all codecs
+    for encoded in fixtures {
+        let hdr = Header::parse(&encoded[..Header::LEN]).unwrap();
+        let table = hdr.block_table_range().map_or(&[][..], |r| &encoded[r]);
+        for j in 0..hdr.nblocks() {
+            let r = hdr.block_compressed_range(table, j).unwrap();
+            hdr.decode_block_slice_into(j, &encoded[r], &mut out, &mut scratch)
+                .unwrap();
+        }
+    }
+
+    // Measure steady-state disjoint per-block decoding: must perform 0 heap allocations.
+    let ((), allocs, bytes) = measure_allocs(|| {
+        for encoded in fixtures {
+            let hdr = Header::parse(&encoded[..Header::LEN]).unwrap();
+            let table = hdr.block_table_range().map_or(&[][..], |r| &encoded[r]);
+            for j in 0..hdr.nblocks() {
+                let r = hdr.block_compressed_range(table, j).unwrap();
+                let (n, _) = hdr
+                    .decode_block_slice_into(j, &encoded[r], &mut out, &mut scratch)
+                    .unwrap();
+                assert_eq!(n, hdr.block_range(j).unwrap().len());
+            }
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "warm disjoint block decode allocated {allocs} times ({bytes} B)"
+    );
+}

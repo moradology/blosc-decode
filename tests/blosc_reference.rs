@@ -5,7 +5,7 @@
 
 #![cfg(all(feature = "zlib", feature = "zstd"))]
 
-use blosc_decode::{DecodeLimits, decompress_with};
+use blosc_decode::{DecodeLimits, Header, Scratch, decompress_with};
 
 macro_rules! reference_cases {
     ($($name:ident),* $(,)?) => {
@@ -26,6 +26,32 @@ macro_rules! reference_cases {
                 assert_eq!(decoded.len(), raw.len(), "decoded length");
                 let wrong = decoded.iter().zip(raw).filter(|(got, want)| got != want).count();
                 assert_eq!(wrong, 0, "{wrong} of {} bytes differ from the reference", raw.len());
+
+                // Verify sans-IO disjoint-slice per-block decoding in reverse order (without
+                // retaining earlier blocks in memory).
+                let header = Header::parse(&encoded[..Header::LEN]).unwrap();
+                let table: &[u8] = header
+                    .block_table_range()
+                    .map_or(&[], |r| &encoded[r]);
+                let mut scratch = Scratch::new();
+                let mut block_out = vec![0u8; header.max_block_len()];
+                let mut reassembled = vec![0u8; header.nbytes()];
+                for j in (0..header.nblocks()).rev() {
+                    let comp_range = header.block_compressed_range(table, j).unwrap();
+                    let isolated = encoded[comp_range.clone()].to_vec();
+                    let out_range = header.block_range(j).unwrap();
+                    let (n, consumed) = header
+                        .decode_block_slice_into(j, &isolated, &mut block_out, &mut scratch)
+                        .unwrap();
+                    assert_eq!(n, out_range.len(), "block {j} decoded len");
+                    assert!(
+                        consumed <= isolated.len() && consumed > 0,
+                        "block {j} consumed {consumed} of {} bytes",
+                        isolated.len()
+                    );
+                    reassembled[out_range].copy_from_slice(&block_out[..n]);
+                }
+                assert_eq!(reassembled, raw, "disjoint per-block decode mismatch");
             }
         )*
     };
