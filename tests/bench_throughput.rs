@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use blosc_decode::{Scratch, decompress_into, decompress_into_with_scratch};
+use blosc_decode::{Scratch, decompress_into};
 
 struct Case {
     name: &'static str,
@@ -153,9 +153,9 @@ fn bench_decode_throughput() {
 
         let mut scratch = Scratch::new();
         let reused = median_mbps(raw.len(), || {
-            let n =
-                decompress_into_with_scratch(black_box(&enc), black_box(&mut out), &mut scratch)
-                    .unwrap();
+            let n = scratch
+                .decompress_into(black_box(&enc), black_box(&mut out))
+                .unwrap();
             black_box(n);
         });
 

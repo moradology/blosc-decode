@@ -188,30 +188,69 @@ pub(crate) fn unshuffle_planes_16(planes: [&[u8]; 16], dst: &mut [u8]) {
     }
 }
 
-/// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle) into a caller-supplied
-/// destination buffer (resized to `src.len()`, reusing its existing allocation without zeroing
-/// when `dst.len() >= src.len()`).
-pub fn unshuffle_bytes_into(src: &[u8], dst: &mut Vec<u8>, elem_size: usize) -> Result<(), Error> {
+/// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle) directly into a
+/// caller-supplied slice `dst[..src.len()]` with zero heap allocations and no redundant zero-fill.
+///
+/// Any trailing bytes of `dst` past `src.len()` are left untouched.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidArgument`] if `elem_size == 0` and [`Error::OutputTooSmall`] if
+/// `dst.len() < src.len()`.
+pub fn unshuffle_into(src: &[u8], dst: &mut [u8], elem_size: usize) -> Result<(), Error> {
     if elem_size == 0 {
         return Err(Error::InvalidArgument("elementsize must be >= 1"));
     }
-    dst.resize(src.len(), 0);
+    let Some(dst) = dst.get_mut(..src.len()) else {
+        return Err(Error::OutputTooSmall {
+            needed: src.len(),
+            got: dst.len(),
+        });
+    };
     if elem_size == 1 || src.is_empty() {
         dst.copy_from_slice(src);
         return Ok(());
     }
-    unshuffle_into(src, dst, elem_size);
+    unshuffle_slice(src, dst, elem_size);
     Ok(())
 }
 
-/// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle).
+/// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle) into a caller-supplied
+/// `Vec<u8>` (resized to `src.len()`, reusing its existing allocation without zeroing when
+/// `dst.len() >= src.len()`).
+///
+/// When writing into a pre-sized slice, stack array, or slab sub-slice, prefer [`unshuffle_into`]
+/// to avoid `Vec` resizing altogether.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidArgument`] if `elem_size == 0`.
+pub fn unshuffle_bytes_into(src: &[u8], dst: &mut Vec<u8>, elem_size: usize) -> Result<(), Error> {
+    if elem_size == 0 {
+        return Err(Error::InvalidArgument("elementsize must be >= 1"));
+    }
+    if elem_size == 1 || src.is_empty() {
+        dst.clear();
+        dst.extend_from_slice(src);
+        return Ok(());
+    }
+    dst.resize(src.len(), 0);
+    unshuffle_slice(src, dst, elem_size);
+    Ok(())
+}
+
+/// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle) into a new `Vec<u8>`.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidArgument`] if `elem_size == 0`.
 pub fn unshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     unshuffle_bytes_into(src, &mut out, elem_size)?;
     Ok(out)
 }
 
-pub(crate) fn unshuffle_into(src: &[u8], dst: &mut [u8], elem_size: usize) {
+pub(crate) fn unshuffle_slice(src: &[u8], dst: &mut [u8], elem_size: usize) {
     debug_assert_eq!(src.len(), dst.len());
     debug_assert!(elem_size >= 1);
 
@@ -247,37 +286,113 @@ pub(crate) fn unshuffle_into(src: &[u8], dst: &mut [u8], elem_size: usize) {
     }
 }
 
-/// Bit-unshuffle a buffer into a caller-supplied destination buffer (resized to `src.len()`,
-/// reusing its existing allocation without zeroing when `dst.len() >= src.len()`), using `scratch`
-/// for non-standard element widths (`elem_size` not in `{1, 2, 4, 8, 16}`).
+/// Scratch length in bytes required by [`unbitshuffle_into`] for an input of `len` bytes and
+/// element size `elem_size`.
+///
+/// Returns `0` for standard element widths (`1`, `2`, `4`, `8`, `16`) and whenever fewer than 8
+/// elements fit in `len`, since those paths run completely scratch-free in L1-resident stack tiles.
+#[inline]
+pub const fn unbitshuffle_scratch_len(len: usize, elem_size: usize) -> usize {
+    if elem_size == 0 || matches!(elem_size, 1 | 2 | 4 | 8 | 16) {
+        return 0;
+    }
+    (len / elem_size / 8) * 8 * elem_size
+}
+
+/// Bit-unshuffle a buffer directly into a caller-supplied slice `dst[..src.len()]` with zero heap
+/// allocations and no redundant zero-fill, using `scratch` for non-standard element widths
+/// (`elem_size` not in `{1, 2, 4, 8, 16}`).
+///
+/// Standard widths (`1`, `2`, `4`, `8`, `16`) run completely scratch-free, so callers may pass
+/// `&mut []` for `scratch`. For other widths, size `scratch` with
+/// [`unbitshuffle_scratch_len`]`(src.len(), elem_size)`. Any trailing bytes of `dst` past
+/// `src.len()` are left untouched.
+///
+/// Groups of 8 elements (`8 * elem_size` bytes) have their bits transposed across the 8 elements;
+/// trailing elements `< 8` are byte-unshuffled, and any remaining bytes `< elem_size` are copied.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidArgument`] if `elem_size == 0`, [`Error::OutputTooSmall`] if
+/// `dst.len() < src.len()`, and [`Error::ScratchTooSmall`] if `scratch.len()` is smaller than
+/// [`unbitshuffle_scratch_len`]`(src.len(), elem_size)`.
+pub fn unbitshuffle_into(
+    src: &[u8],
+    dst: &mut [u8],
+    elem_size: usize,
+    scratch: &mut [u8],
+) -> Result<(), Error> {
+    if elem_size == 0 {
+        return Err(Error::InvalidArgument("elementsize must be >= 1"));
+    }
+    let Some(dst) = dst.get_mut(..src.len()) else {
+        return Err(Error::OutputTooSmall {
+            needed: src.len(),
+            got: dst.len(),
+        });
+    };
+    let needed_scratch = unbitshuffle_scratch_len(src.len(), elem_size);
+    let Some(scratch) = scratch.get_mut(..needed_scratch) else {
+        return Err(Error::ScratchTooSmall {
+            needed: needed_scratch,
+            got: scratch.len(),
+        });
+    };
+    if src.is_empty() {
+        return Ok(());
+    }
+    unbitshuffle_slice(src, dst, elem_size, scratch);
+    Ok(())
+}
+
+/// Bit-unshuffle a buffer into a caller-supplied `Vec<u8>` (resized to `src.len()`, reusing its
+/// existing allocation without zeroing when `dst.len() >= src.len()`), using `scratch` for
+/// non-standard element widths (`elem_size` not in `{1, 2, 4, 8, 16}`).
 ///
 /// Groups of 8 elements (`8 * elem_size` bytes) have their bits transposed across the 8 elements;
 /// trailing elements `< 8` are byte-unshuffled, and any remaining bytes `< elem_size` are copied.
 ///
 /// Blosc does not use the trailing-element rule: c-blosc stores a block whose element count is
-/// not a multiple of 8 as-is. `decompress` therefore calls `unbitshuffle_into` only
-/// for blocks with a multiple-of-8 element count and copies the others.
+/// not a multiple of 8 as-is. `decompress` therefore bit-unshuffles only blocks with a
+/// multiple-of-8 element count and copies the others.
+///
+/// When writing into a pre-sized slice, stack array, or slab sub-slice, prefer
+/// [`unbitshuffle_into`] to avoid `Vec` resizing altogether.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidArgument`] if `elem_size == 0`.
 pub fn unbitshuffle_bytes_into(
     src: &[u8],
     dst: &mut Vec<u8>,
-    scratch: &mut Vec<u8>,
     elem_size: usize,
+    scratch: &mut Vec<u8>,
 ) -> Result<(), Error> {
     if elem_size == 0 {
         return Err(Error::InvalidArgument("elementsize must be >= 1"));
     }
-    dst.resize(src.len(), 0);
     if src.is_empty() {
+        dst.clear();
         return Ok(());
     }
-    unbitshuffle_into(src, dst, elem_size, scratch);
+    let needed_scratch = unbitshuffle_scratch_len(src.len(), elem_size);
+    if scratch.len() < needed_scratch {
+        scratch.resize(needed_scratch, 0);
+    }
+    dst.resize(src.len(), 0);
+    unbitshuffle_slice(src, dst, elem_size, &mut scratch[..needed_scratch]);
     Ok(())
 }
 
-/// Bit-unshuffle a buffer whose bits were transposed across all of its elements.
+/// Bit-unshuffle a buffer whose bits were transposed across all of its elements into a new
+/// `Vec<u8>`.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidArgument`] if `elem_size == 0`.
 pub fn unbitshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
-    unbitshuffle_bytes_into(src, &mut out, &mut Vec::new(), elem_size)?;
+    unbitshuffle_bytes_into(src, &mut out, elem_size, &mut Vec::new())?;
     Ok(out)
 }
 
@@ -369,13 +484,14 @@ fn unshuffle_tile256<const N: usize>(tile: &[[u8; 256]; N], dst: &mut [u8]) {
     }
 }
 
-/// `scratch` is working space for non-standard `elem_size` (not in `{1, 2, 4, 8, 16}`);
-/// standard widths `{1, 2, 4, 8, 16}` run completely scratch-free in L1D-resident stack tiles.
-pub(crate) fn unbitshuffle_into(
+/// `scratch` is working space for non-standard `elem_size` (not in `{1, 2, 4, 8, 16}`),
+/// sized to at least `unbitshuffle_scratch_len(src.len(), elem_size)`; standard widths
+/// `{1, 2, 4, 8, 16}` run completely scratch-free in L1D-resident stack tiles.
+pub(crate) fn unbitshuffle_slice(
     src: &[u8],
     dst: &mut [u8],
     elem_size: usize,
-    scratch: &mut Vec<u8>,
+    scratch: &mut [u8],
 ) {
     debug_assert_eq!(src.len(), dst.len());
     debug_assert!(elem_size >= 1);
@@ -398,9 +514,7 @@ pub(crate) fn unbitshuffle_into(
             8 => unbitshuffle_tiled::<8>(block_src, block_dst, n_groups),
             16 => unbitshuffle_tiled::<16>(block_src, block_dst, n_groups),
             _ => {
-                if scratch.len() < block_bytes {
-                    scratch.resize(block_bytes, 0);
-                }
+                debug_assert!(scratch.len() >= block_bytes);
                 let planes = &mut scratch[..block_bytes];
                 unbitshuffle_aligned(block_src, block_dst, planes, elem_size, n_groups);
             }
@@ -412,7 +526,7 @@ pub(crate) fn unbitshuffle_into(
     if rem_elems > 0 {
         let rem_bytes = rem_elems * elem_size;
         let tail = block_bytes..block_bytes + rem_bytes;
-        unshuffle_into(&src[tail.clone()], &mut dst[tail], elem_size);
+        unshuffle_slice(&src[tail.clone()], &mut dst[tail], elem_size);
     }
 
     // Any leftover bytes (< elem_size) are copied verbatim.
@@ -428,8 +542,8 @@ pub(crate) fn unbitshuffle_in_place_src(src: &mut [u8], dst: &mut [u8], elem_siz
     debug_assert_eq!(src.len(), dst.len());
     debug_assert!(elem_size >= 1);
     if matches!(elem_size, 1 | 2 | 4 | 8 | 16) {
-        // Scratch-free widths: the empty scratch is never grown.
-        unbitshuffle_into(src, dst, elem_size, &mut Vec::new());
+        // Scratch-free widths: empty scratch is never touched.
+        unbitshuffle_slice(src, dst, elem_size, &mut []);
         return;
     }
     let n_groups = src.len() / elem_size / 8;
@@ -445,15 +559,15 @@ pub(crate) fn unbitshuffle_in_place_src(src: &mut [u8], dst: &mut [u8], elem_siz
             let planes = bit_planes(byte_planes, n_groups);
             transpose_bit_plane_batch32(&planes, byte_dst);
         }
-        unshuffle_into(block_dst, block_src, elem_size);
+        unshuffle_slice(block_dst, block_src, elem_size);
         block_dst.copy_from_slice(block_src);
     }
-    // Same tail handling as `unbitshuffle_into` (src past `block_bytes` is untouched).
+    // Same tail handling as `unbitshuffle_slice` (src past `block_bytes` is untouched).
     let n_elems = src.len() / elem_size;
     let rem_elems = n_elems - n_groups * 8;
     if rem_elems > 0 {
         let tail = block_bytes..block_bytes + rem_elems * elem_size;
-        unshuffle_into(&src[tail.clone()], &mut dst[tail], elem_size);
+        unshuffle_slice(&src[tail.clone()], &mut dst[tail], elem_size);
     }
     let covered = n_elems * elem_size;
     if covered < src.len() {
@@ -477,7 +591,7 @@ fn unbitshuffle_aligned(
         let planes = bit_planes(byte_planes, n_groups);
         transpose_bit_plane_batch32(&planes, byte_dst);
     }
-    unshuffle_into(tmp, dst, elem_size);
+    unshuffle_slice(tmp, dst, elem_size);
 }
 
 fn bit_planes(src: &[u8], n_groups: usize) -> [&[u8]; 8] {

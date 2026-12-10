@@ -8,10 +8,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::path::PathBuf;
 
-use blosc_decode::{
-    Chunk, DecodeLimits, Scratch, decompress_into_with, decompress_into_with_scratch,
-    decompress_with_scratch,
-};
+use blosc_decode::{Chunk, DecodeLimits, Scratch};
 
 /// Thread-local counting allocator so allocations from `libtest`'s harness thread cannot
 /// pollute measurements taken on the test thread.
@@ -185,14 +182,14 @@ fn steady_state_zero_allocs_all_codecs_and_filters() {
 
         // Cold call warms `scratch`.
         let (n, cold_allocs, cold_bytes) =
-            measure_allocs(|| decompress_into_with_scratch(&enc, &mut out, &mut scratch).unwrap());
+            measure_allocs(|| scratch.decompress_into(&enc, &mut out).unwrap());
         assert_eq!(n, raw.len(), "{name} cold len");
         assert_eq!(out, raw, "{name} cold bytes");
 
-        // Warm call via `decompress_into_with_scratch`: MUST perform 0 allocations/reallocations.
+        // Warm call via `Scratch::decompress_into`: MUST perform 0 allocations/reallocations.
         out.fill(0xAA);
         let (n, warm_allocs, warm_bytes) =
-            measure_allocs(|| decompress_into_with_scratch(&enc, &mut out, &mut scratch).unwrap());
+            measure_allocs(|| scratch.decompress_into(&enc, &mut out).unwrap());
         assert_eq!(n, raw.len(), "{name} warm len");
         assert_eq!(out, raw, "{name} warm bytes");
         eprintln!(
@@ -200,30 +197,43 @@ fn steady_state_zero_allocs_all_codecs_and_filters() {
         );
         assert_eq!(
             warm_allocs, 0,
-            "{name}: expected 0 steady-state allocations via decompress_into_with_scratch, got {warm_allocs} ({warm_bytes} B)"
+            "{name}: expected 0 steady-state allocations via Scratch::decompress_into, got {warm_allocs} ({warm_bytes} B)"
         );
 
-        // Warm call via `decompress_into_with`: MUST perform 0 allocations/reallocations.
+        // Warm call via `Scratch::decompress_into_with`: MUST perform 0 allocations/reallocations.
         out.fill(0x55);
         let limits = DecodeLimits::new(out.len());
         let (n, with_allocs, with_bytes) =
-            measure_allocs(|| decompress_into_with(&enc, &mut out, limits, &mut scratch).unwrap());
+            measure_allocs(|| scratch.decompress_into_with(&enc, &mut out, limits).unwrap());
         assert_eq!(n, raw.len(), "{name} with len");
         assert_eq!(out, raw, "{name} with bytes");
         assert_eq!(
             with_allocs, 0,
-            "{name}: expected 0 steady-state allocations via decompress_into_with, got {with_allocs} ({with_bytes} B)"
+            "{name}: expected 0 steady-state allocations via Scratch::decompress_into_with, got {with_allocs} ({with_bytes} B)"
         );
 
-        // Warm call via `decompress_with_scratch`: MUST allocate ONLY the output Vec (1 alloc).
+        // Warm call via `Scratch::decompress_with`: MUST allocate ONLY the output Vec (1 alloc).
         let (owned, owned_allocs, owned_bytes) =
-            measure_allocs(|| decompress_with_scratch(&enc, limits, &mut scratch).unwrap());
+            measure_allocs(|| scratch.decompress_with(&enc, limits).unwrap());
         assert_eq!(owned, raw, "{name} owned bytes");
         assert_eq!(
             owned_allocs, 1,
-            "{name}: expected exactly 1 allocation (output Vec) via decompress_with_scratch, got {owned_allocs} ({owned_bytes} B)"
+            "{name}: expected exactly 1 allocation (output Vec) via Scratch::decompress_with, got {owned_allocs} ({owned_bytes} B)"
         );
         assert_eq!(owned_bytes, raw.len(), "{name} owned alloc bytes");
+
+        // `Scratch::shrink_to` with a cap >= current block capacity is a zero-alloc no-op.
+        let cap = scratch.allocated_bytes();
+        scratch.shrink_to(cap);
+        out.fill(0x33);
+        let (n, shrink_allocs, shrink_bytes) =
+            measure_allocs(|| scratch.decompress_into(&enc, &mut out).unwrap());
+        assert_eq!(n, raw.len(), "{name} post-shrink len");
+        assert_eq!(out, raw, "{name} post-shrink bytes");
+        assert_eq!(
+            shrink_allocs, 0,
+            "{name}: expected 0 steady-state allocations after no-op shrink_to, got {shrink_allocs} ({shrink_bytes} B)"
+        );
 
         // Warm call via `Chunk::open` + `Chunk::decode_block_into`: MUST perform 0 allocations.
         out.fill(0xCC);
@@ -258,12 +268,10 @@ fn steady_state_zero_allocs_all_codecs_and_filters() {
         rle_blosc.extend_from_slice(&zstd_rle_frame);
         let mut out = [0u8; 64];
         let mut scratch = Scratch::new();
-        let (_, cold_allocs, cold_bytes) = measure_allocs(|| {
-            decompress_into_with_scratch(&rle_blosc, &mut out, &mut scratch).unwrap()
-        });
-        let (_, warm_allocs, warm_bytes) = measure_allocs(|| {
-            decompress_into_with_scratch(&rle_blosc, &mut out, &mut scratch).unwrap()
-        });
+        let (_, cold_allocs, cold_bytes) =
+            measure_allocs(|| scratch.decompress_into(&rle_blosc, &mut out).unwrap());
+        let (_, warm_allocs, warm_bytes) =
+            measure_allocs(|| scratch.decompress_into(&rle_blosc, &mut out).unwrap());
         eprintln!(
             "{:<28} cold: {cold_allocs:>3} allocs ({cold_bytes:>8} B) | warm: {warm_allocs:>3} allocs ({warm_bytes:>8} B)",
             "zstd_rle_64"

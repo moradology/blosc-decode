@@ -988,35 +988,32 @@ fn scratch_traits_and_reusable_entry_points() {
     let mut scratch = Scratch::new();
     assert_eq!(scratch.allocated_bytes(), 0);
     let mut out = [0u8; 8];
-    assert_eq!(
-        decompress_into_with_scratch(&stored, &mut out, &mut scratch),
-        Ok(6)
-    );
+    assert_eq!(scratch.decompress_into(&stored, &mut out), Ok(6));
     assert_eq!(&out[..6], b"abcdef");
     assert_eq!(scratch.allocated_bytes(), 0);
 
-    // `decompress_with_scratch` decodes into an owned `Vec<u8>` reusing `scratch`.
+    // `Scratch::decompress` and `Scratch::decompress_with` decode into an owned `Vec<u8>`.
+    assert_eq!(scratch.decompress(&stored), Ok(b"abcdef".to_vec()));
     assert_eq!(
-        decompress_with_scratch(&stored, DecodeLimits::new(16), &mut scratch),
+        scratch.decompress_with(&stored, DecodeLimits::new(16)),
         Ok(b"abcdef".to_vec())
     );
 
-    // `decompress_into_with_scratch` derives decoded limit from `dst.len()`.
+    // `Scratch::decompress_into` derives decoded limit from `dst.len()`.
     assert_eq!(
-        decompress_into_with_scratch(&stored, &mut out[..5], &mut scratch),
+        scratch.decompress_into(&stored, &mut out[..5]),
         Err(Error::DecodedLimitExceeded {
             declared: 6,
             limit: 5,
         })
     );
 
-    // `decompress_into_with` enforces explicit limits before `dst.len()`.
+    // `Scratch::decompress_into_with` enforces explicit limits before `dst.len()`.
     assert_eq!(
-        decompress_into_with(
+        scratch.decompress_into_with(
             &stored,
             &mut out,
             DecodeLimits::new(6).with_max_working_bytes(4),
-            &mut scratch
         ),
         Err(Error::WorkingLimitExceeded {
             required: 6,
@@ -1024,19 +1021,35 @@ fn scratch_traits_and_reusable_entry_points() {
         })
     );
     assert_eq!(
-        decompress_into_with(&stored, &mut out[..5], DecodeLimits::new(16), &mut scratch),
+        scratch.decompress_into_with(&stored, &mut out[..5], DecodeLimits::new(16)),
         Err(Error::OutputTooSmall { needed: 6, got: 5 })
     );
     assert_eq!(
-        decompress_into_with(&stored, &mut out, DecodeLimits::new(16), &mut scratch),
+        scratch.decompress_into_with(&stored, &mut out, DecodeLimits::new(16)),
         Ok(6)
     );
 
     // Clone returns a fresh empty `Scratch` without copying stale scratch bytes.
-    scratch.ensure_len(64);
-    assert!(scratch.allocated_bytes() >= 64);
+    scratch.ensure_len(4096);
+    assert!(scratch.allocated_bytes() >= 4096);
     let cloned = scratch.clone();
     assert_eq!(cloned.allocated_bytes(), 0);
+
+    // `shrink_to` trims `block_scratch` down to `max_bytes` (or no-ops when already smaller).
+    let before = scratch.allocated_bytes();
+    scratch.shrink_to(before);
+    assert_eq!(scratch.allocated_bytes(), before);
+    scratch.shrink_to(256);
+    assert!(scratch.block_scratch.capacity() <= 256);
+    scratch.shrink_to(0);
+    assert_eq!(scratch.block_scratch.capacity(), 0);
+
+    // `clear` releases everything (`allocated_bytes() == 0`).
+    scratch.ensure_len(128);
+    assert!(scratch.allocated_bytes() >= 128);
+    scratch.clear();
+    assert_eq!(scratch.allocated_bytes(), 0);
+
     let dbg = alloc::format!("{scratch:?}");
     assert!(dbg.contains("Scratch"));
 }
@@ -1056,10 +1069,7 @@ fn split_all_zero_and_all_verbatim_skip_block_scratch_allocation() {
     }
     let mut out = vec![0xFFu8; bsize];
     let mut scratch = Scratch::new();
-    assert_eq!(
-        decompress_into_with_scratch(&zero_buf, &mut out, &mut scratch),
-        Ok(bsize)
-    );
+    assert_eq!(scratch.decompress_into(&zero_buf, &mut out), Ok(bsize));
     assert!(out.iter().all(|&b| b == 0));
     assert_eq!(
         scratch.allocated_bytes(),
@@ -1083,12 +1093,9 @@ fn split_all_zero_and_all_verbatim_skip_block_scratch_allocation() {
         verb_buf.extend_from_slice(plane);
     }
     let mut expected = vec![0u8; bsize];
-    unshuffle_into(&raw, &mut expected, typesize);
+    unshuffle_slice(&raw, &mut expected, typesize);
     let mut scratch = Scratch::new();
-    assert_eq!(
-        decompress_into_with_scratch(&verb_buf, &mut out, &mut scratch),
-        Ok(bsize)
-    );
+    assert_eq!(scratch.decompress_into(&verb_buf, &mut out), Ok(bsize));
     assert_eq!(out, expected);
     assert_eq!(
         scratch.allocated_bytes(),
@@ -1107,7 +1114,7 @@ fn scratch_recovers_cleanly_after_codec_errors_and_cross_codec_reuse() {
     let mut huge_window = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 17 << 3];
     huge_window.extend_from_slice(&[0x03, 0x02, 0, 9]);
     assert_eq!(
-        decompress_into_with_scratch(&zstd_chunk(&huge_window, 64, 1, 0), &mut out, &mut scratch),
+        scratch.decompress_into(&zstd_chunk(&huge_window, 64, 1, 0), &mut out),
         Err(Error::Codec {
             compressor: Compressor::Zstd,
             block: 0,
@@ -1124,7 +1131,7 @@ fn scratch_recovers_cleanly_after_codec_errors_and_cross_codec_reuse() {
     // BEFORE allocating `ZstdScratch` or inflating `allocated_bytes()`.
     let dict_frame = [0x28u8, 0xb5, 0x2f, 0xfd, 0x21, 0x01, 64, 0x03, 0x02, 0, 9];
     assert_eq!(
-        decompress_into_with_scratch(&zstd_chunk(&dict_frame, 64, 1, 0), &mut out, &mut scratch),
+        scratch.decompress_into(&zstd_chunk(&dict_frame, 64, 1, 0), &mut out),
         Err(Error::Codec {
             compressor: Compressor::Zstd,
             block: 0,
@@ -1145,17 +1152,11 @@ fn scratch_recovers_cleanly_after_codec_errors_and_cross_codec_reuse() {
     let trailing_chunk = zstd_chunk(&trailing, 64, 1, 0);
     let good_plain = zstd_chunk(&zstd_rle_64(13), 64, 1, 0);
 
-    assert!(decompress_into_with_scratch(&bad_cksum, &mut out, &mut scratch).is_err());
-    assert_eq!(
-        decompress_into_with_scratch(&good_cksum, &mut out, &mut scratch),
-        Ok(64)
-    );
+    assert!(scratch.decompress_into(&bad_cksum, &mut out).is_err());
+    assert_eq!(scratch.decompress_into(&good_cksum, &mut out), Ok(64));
     assert_eq!(out, [7u8; 64]);
-    assert!(decompress_into_with_scratch(&trailing_chunk, &mut out, &mut scratch).is_err());
-    assert_eq!(
-        decompress_into_with_scratch(&good_plain, &mut out, &mut scratch),
-        Ok(64)
-    );
+    assert!(scratch.decompress_into(&trailing_chunk, &mut out).is_err());
+    assert_eq!(scratch.decompress_into(&good_plain, &mut out), Ok(64));
     assert_eq!(out, [13u8; 64]);
 
     // Reuse the SAME scratch for corrupt zlib, then valid zlib, then zstd again.
@@ -1174,20 +1175,35 @@ fn scratch_recovers_cleanly_after_codec_errors_and_cross_codec_reuse() {
     let mut corrupt_zlib = good_zlib_stream.to_vec();
     corrupt_zlib[3] ^= 0xFF;
     assert!(
-        decompress_into_with_scratch(&make_zlib_chunk(&corrupt_zlib), &mut out, &mut scratch)
+        scratch
+            .decompress_into(&make_zlib_chunk(&corrupt_zlib), &mut out)
             .is_err()
     );
     assert_eq!(
-        decompress_into_with_scratch(&make_zlib_chunk(&good_zlib_stream), &mut out, &mut scratch),
+        scratch.decompress_into(&make_zlib_chunk(&good_zlib_stream), &mut out),
         Ok(64)
     );
     assert_eq!(out, [5u8; 64]);
-    assert_eq!(
-        decompress_into_with_scratch(&good_cksum, &mut out, &mut scratch),
-        Ok(64)
-    );
+    assert_eq!(scratch.decompress_into(&good_cksum, &mut out), Ok(64));
     assert_eq!(out, [7u8; 64]);
     assert!(scratch.allocated_bytes() > ZLIB_WORKSPACE_BYTES);
+
+    // `shrink_to` trims `block_scratch` while preserving cached `zlib` and `zstd` states.
+    scratch.ensure_len(8192);
+    assert!(scratch.allocated_bytes() >= 8192 + ZLIB_WORKSPACE_BYTES + ZSTD_WORKSPACE_BYTES);
+    scratch.shrink_to(0);
+    assert_eq!(
+        scratch.allocated_bytes(),
+        ZLIB_WORKSPACE_BYTES + ZSTD_WORKSPACE_BYTES
+    );
+    assert_eq!(scratch.decompress_into(&good_cksum, &mut out), Ok(64));
+    assert_eq!(out, [7u8; 64]);
+
+    // `clear` releases both `block_scratch` and cached codec states.
+    scratch.clear();
+    assert_eq!(scratch.allocated_bytes(), 0);
+    assert_eq!(scratch.decompress_into(&good_cksum, &mut out), Ok(64));
+    assert_eq!(out, [7u8; 64]);
 }
 
 #[test]

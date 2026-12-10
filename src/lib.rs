@@ -25,10 +25,12 @@
 //!
 //! # Entry points
 //!
-//! * [`decompress`], [`decompress_with`], [`decompress_with_scratch`], [`decompress_into`],
-//!   [`decompress_into_with_scratch`] and [`decompress_into_with`] decode a whole buffer
-//!   (the `_with_scratch` and `decompress_into_with` entry points reuse a [`Scratch`] across
-//!   calls to avoid steady-state allocations).
+//! * [`decompress`], [`decompress_with`], and [`decompress_into`] decode a whole buffer in one
+//!   call.
+//! * [`Scratch`] holds reusable staging buffers and sub-codec workspaces (`zlib`, `zstd`) with
+//!   matching [`Scratch::decompress`], [`Scratch::decompress_with`], [`Scratch::decompress_into`],
+//!   and [`Scratch::decompress_into_with`] methods for zero steady-state allocations across calls
+//!   (plus [`Scratch::shrink_to`] and [`Scratch::clear`] to bound retained memory).
 //! * [`Header::parse`] inspects the 16-byte header without decoding anything.
 //! * [`Chunk`] decodes block by block, from the whole chunk ([`Chunk::open`]) or from a
 //!   prefix of it ([`Chunk::open_prefix`]).
@@ -60,8 +62,7 @@ mod zstd;
 
 pub use blosc::{
     Chunk, Compressor, DecodeLimits, Encoding, Filter, Header, PrefixOpen, Scratch, decompress,
-    decompress_into, decompress_into_with, decompress_into_with_scratch, decompress_with,
-    decompress_with_scratch,
+    decompress_into, decompress_with,
 };
 pub use error::{Error, HeaderError, Unsupported};
 

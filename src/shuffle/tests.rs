@@ -3,7 +3,8 @@ use std::{hint::black_box, time::Instant};
 // Keep the legacy bitshuffle tail on the original byte-unshuffle routine.
 use self::legacy_unshuffle_bytes as unshuffle_bytes;
 use super::{
-    Error, bit_planes, transpose_bit_group, unbitshuffle_bytes, unbitshuffle_into, unshuffle_into,
+    Error, bit_planes, transpose_bit_group, unbitshuffle_bytes, unbitshuffle_into,
+    unbitshuffle_scratch_len, unbitshuffle_slice, unshuffle_into, unshuffle_slice,
 };
 
 fn legacy_unshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, Error> {
@@ -129,7 +130,11 @@ fn unbitshuffle_matches_the_bitwise_loop() {
                 "unbitshuffle elem_size={elem_size} len={len}",
             );
             let mut dst = vec![0xA5u8; len];
-            unbitshuffle_into(src, &mut dst, elem_size, &mut scratch);
+            let needed = unbitshuffle_scratch_len(len, elem_size);
+            if scratch.len() < needed {
+                scratch.resize(needed, 0);
+            }
+            unbitshuffle_into(src, &mut dst, elem_size, &mut scratch).unwrap();
             assert_eq!(
                 dst, expected,
                 "shared scratch elem_size={elem_size} len={len}"
@@ -194,7 +199,7 @@ fn bench_unshuffle_unbitshuffle() {
                 &|src| legacy_unshuffle_bytes(src, elem_size).unwrap(),
                 &|src| {
                     let mut dst = vec![0u8; src.len()];
-                    unshuffle_into(src, &mut dst, elem_size);
+                    unshuffle_slice(src, &mut dst, elem_size);
                     dst
                 },
             ],
@@ -229,7 +234,7 @@ fn unshuffle_and_unbitshuffle_bytes_into_reuse_dst_without_stale_bytes() {
             assert_eq!(dst.as_ptr(), initial_ptr);
             assert_eq!(dst, legacy_unshuffle_bytes(&src, elem_size).unwrap());
 
-            super::unbitshuffle_bytes_into(&src, &mut dst, &mut bit_scratch, elem_size).unwrap();
+            super::unbitshuffle_bytes_into(&src, &mut dst, elem_size, &mut bit_scratch).unwrap();
             assert_eq!(dst.as_ptr(), initial_ptr);
             assert_eq!(dst, legacy_unbitshuffle_bytes(&src, elem_size).unwrap());
         }
@@ -244,7 +249,8 @@ fn unbitshuffle_in_place_src_matches_scratch_variant() {
                 let len = n_elems * elem_size + extra.min(elem_size - 1);
                 let src: Vec<u8> = (0..len).map(|i| (i * 131 + 7) as u8).collect();
                 let mut expected = vec![0u8; len];
-                super::unbitshuffle_into(&src, &mut expected, elem_size, &mut Vec::new());
+                let mut scratch = vec![0u8; unbitshuffle_scratch_len(len, elem_size)];
+                unbitshuffle_slice(&src, &mut expected, elem_size, &mut scratch);
                 let mut owned = src.clone();
                 let mut got = vec![0u8; len];
                 super::unbitshuffle_in_place_src(&mut owned, &mut got, elem_size);
@@ -252,4 +258,68 @@ fn unbitshuffle_in_place_src_matches_scratch_variant() {
             }
         }
     }
+}
+
+#[test]
+fn slice_unshuffle_and_unbitshuffle_into_validate_sizes_and_preserve_tail() {
+    let src = xorshift_bytes(100);
+
+    // Invalid elem_size = 0
+    let mut dst = [0u8; 100];
+    assert_eq!(
+        unshuffle_into(&src, &mut dst, 0),
+        Err(Error::InvalidArgument("elementsize must be >= 1"))
+    );
+    assert_eq!(
+        unbitshuffle_into(&src, &mut dst, 0, &mut []),
+        Err(Error::InvalidArgument("elementsize must be >= 1"))
+    );
+
+    // Output too small
+    assert_eq!(
+        unshuffle_into(&src, &mut dst[..99], 4),
+        Err(Error::OutputTooSmall {
+            needed: 100,
+            got: 99
+        })
+    );
+    assert_eq!(
+        unbitshuffle_into(&src, &mut dst[..99], 4, &mut []),
+        Err(Error::OutputTooSmall {
+            needed: 100,
+            got: 99
+        })
+    );
+
+    // Standard widths (1, 2, 4, 8, 16) require zero scratch
+    for elem_size in [1, 2, 4, 8, 16] {
+        assert_eq!(unbitshuffle_scratch_len(src.len(), elem_size), 0);
+        let mut big = [0xEEu8; 116];
+        unshuffle_into(&src, &mut big, elem_size).unwrap();
+        assert_eq!(&big[..100], legacy_unshuffle_bytes(&src, elem_size).unwrap());
+        assert!(big[100..].iter().all(|&b| b == 0xEE));
+
+        big.fill(0xDD);
+        unbitshuffle_into(&src, &mut big, elem_size, &mut []).unwrap();
+        assert_eq!(
+            &big[..100],
+            legacy_unbitshuffle_bytes(&src, elem_size).unwrap()
+        );
+        assert!(big[100..].iter().all(|&b| b == 0xDD));
+    }
+
+    // Non-standard width (3) requires scratch of `unbitshuffle_scratch_len(100, 3) = 96`
+    let needed = unbitshuffle_scratch_len(100, 3);
+    assert_eq!(needed, 96);
+    let mut short_scratch = [0u8; 95];
+    assert_eq!(
+        unbitshuffle_into(&src, &mut dst, 3, &mut short_scratch),
+        Err(Error::ScratchTooSmall {
+            needed: 96,
+            got: 95
+        })
+    );
+    let mut ok_scratch = [0xABu8; 96];
+    unbitshuffle_into(&src, &mut dst, 3, &mut ok_scratch).unwrap();
+    assert_eq!(dst, legacy_unbitshuffle_bytes(&src, 3).unwrap().as_slice());
 }
