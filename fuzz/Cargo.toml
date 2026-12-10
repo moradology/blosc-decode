@@ -70,3 +70,10 @@ path = "fuzz_targets/zlib_structured.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "gzip_diff"
+path = "fuzz_targets/gzip_diff.rs"
+test = false
+doc = false
+bench = false

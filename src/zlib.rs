@@ -950,6 +950,31 @@ pub fn decompress_into(
 
     let window_size = 1usize << (cinfo + 8);
     let deflate_src = &src[2..src.len() - 4];
+    let (consumed, out_pos) = inflate_raw(deflate_src, window_size, dst, scratch)?;
+    if consumed != deflate_src.len() {
+        return Err(Error::Malformed);
+    }
+
+    // Verify RFC 1950 big-endian Adler-32 trailer.
+    let t = src.len() - 4;
+    let expected_adler = u32::from_be_bytes([src[t], src[t + 1], src[t + 2], src[t + 3]]);
+    let actual_adler = adler32(&dst[..out_pos]);
+    if actual_adler != expected_adler {
+        return Err(Error::BadChecksum);
+    }
+
+    Ok(out_pos)
+}
+
+/// Core RFC 1951 raw DEFLATE decoder returning `(bytes_consumed, bytes_written)`.
+///
+/// Matches may reach back at most `window_size` bytes within `dst`.
+fn inflate_raw(
+    deflate_src: &[u8],
+    window_size: usize,
+    dst: &mut [u8],
+    scratch: &mut ZlibScratch,
+) -> Result<(usize, usize), Error> {
     let mut in_pos: usize = 0;
     let mut out_pos: usize = 0;
     let mut bitbuf: u64 = 0;
@@ -1108,21 +1133,182 @@ pub fn decompress_into(
         }
     }
 
-    // Align to byte boundary and verify zero trailing bytes before the 4-byte Adler-32 trailer.
     let final_pos = in_pos - ((bits >> 3) as usize);
-    if final_pos != deflate_src.len() {
+    Ok((final_pos, out_pos))
+}
+
+/// Decode a raw RFC 1951 DEFLATE stream from `src` into `dst`, returning `(bytes_consumed, bytes_written)`.
+///
+/// Unlike [`decompress_into`], trailing bytes after the final DEFLATE block are permitted and
+/// left unconsumed (the caller can check `bytes_consumed == src.len()` if exact framing is
+/// required).
+///
+/// # Errors
+///
+/// [`Error::OutputTooSmall`] if `dst` cannot hold the output, and [`Error::Malformed`] for
+/// corrupt or truncated DEFLATE data.
+pub fn decompress_raw_into(
+    src: &[u8],
+    dst: &mut [u8],
+    scratch: &mut ZlibScratch,
+) -> Result<(usize, usize), Error> {
+    inflate_raw(src, 32_768, dst, scratch)
+}
+
+/// Slice-by-8 IEEE 802.3 CRC-32 lookup tables (polynomial `0xEDB8_8320`, 8 KiB static).
+const CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if (c & 1) != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut j = 1usize;
+    while j < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = t[j - 1][i];
+            t[j][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        j += 1;
+    }
+    t
+};
+
+/// Compute the IEEE 802.3 CRC-32 checksum (used by RFC 1952 GZIP) using slice-by-8.
+#[must_use]
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    let chunks = data.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(hi >> 24) as usize];
+    }
+    for &b in rem {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize];
+    }
+    !crc
+}
+
+/// Decode one or more concatenated RFC 1952 GZIP members from `src` into `dst`, returning the
+/// total number of decompressed bytes written.
+///
+/// Validates the GZIP header (`ID1=0x1f`, `ID2=0x8b`, `CM=8`, reserved `FLG` bits zero, optional
+/// `FEXTRA`/`FNAME`/`FCOMMENT`/`FHCRC`), inflates each member's raw DEFLATE stream, and verifies
+/// each member's `CRC32` and `ISIZE` (`len mod 2^32`) trailer.
+///
+/// # Errors
+///
+/// [`Error::OutputTooSmall`] if `dst` cannot hold the output, [`Error::BadChecksum`] on a
+/// `FHCRC`, `CRC32`, or `ISIZE` mismatch, and [`Error::Malformed`] for truncated or corrupt
+/// headers, DEFLATE data, or trailing bytes.
+pub fn decompress_gzip_into(
+    mut src: &[u8],
+    dst: &mut [u8],
+    scratch: &mut ZlibScratch,
+) -> Result<usize, Error> {
+    if src.is_empty() {
         return Err(Error::Malformed);
     }
+    let mut total_out = 0usize;
+    while !src.is_empty() {
+        if src.len() < 18 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8 {
+            return Err(Error::Malformed);
+        }
+        let flg = src[3];
+        if (flg & 0xE0) != 0 {
+            return Err(Error::Malformed);
+        }
+        let mut pos = 10usize;
+        // FEXTRA
+        if (flg & 0x04) != 0 {
+            if pos + 2 > src.len() {
+                return Err(Error::Malformed);
+            }
+            let xlen = u16::from_le_bytes([src[pos], src[pos + 1]]) as usize;
+            pos += 2;
+            if pos + xlen > src.len() {
+                return Err(Error::Malformed);
+            }
+            pos += xlen;
+        }
+        // FNAME (NUL-terminated)
+        if (flg & 0x08) != 0 {
+            let nul = src[pos..]
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or(Error::Malformed)?;
+            pos += nul + 1;
+        }
+        // FCOMMENT (NUL-terminated)
+        if (flg & 0x10) != 0 {
+            let nul = src[pos..]
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or(Error::Malformed)?;
+            pos += nul + 1;
+        }
+        // FHCRC (CRC16 = low 16 bits of CRC32 over header bytes before FHCRC)
+        if (flg & 0x02) != 0 {
+            if pos + 2 > src.len() {
+                return Err(Error::Malformed);
+            }
+            let expected_hcrc = u16::from_le_bytes([src[pos], src[pos + 1]]);
+            let actual_hcrc = (crc32(&src[..pos]) & 0xFFFF) as u16;
+            if actual_hcrc != expected_hcrc {
+                return Err(Error::BadChecksum);
+            }
+            pos += 2;
+        }
+        if pos + 8 > src.len() {
+            return Err(Error::Malformed);
+        }
 
-    // Verify RFC 1950 big-endian Adler-32 trailer.
-    let t = src.len() - 4;
-    let expected_adler = u32::from_be_bytes([src[t], src[t + 1], src[t + 2], src[t + 3]]);
-    let actual_adler = adler32(&dst[..out_pos]);
-    if actual_adler != expected_adler {
-        return Err(Error::BadChecksum);
+        let (consumed, written) = inflate_raw(&src[pos..], 32_768, &mut dst[total_out..], scratch)?;
+        let trailer_pos = pos + consumed;
+        if trailer_pos + 8 > src.len() {
+            return Err(Error::Malformed);
+        }
+        let expected_crc = u32::from_le_bytes([
+            src[trailer_pos],
+            src[trailer_pos + 1],
+            src[trailer_pos + 2],
+            src[trailer_pos + 3],
+        ]);
+        let expected_isize = u32::from_le_bytes([
+            src[trailer_pos + 4],
+            src[trailer_pos + 5],
+            src[trailer_pos + 6],
+            src[trailer_pos + 7],
+        ]);
+        let member_out = &dst[total_out..total_out + written];
+        if crc32(member_out) != expected_crc || (written as u32) != expected_isize {
+            return Err(Error::BadChecksum);
+        }
+        total_out += written;
+        src = &src[trailer_pos + 8..];
     }
-
-    Ok(out_pos)
+    Ok(total_out)
 }
 
 /// Decode a single fixed or dynamic Huffman block using the fastloop + exact tail loop.

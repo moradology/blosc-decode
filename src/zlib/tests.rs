@@ -5,7 +5,10 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use std::io::Write;
 
-use super::{Error, ZlibScratch, adler32, adler32_scalar, decompress_into};
+use super::{
+    Error, ZlibScratch, adler32, adler32_scalar, crc32, decompress_gzip_into, decompress_into,
+    decompress_raw_into,
+};
 
 fn encode_zlib(data: &[u8], level: Compression) -> Vec<u8> {
     let mut enc = ZlibEncoder::new(Vec::new(), level);
@@ -492,4 +495,139 @@ fn public_error_and_scratch_traits() {
     let mut out = [0u8; 3];
     assert_eq!(decompress_into(&stream, &mut out, &mut cloned), Ok(3));
     assert_eq!(&out, b"abc");
+}
+
+#[test]
+fn crc32_matches_known_vectors() {
+    assert_eq!(crc32(b""), 0x0000_0000);
+    assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    let data: Vec<u8> = (0..1027).map(|i| (i * 31 + 7) as u8).collect();
+    // Reference bitwise IEEE 802.3 CRC-32.
+    let mut c = !0u32;
+    for &b in &data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if (c & 1) != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+    }
+    assert_eq!(crc32(&data), !c);
+}
+
+#[test]
+fn gzip_single_multi_member_and_optional_headers() {
+    use flate2::{Compression, GzBuilder, write::GzEncoder};
+    use std::io::Write;
+
+    let mut scratch = ZlibScratch::new();
+    let payload1: Vec<u8> = (0..4096).map(|i| ((i / 11) ^ (i * 3)) as u8).collect();
+    let payload2 = b"second concatenated gzip member!".to_vec();
+
+    // Member 1 with FEXTRA, FNAME, FCOMMENT, and FHCRC.
+    let mut m1 = Vec::new();
+    {
+        let mut enc = GzBuilder::new()
+            .filename("test.bin")
+            .comment("rfc1952 test")
+            .extra(b"XY\x02\x00ab".to_vec())
+            .write(&mut m1, Compression::default());
+        enc.write_all(&payload1).unwrap();
+        enc.finish().unwrap();
+    }
+    // Also inject FHCRC into m1 (bit 1 of FLG, CRC16 right before deflate stream).
+    let mut m1_hcrc = m1.clone();
+    m1_hcrc[3] |= 0x02;
+    // Header ends after: 10 + (2+6 FEXTRA) + (9 FNAME) + (13 FCOMMENT) = 40.
+    let hdr_end = 10 + 2 + 6 + "test.bin\0".len() + "rfc1952 test\0".len();
+    let hcrc = (crc32(&m1_hcrc[..hdr_end]) & 0xFFFF) as u16;
+    m1_hcrc.splice(hdr_end..hdr_end, hcrc.to_le_bytes());
+
+    let mut m2 = Vec::new();
+    {
+        let mut enc = GzEncoder::new(&mut m2, Compression::fast());
+        enc.write_all(&payload2).unwrap();
+        enc.finish().unwrap();
+    }
+
+    // Concatenated multi-member stream.
+    let mut multi = m1_hcrc.clone();
+    multi.extend_from_slice(&m2);
+    let mut expected = payload1.clone();
+    expected.extend_from_slice(&payload2);
+
+    let mut out = vec![0u8; expected.len()];
+    let n = decompress_gzip_into(&multi, &mut out, &mut scratch).unwrap();
+    assert_eq!(n, expected.len());
+    assert_eq!(out, expected);
+
+    // OutputTooSmall
+    let mut small = vec![0u8; expected.len() - 1];
+    assert_eq!(
+        decompress_gzip_into(&multi, &mut small, &mut scratch),
+        Err(Error::OutputTooSmall)
+    );
+
+    // Corrupt FHCRC -> BadChecksum
+    let mut bad_hcrc = m1_hcrc.clone();
+    bad_hcrc[hdr_end] ^= 1;
+    assert_eq!(
+        decompress_gzip_into(&bad_hcrc, &mut out, &mut scratch),
+        Err(Error::BadChecksum)
+    );
+
+    // Corrupt CRC32 -> BadChecksum
+    let mut bad_crc = m2.clone();
+    let len = bad_crc.len();
+    bad_crc[len - 8] ^= 1;
+    assert_eq!(
+        decompress_gzip_into(&bad_crc, &mut out, &mut scratch),
+        Err(Error::BadChecksum)
+    );
+
+    // Corrupt ISIZE -> BadChecksum
+    let mut bad_isize = m2.clone();
+    bad_isize[len - 1] ^= 1;
+    assert_eq!(
+        decompress_gzip_into(&bad_isize, &mut out, &mut scratch),
+        Err(Error::BadChecksum)
+    );
+
+    // Reserved FLG bits -> Malformed
+    let mut bad_flg = m2.clone();
+    bad_flg[3] |= 0x20;
+    assert_eq!(
+        decompress_gzip_into(&bad_flg, &mut out, &mut scratch),
+        Err(Error::Malformed)
+    );
+
+    // Trailing garbage -> Malformed
+    let mut trailing = m2.clone();
+    trailing.push(0x99);
+    assert_eq!(
+        decompress_gzip_into(&trailing, &mut out, &mut scratch),
+        Err(Error::Malformed)
+    );
+}
+
+#[test]
+fn raw_deflate_roundtrip() {
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::Write;
+
+    let payload = b"raw deflate payload repeated repeated repeated 1234567890".repeat(20);
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&payload).unwrap();
+    let mut comp = enc.finish().unwrap();
+    let raw_len = comp.len();
+    comp.extend_from_slice(b"TRAILING");
+
+    let mut scratch = ZlibScratch::new();
+    let mut out = vec![0u8; payload.len()];
+    let (consumed, written) = decompress_raw_into(&comp, &mut out, &mut scratch).unwrap();
+    assert_eq!(consumed, raw_len);
+    assert_eq!(written, payload.len());
+    assert_eq!(out, payload);
 }
