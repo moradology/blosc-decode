@@ -885,6 +885,7 @@ pub(crate) fn decompress_into(
         return Err(Error::Malformed);
     }
 
+    let window_size = 1usize << (cinfo + 8);
     let deflate_src = &src[2..src.len() - 4];
     let mut in_pos: usize = 0;
     let mut out_pos: usize = 0;
@@ -937,6 +938,7 @@ pub(crate) fn decompress_into(
                     &scratch.litlen_table,
                     &scratch.offset_table,
                     scratch.has_double,
+                    window_size,
                 )?;
             }
 
@@ -1031,6 +1033,7 @@ pub(crate) fn decompress_into(
                     &scratch.litlen_table,
                     &scratch.offset_table,
                     scratch.has_double,
+                    window_size,
                 )?;
             }
 
@@ -1071,6 +1074,7 @@ fn decode_huffman_block(
     litlen_table: &[u32; LITLEN_TABLE_SIZE],
     offset_table: &[u32; OFFSET_TABLE_SIZE],
     has_double: bool,
+    window_size: usize,
 ) -> Result<(), Error> {
     let mut in_pos = *in_pos_io;
     let mut bitbuf = *bitbuf_io;
@@ -1101,6 +1105,7 @@ fn decode_huffman_block(
                     &mut out_pos,
                     litlen_table,
                     offset_table,
+                    window_size,
                 )?
             }
         } else {
@@ -1116,6 +1121,7 @@ fn decode_huffman_block(
                     &mut out_pos,
                     litlen_table,
                     offset_table,
+                    window_size,
                 )?
             }
         };
@@ -1134,6 +1140,7 @@ fn decode_huffman_block(
                 &mut out_pos,
                 litlen_table,
                 offset_table,
+                window_size,
             )?
         } else {
             decode_huffman_fastloop_safe::<false>(
@@ -1145,6 +1152,7 @@ fn decode_huffman_block(
                 &mut out_pos,
                 litlen_table,
                 offset_table,
+                window_size,
             )?
         };
     }
@@ -1164,6 +1172,7 @@ fn decode_huffman_block(
             &mut out_pos,
             litlen_table,
             offset_table,
+            window_size,
         )?;
     }
 
@@ -1186,6 +1195,7 @@ fn decode_huffman_fastloop_safe<const HAS_DOUBLE: bool>(
     out_pos_io: &mut usize,
     litlen_table: &[u32; LITLEN_TABLE_SIZE],
     offset_table: &[u32; OFFSET_TABLE_SIZE],
+    window_size: usize,
 ) -> Result<bool, Error> {
     const FASTLOOP_IN_MARGIN: usize = 32;
     const FASTLOOP_OUT_MARGIN: usize = 258 + 64 + 32;
@@ -1355,7 +1365,7 @@ fn decode_huffman_fastloop_safe<const HAS_DOUBLE: bool>(
                 + ((saved_dist.wrapping_shr((oentry >> 8) & 0xF) as usize)
                     & EXTRA_MASK[((oentry >> 12) & 0xF) as usize]);
 
-            if dist.wrapping_sub(1) >= out_pos {
+            if dist.wrapping_sub(1) >= out_pos.min(window_size) {
                 return Err(Error::Malformed);
             }
 
@@ -1391,6 +1401,7 @@ fn decode_huffman_tail(
     out_pos_io: &mut usize,
     litlen_table: &[u32; LITLEN_TABLE_SIZE],
     offset_table: &[u32; OFFSET_TABLE_SIZE],
+    window_size: usize,
 ) -> Result<(), Error> {
     let mut in_pos = *in_pos_io;
     let mut bitbuf = *bitbuf_io;
@@ -1476,7 +1487,7 @@ fn decode_huffman_tail(
             + ((saved_dist.wrapping_shr((oentry >> 8) & 0xF) as usize)
                 & EXTRA_MASK[((oentry >> 12) & 0xF) as usize]);
 
-        if dist == 0 || dist > out_pos {
+        if dist == 0 || dist > out_pos || dist > window_size {
             return Err(Error::Malformed);
         }
         if out_pos + length > dst.len() {

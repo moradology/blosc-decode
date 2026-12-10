@@ -1030,7 +1030,7 @@ fn scratch_traits_and_reusable_entry_points() {
     );
 
     // Clone returns a fresh empty `Scratch` without copying stale scratch bytes.
-    scratch.ensure_len(4096);
+    scratch.ensure_len(4096).unwrap();
     assert!(scratch.allocated_bytes() >= 4096);
     let cloned = scratch.clone();
     assert_eq!(cloned.allocated_bytes(), 0);
@@ -1045,7 +1045,7 @@ fn scratch_traits_and_reusable_entry_points() {
     assert_eq!(scratch.block_scratch.capacity(), 0);
 
     // `clear` releases everything (`allocated_bytes() == 0`).
-    scratch.ensure_len(128);
+    scratch.ensure_len(128).unwrap();
     assert!(scratch.allocated_bytes() >= 128);
     scratch.clear();
     assert_eq!(scratch.allocated_bytes(), 0);
@@ -1189,7 +1189,7 @@ fn scratch_recovers_cleanly_after_codec_errors_and_cross_codec_reuse() {
     assert!(scratch.allocated_bytes() > ZLIB_WORKSPACE_BYTES);
 
     // `shrink_to` trims `block_scratch` while preserving cached `zlib` and `zstd` states.
-    scratch.ensure_len(8192);
+    scratch.ensure_len(8192).unwrap();
     assert!(scratch.allocated_bytes() >= 8192 + ZLIB_WORKSPACE_BYTES + ZSTD_WORKSPACE_BYTES);
     scratch.shrink_to(0);
     assert_eq!(
@@ -1378,4 +1378,97 @@ fn standard_traits_const_limits_and_header_nblocks() {
     assert_eq!(alloc::format!("{}", Filter::None), "none");
     assert_eq!(alloc::format!("{}", Filter::Shuffle), "shuffle");
     assert_eq!(alloc::format!("{}", Filter::BitShuffle), "bitshuffle");
+}
+
+#[test]
+fn ensure_len_propagates_capacity_overflow() {
+    let mut scratch = Scratch::new();
+    let too_large = (isize::MAX as usize) + 1;
+    assert_eq!(
+        scratch.ensure_len(too_large),
+        Err(Error::WorkingLimitExceeded {
+            required: too_large,
+            limit: isize::MAX as usize,
+        })
+    );
+    assert_eq!(scratch.block_scratch.capacity(), 0);
+}
+
+#[test]
+fn small_trailing_block_does_not_allocate_max_block_len() {
+    // Regression test: when `blocksize` exceeds `isize::MAX` on 32-bit targets (here ~2 GiB)
+    // and decode limits are explicitly raised, decoding a small trailing block must size
+    // `block_scratch` from the current block's `bsize` (or `needed` for verbatim bitshuffle),
+    // not `self.max_block_len()`.
+    let raised = DecodeLimits::new(u32::MAX as usize).with_max_working_bytes(usize::MAX);
+
+    // 1. Verbatim bitshuffle trailing block with non-standard `typesize = 3`, `bsize = 24`.
+    {
+        let blocksize: u32 = 0x8000_0001; // divisible by 3, > i32::MAX
+        let trailing: u32 = 24; // 8 elements of 3 bytes -> bitshuffled, needed = 24
+        let nbytes = blocksize + trailing;
+        let flags = BLOSC_DOBITSHUFFLE | BLOSC_NON_SPLIT;
+        let bstart0: u32 = 24;
+        let bstart1: u32 = 28; // block 0 is a 4-byte zero-run stream
+        let cbytes: u32 = bstart1 + 4 + trailing;
+
+        let mut buf = Vec::with_capacity(cbytes as usize);
+        buf.extend_from_slice(&[2, 1, flags, 3]);
+        buf.extend_from_slice(&nbytes.to_le_bytes());
+        buf.extend_from_slice(&blocksize.to_le_bytes());
+        buf.extend_from_slice(&cbytes.to_le_bytes());
+        buf.extend_from_slice(&bstart0.to_le_bytes());
+        buf.extend_from_slice(&bstart1.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // block 0: zero run
+        buf.extend_from_slice(&trailing.to_le_bytes()); // block 1: verbatim
+        let payload: Vec<u8> = (0..trailing as u8).collect();
+        buf.extend_from_slice(&payload);
+
+        let chunk = Chunk::open(&buf, raised).unwrap();
+        assert_eq!(chunk.nblocks(), 2);
+        assert_eq!(chunk.max_block_len(), blocksize as usize);
+        assert_eq!(
+            chunk.block_range(1).map(|r| r.len()),
+            Some(trailing as usize)
+        );
+
+        let mut out = vec![0u8; trailing as usize];
+        let mut scratch = Scratch::new();
+        assert_eq!(chunk.decode_block_into(1, &mut out, &mut scratch), Ok(24));
+        assert_eq!(scratch.block_scratch.capacity(), trailing as usize);
+    }
+
+    // 2. Staged compressed-shuffle trailing block (`typesize = 4`, `bsize = 16`).
+    {
+        let blocksize: u32 = 0x8000_0000; // divisible by 4, > i32::MAX
+        let trailing: u32 = 16; // 4 elements of 4 bytes; partial trailing block is unsplit
+        let nbytes = blocksize + trailing;
+        let flags = BLOSC_DOSHUFFLE | BLOSC_NON_SPLIT;
+        // BloscLZ stream decoding to 16 bytes of 0x5A: 1 literal (0x5A) + match(len=15, dist=1).
+        let blosclz_payload: [u8; 5] = [0x00, 0x5A, 7 << 5, 6, 0];
+        let bstart0: u32 = 24;
+        let bstart1: u32 = 28; // block 0 is a 4-byte zero-run stream
+        let cbytes: u32 = bstart1 + 4 + blosclz_payload.len() as u32;
+
+        let mut buf = Vec::with_capacity(cbytes as usize);
+        buf.extend_from_slice(&[2, 1, flags, 4]);
+        buf.extend_from_slice(&nbytes.to_le_bytes());
+        buf.extend_from_slice(&blocksize.to_le_bytes());
+        buf.extend_from_slice(&cbytes.to_le_bytes());
+        buf.extend_from_slice(&bstart0.to_le_bytes());
+        buf.extend_from_slice(&bstart1.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // block 0: zero run
+        buf.extend_from_slice(&(blosclz_payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&blosclz_payload);
+
+        let chunk = Chunk::open(&buf, raised).unwrap();
+        assert_eq!(chunk.nblocks(), 2);
+        assert_eq!(chunk.max_block_len(), blocksize as usize);
+
+        let mut out = vec![0u8; trailing as usize];
+        let mut scratch = Scratch::new();
+        assert_eq!(chunk.decode_block_into(1, &mut out, &mut scratch), Ok(16));
+        assert_eq!(out, [0x5A; 16]);
+        assert_eq!(scratch.block_scratch.capacity(), trailing as usize);
+    }
 }

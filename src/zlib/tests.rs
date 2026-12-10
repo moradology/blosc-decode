@@ -371,3 +371,104 @@ fn rejects_malformed_and_edge_errors() {
         Err(Error::Malformed)
     );
 }
+
+#[test]
+fn rejects_match_distance_outside_declared_cinfo_window() {
+    /// Craft a valid RFC 1950/1951 fixed-Huffman zlib stream with the given `cinfo` (`0..=7`),
+    /// emitting `prefix_len` distinct literals, then one length-3 match at `dist`, then
+    /// `suffix_len` trailing literals, followed by EOB and a valid Adler-32 trailer.
+    fn craft_fixed_window_stream(
+        cinfo: u8,
+        prefix_len: usize,
+        dist: usize,
+        suffix_len: usize,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let cmf = (cinfo << 4) | 8;
+        let flg = ((31 - ((cmf as u16 * 256) % 31)) % 31) as u8;
+        let mut bw = BitWriter {
+            out: vec![cmf, flg],
+            bitbuf: 0,
+            bits: 0,
+        };
+        bw.write_bits(1, 1); // BFINAL = 1
+        bw.write_bits(1, 2); // BTYPE = 01 (fixed Huffman)
+
+        let mut expected = Vec::with_capacity(prefix_len + 3 + suffix_len);
+        // Literals in 0..=143 use 8-bit fixed codes `48 + sym` (MSB-first).
+        for i in 0..prefix_len {
+            let b = (i % 100) as u8 + 1;
+            bw.write_bits((48u8 + b).reverse_bits() as u32, 8);
+            expected.push(b);
+        }
+
+        // Length 3 is fixed symbol 257: 7-bit code 0b0000001 -> reversed 0b1000000 (64).
+        bw.write_bits(0b100_0000, 7);
+
+        // Encode distance using RFC 1951 fixed 5-bit distance code + extra bits.
+        let (dsym, extra_bits, extra_val): (u8, u32, u32) = match dist {
+            193..=256 => (15, 6, (dist - 193) as u32),
+            257..=384 => (16, 7, (dist - 257) as u32),
+            385..=512 => (17, 7, (dist - 385) as u32),
+            513..=768 => (18, 8, (dist - 513) as u32),
+            _ => unreachable!("test distance {dist} not covered"),
+        };
+        bw.write_bits((dsym.reverse_bits() >> 3) as u32, 5);
+        bw.write_bits(extra_val, extra_bits);
+        for _ in 0..3 {
+            let b = expected[expected.len() - dist];
+            expected.push(b);
+        }
+
+        for i in 0..suffix_len {
+            let b = ((i + 7) % 100) as u8 + 1;
+            bw.write_bits((48u8 + b).reverse_bits() as u32, 8);
+            expected.push(b);
+        }
+
+        // EOB (symbol 256): 7-bit code 0.
+        bw.write_bits(0, 7);
+        let stream = bw.finish(&expected);
+        (stream, expected)
+    }
+
+    let mut scratch = ZlibScratch::new();
+
+    // Tail path (`dst.len() <= FASTLOOP_OUT_MARGIN`): CINFO=0 declares a 256-byte window.
+    {
+        let (ok_stream, expected) = craft_fixed_window_stream(0, 257, 256, 0);
+        let mut out = vec![0u8; expected.len()];
+        assert_eq!(
+            decompress_into(&ok_stream, &mut out, &mut scratch),
+            Ok(expected.len())
+        );
+        assert_eq!(out, expected);
+
+        let (bad_stream, expected) = craft_fixed_window_stream(0, 257, 257, 0);
+        let mut out = vec![0u8; expected.len()];
+        assert_eq!(
+            decompress_into(&bad_stream, &mut out, &mut scratch),
+            Err(Error::Malformed)
+        );
+    }
+
+    // Fastloop path (both AVX2+BMI2 when `simd` is enabled and safe fastloop otherwise):
+    // suffix of 400 bytes keeps the match well inside the fastloop margins.
+    for (cinfo, window) in [(0u8, 256usize), (1u8, 512usize)] {
+        let prefix_len = window + 1;
+
+        let (ok_stream, expected) = craft_fixed_window_stream(cinfo, prefix_len, window, 400);
+        let mut out = vec![0u8; expected.len()];
+        assert_eq!(
+            decompress_into(&ok_stream, &mut out, &mut scratch),
+            Ok(expected.len())
+        );
+        assert_eq!(out, expected);
+
+        let (bad_stream, expected) = craft_fixed_window_stream(cinfo, prefix_len, window + 1, 400);
+        let mut out = vec![0u8; expected.len()];
+        assert_eq!(
+            decompress_into(&bad_stream, &mut out, &mut scratch),
+            Err(Error::Malformed)
+        );
+    }
+}

@@ -626,14 +626,18 @@ impl Scratch {
 
     /// Grow the block scratch to at least `len` bytes, allocating exactly (no amortized
     /// doubling) so its capacity stays within the working-memory estimate.
-    fn ensure_len(&mut self, len: usize) {
-        if self.block_scratch.capacity() == 0 {
-            self.block_scratch = alloc::vec![0u8; len];
-        } else if self.block_scratch.len() < len {
+    fn ensure_len(&mut self, len: usize) -> Result<(), Error> {
+        if self.block_scratch.len() < len {
             let have = self.block_scratch.len();
-            self.block_scratch.reserve_exact(len - have);
+            if self.block_scratch.try_reserve_exact(len - have).is_err() {
+                return Err(Error::WorkingLimitExceeded {
+                    required: len,
+                    limit: isize::MAX as usize,
+                });
+            }
             self.block_scratch.resize(len, 0);
         }
+        Ok(())
     }
 }
 
@@ -1041,7 +1045,7 @@ impl<'a> Chunk<'a> {
                         // so `unbitshuffle_slice` stays within the working-memory budget.
                         let needed = unbitshuffle_scratch_len(comp_slice.len(), typesize);
                         if needed > 0 {
-                            scratch.ensure_len(self.max_block_len());
+                            scratch.ensure_len(needed)?;
                         }
                         unbitshuffle_slice(
                             comp_slice,
@@ -1089,7 +1093,7 @@ impl<'a> Chunk<'a> {
                     StreamSlice::Compressed(comp_slice) => {
                         any_non_zero = true;
                         if !scratch_ready {
-                            scratch.ensure_len(self.max_block_len().max(bsize));
+                            scratch.ensure_len(bsize)?;
                             scratch_ready = true;
                         }
                         let start = k * stream_uncomp;
@@ -1118,7 +1122,7 @@ impl<'a> Chunk<'a> {
 
             if any_zero {
                 if !scratch_ready {
-                    scratch.ensure_len(self.max_block_len().max(bsize));
+                    scratch.ensure_len(bsize)?;
                 }
                 for (k, &src_kind) in plane_srcs[..nstreams].iter().enumerate() {
                     if matches!(src_kind, PlaneSrc::Zero) {
@@ -1181,7 +1185,7 @@ impl<'a> Chunk<'a> {
         // Decode into scratch whenever a filter follows or several streams could fail part-way.
         let staged = filter != Filter::None || nstreams > 1;
         if staged {
-            scratch.ensure_len(self.max_block_len().max(bsize));
+            scratch.ensure_len(bsize)?;
         }
         let block_dst = if staged {
             &mut scratch.block_scratch[..bsize]

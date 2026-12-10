@@ -236,6 +236,7 @@ pub(super) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
     out_pos_io: &mut usize,
     litlen_table: &[u32; LITLEN_TABLE_SIZE],
     offset_table: &[u32; OFFSET_TABLE_SIZE],
+    window_size: usize,
 ) -> Result<bool, Error> {
     const FASTLOOP_IN_MARGIN: usize = 32;
     const FASTLOOP_OUT_MARGIN: usize = 258 + 64 + 32;
@@ -439,7 +440,7 @@ pub(super) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
 
             // SAFETY: `out_ptr >= out_base`.
             let written = unsafe { out_ptr.offset_from(out_base) } as usize;
-            if dist.wrapping_sub(1) >= written {
+            if dist.wrapping_sub(1) >= written.min(window_size) {
                 return Err(Error::Malformed);
             }
 
