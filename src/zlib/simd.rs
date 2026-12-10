@@ -38,8 +38,8 @@ pub(super) unsafe fn adler32_avx2(data: &[u8]) -> u32 {
         9, 8, 7, 6, 5, 4, 3, 2, 1,
     );
 
-    // 160 blocks * 32 bytes = 5120 bytes per reduction chunk (divisible by 4 for 4x unroll).
-    const MAX_BLOCKS_PER_CHUNK: usize = 160;
+    // 172 blocks * 32 bytes = 5504 bytes per reduction chunk (<= NMAX 5552, divisible by 4).
+    const MAX_BLOCKS_PER_CHUNK: usize = 172;
 
     let mut ptr = data.as_ptr();
     let mut rem = data.len();
@@ -186,6 +186,32 @@ unsafe fn refill_ptr(in_ptr: &mut *const u8, bitbuf: &mut u64, bits: &mut u32) {
     *bits |= 56;
 }
 
+/// 16-byte-aligned `vpshufb` shuffle masks to tile a `d`-byte pattern (`1 <= d < 16`) across 16 bytes.
+#[repr(align(16))]
+struct AlignedShuf([[u8; 16]; 16]);
+
+const SMALL_DIST_SHUF: AlignedShuf = AlignedShuf([
+    [0; 16],                                               // d = 0 (unused)
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],      // d = 1
+    [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],      // d = 2 (step 16)
+    [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0],      // d = 3 (step 15)
+    [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3],      // d = 4 (step 16)
+    [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0],      // d = 5 (step 15)
+    [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3],      // d = 6 (step 12)
+    [0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1],      // d = 7 (step 14)
+    [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7],      // d = 8 (step 16)
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6],      // d = 9 (step 9)
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5],      // d = 10 (step 10)
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 1, 2, 3, 4],     // d = 11 (step 11)
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3],    // d = 12 (step 12)
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2],   // d = 13 (step 13)
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0, 1],  // d = 14 (step 14)
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0], // d = 15 (step 15)
+]);
+
+/// Largest multiple of `d` that is `<= 16` (advance step for tiled 16-byte `vpshufb` stores).
+const SMALL_DIST_STEP: [u8; 16] = [0, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11, 12, 13, 14, 15];
+
 /// AVX2+BMI2 DEFLATE Huffman fastloop with optional 2-symbol double-literal packing,
 /// BMI2 `bzhi`+`shrx` bit extraction, early `offset_table` preload, and 64-byte AVX2 match copies.
 ///
@@ -212,7 +238,7 @@ pub(super) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
     offset_table: &[u32; OFFSET_TABLE_SIZE],
 ) -> Result<bool, Error> {
     const FASTLOOP_IN_MARGIN: usize = 32;
-    const FASTLOOP_OUT_MARGIN: usize = 258 + 64 + 16;
+    const FASTLOOP_OUT_MARGIN: usize = 258 + 64 + 32;
 
     if src.len() <= FASTLOOP_IN_MARGIN || dst.len() <= FASTLOOP_OUT_MARGIN {
         return Ok(false);
@@ -445,20 +471,23 @@ pub(super) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
                     _mm256_storeu_si256(out_ptr.add(32).cast::<__m256i>(), v1);
                 }
                 if length > 64 {
-                    // SAFETY: `out_ptr + 64` is within `dst`; loop writes 32-byte wild chunks within slack.
+                    // SAFETY: `out_ptr + 64` is within `dst`; 64-byte unrolled loop writes within
+                    // the 96-byte slack past `match_end` (`FASTLOOP_OUT_MARGIN = 258 + 96`).
                     unsafe {
                         let mut d = out_ptr.add(64);
                         let mut s = match_ptr.add(64);
                         while d < match_end {
-                            let v = _mm256_loadu_si256(s.cast::<__m256i>());
-                            _mm256_storeu_si256(d.cast::<__m256i>(), v);
-                            s = s.add(32);
-                            d = d.add(32);
+                            let v0 = _mm256_loadu_si256(s.cast::<__m256i>());
+                            _mm256_storeu_si256(d.cast::<__m256i>(), v0);
+                            let v1 = _mm256_loadu_si256(s.add(32).cast::<__m256i>());
+                            _mm256_storeu_si256(d.add(32).cast::<__m256i>(), v1);
+                            s = s.add(64);
+                            d = d.add(64);
                         }
                     }
                 }
             } else if dist == 1 {
-                // Unconditional 64-byte AVX2 broadcast fill for RLE runs.
+                // Unconditional 64-byte AVX2 broadcast fill + 64-byte unrolled tail for RLE runs.
                 // SAFETY: `match_ptr == out_ptr - 1 >= out_base`, `out_ptr + 64 <= dst.len()`.
                 unsafe {
                     let v = _mm256_set1_epi8(*match_ptr as i8);
@@ -468,12 +497,14 @@ pub(super) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
                         let mut d = out_ptr.add(64);
                         while d < match_end {
                             _mm256_storeu_si256(d.cast::<__m256i>(), v);
-                            d = d.add(32);
+                            _mm256_storeu_si256(d.add(32).cast::<__m256i>(), v);
+                            d = d.add(64);
                         }
                     }
                 }
             } else if dist >= 16 {
-                // Overlapping `16 <= dist < 32`: two 16-byte SSE2 copies never alias.
+                // Overlapping `16 <= dist < 32`: sequential 16-byte SSE2 copies never alias;
+                // unroll 32 bytes per tail step (valid because the 2nd load reads <= `d + 16`).
                 // SAFETY: `match_ptr + 16 <= out_ptr`, `out_ptr + 32 <= dst.len()`.
                 unsafe {
                     let v0 = _mm_loadu_si128(match_ptr.cast::<__m128i>());
@@ -484,35 +515,49 @@ pub(super) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
                         let mut d = out_ptr.add(32);
                         let mut s = match_ptr.add(32);
                         while d < match_end {
-                            let v = _mm_loadu_si128(s.cast::<__m128i>());
-                            _mm_storeu_si128(d.cast::<__m128i>(), v);
-                            s = s.add(16);
-                            d = d.add(16);
+                            let a = _mm_loadu_si128(s.cast::<__m128i>());
+                            _mm_storeu_si128(d.cast::<__m128i>(), a);
+                            let b = _mm_loadu_si128(s.add(16).cast::<__m128i>());
+                            _mm_storeu_si128(d.add(16).cast::<__m128i>(), b);
+                            s = s.add(32);
+                            d = d.add(32);
                         }
                     }
                 }
             } else {
-                // Overlapping `2 <= dist < 16`: copy `dist` bytes then double until `16 <= period <= 30`,
-                // then 32-byte wild copies.
-                // SAFETY: `match_ptr >= out_base` and `out_ptr + length + 32 <= dst.len()`.
+                // Overlapping `2 <= dist < 16`: single-instruction `vpshufb` pattern expansion.
+                // Promote `step == 16` (`dist` in `{2, 4, 8}`) to 32B/64B AVX2 broadcast stores.
+                // SAFETY: `match_ptr >= out_base` and `match_ptr + 16 <= out_ptr + 16 < dst.len()`
+                // (all bytes in `dst` are initialized, and `vpshufb` only selects `0..dist`).
                 unsafe {
-                    let mut d = out_ptr;
-                    for i in 0..dist {
-                        *d.add(i) = *match_ptr.add(i);
-                    }
-                    let mut period = dist;
-                    while period < 16 {
-                        for i in 0..period {
-                            *d.add(period + i) = *d.add(i);
+                    let raw = _mm_loadu_si128(match_ptr.cast::<__m128i>());
+                    let mask = _mm_load_si128(SMALL_DIST_SHUF.0[dist].as_ptr().cast::<__m128i>());
+                    let pat16 = _mm_shuffle_epi8(raw, mask);
+                    let step = SMALL_DIST_STEP[dist] as usize;
+                    if step == 16 {
+                        let pat32 = _mm256_broadcastsi128_si256(pat16);
+                        _mm256_storeu_si256(out_ptr.cast::<__m256i>(), pat32);
+                        _mm256_storeu_si256(out_ptr.add(32).cast::<__m256i>(), pat32);
+                        if length > 64 {
+                            let mut d = out_ptr.add(64);
+                            while d < match_end {
+                                _mm256_storeu_si256(d.cast::<__m256i>(), pat32);
+                                _mm256_storeu_si256(d.add(32).cast::<__m256i>(), pat32);
+                                d = d.add(64);
+                            }
                         }
-                        period *= 2;
-                    }
-                    let s = d;
-                    d = d.add(period);
-                    while d < match_end {
-                        let v = _mm256_loadu_si256(s.cast::<__m256i>());
-                        _mm256_storeu_si256(d.cast::<__m256i>(), v);
-                        d = d.add(period);
+                    } else {
+                        _mm_storeu_si128(out_ptr.cast::<__m128i>(), pat16);
+                        if length > step {
+                            _mm_storeu_si128(out_ptr.add(step).cast::<__m128i>(), pat16);
+                            if length > step * 2 {
+                                let mut d = out_ptr.add(step * 2);
+                                while d < match_end {
+                                    _mm_storeu_si128(d.cast::<__m128i>(), pat16);
+                                    d = d.add(step);
+                                }
+                            }
+                        }
                     }
                 }
             }

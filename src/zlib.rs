@@ -1,6 +1,6 @@
 //! Pure-Rust, zero-allocation 1-shot RFC 1950 (zlib) + RFC 1951 (DEFLATE) decoder.
 //!
-//! Designed around a reusable [`ZlibScratch`] workspace (`~9 KiB`, fits in L1d) and a
+//! Designed around a reusable [`ZlibScratch`] workspace (`~14 KiB`, fits in L1d) and a
 //! `libdeflate`-style packed `u32` Huffman decode table with branchless 64-bit bitbuffer refill.
 //! Default builds are 100% `#![forbid(unsafe_code)]`; enabling `--features simd` on `x86_64`
 //! adds runtime-dispatched AVX2 Adler-32.
@@ -25,8 +25,8 @@ pub(crate) enum Error {
     BadChecksum,
 }
 
-// Huffman table dimensions: 10-bit litlen root (4 KiB) + 8-bit offset root (1 KiB)
-// keeps table rebuilds fast on small Blosc split streams while staying hot in L1d.
+// Huffman table dimensions: 11-bit litlen root (8 KiB) + 9-bit offset root (2 KiB)
+// keeps table rebuilds fast via sequential doubling while staying hot in L1d.
 const PRECODE_TABLEBITS: usize = 7;
 const PRECODE_TABLE_SIZE: usize = 1 << PRECODE_TABLEBITS; // 128
 
@@ -41,9 +41,10 @@ pub(super) const OFFSET_TABLEMASK: usize = (1 << OFFSET_TABLEBITS) - 1;
 pub(super) const OFFSET_TABLE_SIZE: usize = (1 << OFFSET_TABLEBITS) + 256; // 768
 
 // Packed `u32` entry flags for `litlen_table`:
-// - Literal:  HUFFDEC_LITERAL | (byte << 16) | cw_len
-// - Length:   (cw_len << 25) | (len_base << 16) | (extra_mask << 8) | (cw_len + extra)
-//             (cw_len in 1..=10, len_base in 3..=258, extra_mask in 0..=31, total_bits in 1..=15)
+// - Literal (1-sym): HUFFDEC_LITERAL | (1 << 24) | (lit0 << 8) | cw_len
+// - Literal (2-sym): HUFFDEC_LITERAL | (2 << 24) | (lit1 << 16) | (lit0 << 8) | (len0 + len1)
+// - Length:          (cw_len << 25) | (len_base << 16) | (extra_mask << 8) | (cw_len + extra)
+//                    (cw_len in 1..=11, len_base in 3..=258, extra_mask in 0..=31, total_bits in 1..=16)
 // - EOB:      HUFFDEC_EXCEPTIONAL | cw_len                      (cw_len >= 1)
 // - Invalid:  HUFFDEC_EXCEPTIONAL                               (cw_len == 0)
 // - Subtable: HUFFDEC_EXCEPTIONAL | HUFFDEC_SUBTABLE_POINTER
@@ -54,7 +55,7 @@ pub(super) const HUFFDEC_SUBTABLE_POINTER: u32 = 0x2000_0000;
 
 // Packed `u32` entry flags for `offset_table`:
 // - Direct:   (dist_base << 16) | (extra << 12) | (cw_len << 8) | (cw_len + extra)
-//             (dist_base in 1..=24577 < 32768, extra in 0..=13, cw_len in 1..=8, total in 1..=21)
+//             (dist_base in 1..=24577 < 32768, extra in 0..=13, cw_len in 1..=9, total in 1..=22)
 // - Invalid:  0                                                 (dist_base == 0 -> rejected)
 // - Subtable: OFFSET_SUBTABLE_POINTER | (sub_start << 16) | (sub_bits << 8) | OFFSET_TABLEBITS
 const OFFSET_SUBTABLE_POINTER: u32 = 0x8000_0000;
@@ -168,7 +169,7 @@ fn adler32_scalar(data: &[u8]) -> u32 {
         let mut s1_acc: u32 = 0;
         let mut s2_w: u32 = 0;
 
-        // Process up to 16 blocks (256 bytes) per u16 batch: max weighted lane <= 16 * 255 * 16 = 65280 <= u16::MAX.
+        // Process up to 8 blocks (128 bytes) per u16 batch: max weighted lane <= 8 * 255 * 24 = 48960 <= u16::MAX.
         for batch in blocks.chunks(8) {
             let mut vw = [0u16; 8];
             for b in batch {
@@ -552,7 +553,38 @@ fn build_litlen_table(lens: &[u8], table: &mut [u32; LITLEN_TABLE_SIZE]) -> Resu
         }
     }
 
-    let do_double = min_lit_len.saturating_mul(2) <= LITLEN_TABLEBITS;
+    // Only pack 2-symbol double-literals when they cover a meaningful fraction (>= 12.5%) of the
+    // root table probability mass; otherwise skip the cross-product and run the 1-byte literal fastpath.
+    let do_double = if min_lit_len.saturating_mul(2) <= LITLEN_TABLEBITS {
+        let mut lit_count = [0usize; LITLEN_TABLEBITS + 1];
+        for &l in lens.iter().take(256) {
+            let lu = l as usize;
+            if lu != 0 && lu <= LITLEN_TABLEBITS {
+                lit_count[lu] += 1;
+            }
+        }
+        let max_l = LITLEN_TABLEBITS - min_lit_len;
+        let mut double_slots = 0usize;
+        for l1 in min_lit_len..=max_l {
+            let c1 = lit_count[l1];
+            if c1 == 0 {
+                continue;
+            }
+            for (l2, &c2) in lit_count
+                .iter()
+                .enumerate()
+                .take(LITLEN_TABLEBITS - l1 + 1)
+                .skip(min_lit_len)
+            {
+                if c2 != 0 {
+                    double_slots += c1 * c2 * (1usize << (LITLEN_TABLEBITS - l1 - l2));
+                }
+            }
+        }
+        double_slots >= (ROOT_SIZE >> 3)
+    } else {
+        false
+    };
     let max_double_l = if do_double {
         LITLEN_TABLEBITS - min_lit_len
     } else {
@@ -701,7 +733,7 @@ fn build_litlen_table(lens: &[u8], table: &mut [u32; LITLEN_TABLE_SIZE]) -> Resu
     Ok(do_double)
 }
 
-/// Build the offset decode table (`8`-bit root + subtables).
+/// Build the offset decode table (`9`-bit root + subtables).
 fn build_offset_table(lens: &[u8], table: &mut [u32; OFFSET_TABLE_SIZE]) -> Result<(), Error> {
     build_huffman_table(
         lens,
@@ -1058,7 +1090,7 @@ fn decode_huffman_block(
     let mut out_pos = *out_pos_io;
 
     const FASTLOOP_IN_MARGIN: usize = 32;
-    const FASTLOOP_OUT_MARGIN: usize = 258 + 64 + 16;
+    const FASTLOOP_OUT_MARGIN: usize = 258 + 64 + 32;
 
     let mut hit_eob = false;
 
@@ -1250,98 +1282,134 @@ fn decode_huffman_block(
     debug_assert!(bits <= 63);
     bitbuf &= (1u64 << bits) - 1;
 
-    // --- Exact tail/slow loop ---
+    // --- Exact tail/slow loop (outlined so fastloop keeps minimal stack/register pressure) ---
     if !hit_eob {
-        loop {
-            refill_slow(src, &mut in_pos, &mut bitbuf, &mut bits);
+        decode_huffman_tail(
+            src,
+            &mut in_pos,
+            &mut bitbuf,
+            &mut bits,
+            dst,
+            &mut out_pos,
+            litlen_table,
+            offset_table,
+        )?;
+    }
 
-            let mut entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
-            if (entry & HUFFDEC_EXCEPTIONAL) != 0 && (entry & HUFFDEC_SUBTABLE_POINTER) != 0 {
-                if bits < LITLEN_TABLEBITS as u32 {
-                    return Err(Error::Malformed);
-                }
-                bitbuf >>= LITLEN_TABLEBITS;
-                bits -= LITLEN_TABLEBITS as u32;
-                let sub_start = ((entry >> 16) & 0x1FFF) as usize;
-                let sub_mask = EXTRA_MASK[((entry >> 8) & 0xF) as usize];
-                entry = litlen_table[sub_start + ((bitbuf as usize) & sub_mask)];
-            }
+    *in_pos_io = in_pos;
+    *bitbuf_io = bitbuf;
+    *bits_io = bits;
+    *out_pos_io = out_pos;
+    Ok(())
+}
 
-            if (entry as i32) < 0 {
-                let cw_len = entry & 0xFF;
-                if bits < cw_len {
-                    return Err(Error::Malformed);
-                }
-                let count = ((entry >> 24) & 3) as usize;
-                if out_pos + count > dst.len() {
-                    return Err(Error::OutputTooSmall);
-                }
-                bitbuf >>= cw_len;
-                bits -= cw_len;
-                dst[out_pos] = (entry >> 8) as u8;
-                if count == 2 {
-                    dst[out_pos + 1] = (entry >> 16) as u8;
-                }
-                out_pos += count;
-                continue;
-            }
+/// Exact byte-by-byte tail/fallback Huffman decoder for the final bytes of a block or tiny inputs.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn decode_huffman_tail(
+    src: &[u8],
+    in_pos_io: &mut usize,
+    bitbuf_io: &mut u64,
+    bits_io: &mut u32,
+    dst: &mut [u8],
+    out_pos_io: &mut usize,
+    litlen_table: &[u32; LITLEN_TABLE_SIZE],
+    offset_table: &[u32; OFFSET_TABLE_SIZE],
+) -> Result<(), Error> {
+    let mut in_pos = *in_pos_io;
+    let mut bitbuf = *bitbuf_io;
+    let mut bits = *bits_io;
+    let mut out_pos = *out_pos_io;
 
-            if (entry & HUFFDEC_EXCEPTIONAL) != 0 {
-                let cw_len = entry & 0xFF;
-                if cw_len == 0 || bits < cw_len {
-                    return Err(Error::Malformed);
-                }
-                bitbuf >>= cw_len;
-                bits -= cw_len;
-                break;
-            }
+    loop {
+        refill_slow(src, &mut in_pos, &mut bitbuf, &mut bits);
 
-            let total_bits = entry & 0xFF;
-            if bits < total_bits {
+        let mut entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+        if (entry & HUFFDEC_EXCEPTIONAL) != 0 && (entry & HUFFDEC_SUBTABLE_POINTER) != 0 {
+            if bits < LITLEN_TABLEBITS as u32 {
                 return Err(Error::Malformed);
             }
-            let saved_len = bitbuf;
-            bitbuf >>= total_bits;
-            bits -= total_bits;
-            let length = (((entry >> 16) & 0x1FF) as usize)
-                + ((saved_len.wrapping_shr(entry >> 25) as usize)
-                    & (((entry >> 8) & 0x1F) as usize));
+            bitbuf >>= LITLEN_TABLEBITS;
+            bits -= LITLEN_TABLEBITS as u32;
+            let sub_start = ((entry >> 16) & 0x1FFF) as usize;
+            let sub_mask = EXTRA_MASK[((entry >> 8) & 0xF) as usize];
+            entry = litlen_table[sub_start + ((bitbuf as usize) & sub_mask)];
+        }
 
-            refill_slow(src, &mut in_pos, &mut bitbuf, &mut bits);
-
-            let mut oentry = offset_table[(bitbuf as usize) & OFFSET_TABLEMASK];
-            if (oentry as i32) < 0 {
-                if bits < OFFSET_TABLEBITS as u32 {
-                    return Err(Error::Malformed);
-                }
-                bitbuf >>= OFFSET_TABLEBITS;
-                bits -= OFFSET_TABLEBITS as u32;
-                let sub_start = ((oentry >> 16) & 0x7FFF) as usize;
-                let sub_mask = EXTRA_MASK[((oentry >> 8) & 0xF) as usize];
-                oentry = offset_table[sub_start + ((bitbuf as usize) & sub_mask)];
-            }
-
-            let ototal_bits = oentry & 0xFF;
-            if ototal_bits == 0 || bits < ototal_bits {
+        if (entry as i32) < 0 {
+            let cw_len = entry & 0xFF;
+            if bits < cw_len {
                 return Err(Error::Malformed);
             }
-            let saved_dist = bitbuf;
-            bitbuf >>= ototal_bits;
-            bits -= ototal_bits;
-            let dist = ((oentry >> 16) as usize)
-                + ((saved_dist.wrapping_shr((oentry >> 8) & 0xF) as usize)
-                    & EXTRA_MASK[((oentry >> 12) & 0xF) as usize]);
-
-            if dist == 0 || dist > out_pos {
-                return Err(Error::Malformed);
-            }
-            if out_pos + length > dst.len() {
+            let count = ((entry >> 24) & 3) as usize;
+            if out_pos + count > dst.len() {
                 return Err(Error::OutputTooSmall);
             }
-
-            crate::lz4::copy_match_general(dst, out_pos, dist, length);
-            out_pos += length;
+            bitbuf >>= cw_len;
+            bits -= cw_len;
+            dst[out_pos] = (entry >> 8) as u8;
+            if count == 2 {
+                dst[out_pos + 1] = (entry >> 16) as u8;
+            }
+            out_pos += count;
+            continue;
         }
+
+        if (entry & HUFFDEC_EXCEPTIONAL) != 0 {
+            let cw_len = entry & 0xFF;
+            if cw_len == 0 || bits < cw_len {
+                return Err(Error::Malformed);
+            }
+            bitbuf >>= cw_len;
+            bits -= cw_len;
+            break;
+        }
+
+        let total_bits = entry & 0xFF;
+        if bits < total_bits {
+            return Err(Error::Malformed);
+        }
+        let saved_len = bitbuf;
+        bitbuf >>= total_bits;
+        bits -= total_bits;
+        let length = (((entry >> 16) & 0x1FF) as usize)
+            + ((saved_len.wrapping_shr(entry >> 25) as usize) & (((entry >> 8) & 0x1F) as usize));
+
+        refill_slow(src, &mut in_pos, &mut bitbuf, &mut bits);
+
+        let mut oentry = offset_table[(bitbuf as usize) & OFFSET_TABLEMASK];
+        if (oentry as i32) < 0 {
+            if bits < OFFSET_TABLEBITS as u32 {
+                return Err(Error::Malformed);
+            }
+            bitbuf >>= OFFSET_TABLEBITS;
+            bits -= OFFSET_TABLEBITS as u32;
+            let sub_start = ((oentry >> 16) & 0x7FFF) as usize;
+            let sub_mask = EXTRA_MASK[((oentry >> 8) & 0xF) as usize];
+            oentry = offset_table[sub_start + ((bitbuf as usize) & sub_mask)];
+        }
+
+        let ototal_bits = oentry & 0xFF;
+        if ototal_bits == 0 || bits < ototal_bits {
+            return Err(Error::Malformed);
+        }
+        let saved_dist = bitbuf;
+        bitbuf >>= ototal_bits;
+        bits -= ototal_bits;
+        let dist = ((oentry >> 16) as usize)
+            + ((saved_dist.wrapping_shr((oentry >> 8) & 0xF) as usize)
+                & EXTRA_MASK[((oentry >> 12) & 0xF) as usize]);
+
+        if dist == 0 || dist > out_pos {
+            return Err(Error::Malformed);
+        }
+        if out_pos + length > dst.len() {
+            return Err(Error::OutputTooSmall);
+        }
+
+        crate::lz4::copy_match_general(dst, out_pos, dist, length);
+        out_pos += length;
     }
 
     *in_pos_io = in_pos;
