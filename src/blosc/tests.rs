@@ -884,3 +884,17 @@ fn failed_later_stream_leaves_out_block_untouched() {
     // The working-memory estimate accounts for the staging block.
     assert_eq!(dec.working_bytes_estimate(), bsize + bsize);
 }
+
+#[test]
+fn oversized_output_allocation_is_an_error_not_a_panic() {
+    // On 32-bit targets a `u32` nbytes above `isize::MAX` passes the caller's limit but cannot
+    // be a `Vec`; the allocation helper must report it instead of panicking.
+    assert_eq!(
+        alloc_output(usize::MAX),
+        Err(Error::DecodedLimitExceeded {
+            declared: usize::MAX,
+            limit: isize::MAX as usize
+        })
+    );
+    assert_eq!(alloc_output(5).unwrap(), [0u8; 5]);
+}

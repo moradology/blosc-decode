@@ -1043,8 +1043,23 @@ pub fn decompress_with(src: &[u8], limits: DecodeLimits) -> Result<Vec<u8>, Erro
     if let Some(stored) = chunk.stored_bytes() {
         return Ok(stored.to_vec());
     }
-    let mut out = vec![0u8; chunk.header.nbytes];
+    let mut out = alloc_output(chunk.header.nbytes)?;
     chunk.decode_into(&mut out, &mut Scratch::new())?;
+    Ok(out)
+}
+
+/// Allocate a zeroed output buffer of `len` bytes, failing instead of panicking when `len`
+/// exceeds `Vec`'s capacity limit (`isize::MAX`, reachable on 32-bit targets) or the
+/// allocator refuses.
+fn alloc_output(len: usize) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    if out.try_reserve_exact(len).is_err() {
+        return Err(Error::DecodedLimitExceeded {
+            declared: len,
+            limit: isize::MAX as usize,
+        });
+    }
+    out.resize(len, 0);
     Ok(out)
 }
 
