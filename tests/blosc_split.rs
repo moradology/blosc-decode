@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use blosc_decode::decompress_with_limit;
+use blosc_decode::{DecodeLimits, decompress_with};
 
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blosc_split")
@@ -21,7 +21,7 @@ fn decodes_every_compressor_and_shuffle_mode() {
             for shuffle in ["noshuffle", "shuffle", "bitshuffle"] {
                 let name = format!("{source}.{cname}_{shuffle}.blosc");
                 let encoded = std::fs::read(dir.join(&name)).unwrap();
-                match decompress_with_limit(&encoded, raw.len()) {
+                match decompress_with(&encoded, DecodeLimits::new(raw.len())) {
                     Ok(decoded) if decoded == raw => decoded_count += 1,
                     Ok(_) => failures.push(format!("{name}: decoded bytes differ")),
                     Err(err) => failures.push(format!("{name}: {err}")),

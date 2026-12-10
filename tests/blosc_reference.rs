@@ -5,7 +5,7 @@
 
 #![cfg(all(feature = "zlib", feature = "zstd"))]
 
-use blosc_decode::decompress_with_limit;
+use blosc_decode::{DecodeLimits, decompress_with};
 
 macro_rules! reference_cases {
     ($($name:ident),* $(,)?) => {
@@ -22,7 +22,7 @@ macro_rules! reference_cases {
                     stringify!($name),
                     ".raw"
                 ));
-                let decoded = decompress_with_limit(encoded, raw.len()).unwrap();
+                let decoded = decompress_with(encoded, DecodeLimits::new(raw.len())).unwrap();
                 assert_eq!(decoded.len(), raw.len(), "decoded length");
                 let wrong = decoded.iter().zip(raw).filter(|(got, want)| got != want).count();
                 assert_eq!(wrong, 0, "{wrong} of {} bytes differ from the reference", raw.len());

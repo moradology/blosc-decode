@@ -36,7 +36,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["std", "zlib", "zstd"]
 ## Link `std` (implements `std::error::Error` through `core::error::Error` either way).
 ## Without it the crate is `no_std + alloc`.
-std = ["thiserror/std", "ruzstd?/std"]
+std = ["ruzstd?/std"]
 ## `zlib` sub-codec via `flate2`/`zlib-rs` (requires `std`).
 zlib = ["std", "dep:flate2"]
 ## `zstd` sub-codec via `ruzstd` (works without `std`).
@@ -45,7 +45,6 @@ zstd = ["dep:ruzstd"]
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 ruzstd = { version = "0.9", default-features = false, optional = true }
-thiserror = { version = "2", default-features = false }
 
 [dev-dependencies]
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode"] }

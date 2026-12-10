@@ -19,7 +19,16 @@
 //! | `zstd`  | yes     | `zstd` sub-codec via `ruzstd` (works without `std`). |
 //!
 //! `blosclz`, `lz4`/`lz4hc` and both shuffle filters are always available. A buffer that needs
-//! a sub-codec whose feature is disabled fails with [`BloscError::Unsupported`] when opened.
+//! a sub-codec whose feature is disabled fails with [`Unsupported::CodecDisabled`] when opened.
+//!
+//! # Entry points
+//!
+//! * [`decompress`], [`decompress_with`] and [`decompress_into`] decode a whole buffer.
+//! * [`Header::parse`] inspects the 16-byte header without decoding anything.
+//! * [`Chunk`] decodes block by block, from the whole chunk ([`Chunk::open`]) or from a
+//!   prefix of it ([`Chunk::open_prefix`]).
+//! * [`lz4::decompress_into`] decodes raw LZ4 blocks and [`shuffle`] holds the inverse
+//!   filters, both usable on their own.
 //!
 //! ```
 //! # let mut buf = vec![2u8, 1, 0x02, 1];
@@ -27,9 +36,10 @@
 //! # buf.extend_from_slice(&3u32.to_le_bytes());
 //! # buf.extend_from_slice(&19u32.to_le_bytes());
 //! # buf.extend_from_slice(b"abc");
-//! let bytes = blosc_decode::decompress_with_limit(&buf, 1 << 20)?;
+//! use blosc_decode::{DecodeLimits, decompress_with};
+//! let bytes = decompress_with(&buf, DecodeLimits::new(1 << 20))?;
 //! assert_eq!(bytes, b"abc");
-//! # Ok::<(), blosc_decode::BloscError>(())
+//! # Ok::<(), blosc_decode::Error>(())
 //! ```
 
 extern crate alloc;
@@ -40,8 +50,7 @@ pub mod lz4;
 pub mod shuffle;
 
 pub use blosc::{
-    BloscBlockDecoder, BloscHeader, BloscScratch, DEFAULT_MAX_DECODED_BYTES,
-    DEFAULT_MAX_WORKING_BYTES, DecodeLimits, decompress, decompress_with_limit,
-    decompress_with_limits,
+    Chunk, Compressor, DecodeLimits, Encoding, Filter, Header, PrefixOpen, Scratch, decompress,
+    decompress_into, decompress_with,
 };
-pub use error::BloscError;
+pub use error::{Error, HeaderError, Unsupported};

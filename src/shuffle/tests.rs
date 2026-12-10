@@ -3,13 +3,12 @@ use std::{hint::black_box, time::Instant};
 // Keep the legacy bitshuffle tail on the original byte-unshuffle routine.
 use self::legacy_unshuffle_bytes as unshuffle_bytes;
 use super::{
-    BloscError, bit_planes, transpose_bit_group, unbitshuffle_bytes, unbitshuffle_into,
-    unshuffle_into,
+    Error, bit_planes, transpose_bit_group, unbitshuffle_bytes, unbitshuffle_into, unshuffle_into,
 };
 
-fn legacy_unshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, BloscError> {
+fn legacy_unshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, Error> {
     if elem_size == 0 {
-        return Err(BloscError::InvalidArgument("elem_size must be >= 1"));
+        return Err(Error::InvalidArgument("elem_size must be >= 1"));
     }
     if elem_size == 1 || src.is_empty() {
         return Ok(src.to_vec());
@@ -29,9 +28,9 @@ fn legacy_unshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, Blosc
     Ok(out)
 }
 
-fn legacy_unbitshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, BloscError> {
+fn legacy_unbitshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, Error> {
     if elem_size == 0 {
-        return Err(BloscError::InvalidArgument("elem_size must be >= 1"));
+        return Err(Error::InvalidArgument("elem_size must be >= 1"));
     }
     if src.is_empty() {
         return Ok(Vec::new());

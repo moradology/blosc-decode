@@ -1,22 +1,50 @@
-//! Error type for Blosc decoding.
+//! Error types for Blosc decoding.
+//!
+//! Every type here is `Copy` and allocation-free: match on the variants rather than on
+//! [`Display`](core::fmt::Display) output.
 
-use alloc::string::String;
+use core::fmt;
+
+use crate::Compressor;
 
 /// Errors returned while decoding a Blosc buffer or applying a shuffle filter.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum BloscError {
-    /// The 16-byte Blosc header (or the block index) is truncated or inconsistent.
-    #[error("invalid blosc header: {0}")]
-    InvalidHeader(String),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// The 16-byte header is truncated or self-inconsistent, or the buffer is shorter than the
+    /// header says.
+    InvalidHeader(HeaderError),
 
-    /// The compressed payload is malformed (bad offsets, truncated streams, size mismatch, ...).
-    #[error("corrupt blosc data: {0}")]
-    Corrupt(String),
+    /// The buffer is well-formed but uses something this decoder does not implement.
+    Unsupported(Unsupported),
 
-    /// The header declares a decoded size above the configured limit.
-    #[error("blosc header declares {declared} decoded bytes, exceeding the limit of {limit}")]
-    SizeLimitExceeded {
+    /// The block-offset table or a stream envelope is malformed.
+    Corrupt {
+        /// Index of the offending block, when the problem is local to one block.
+        block: Option<usize>,
+        /// What is wrong.
+        reason: &'static str,
+    },
+
+    /// A sub-codec stream of `block` failed to decode, or decoded to the wrong length.
+    Codec {
+        /// The sub-codec that failed.
+        compressor: Compressor,
+        /// Index of the block the stream belongs to.
+        block: usize,
+    },
+
+    /// Block `block` lies (partly) beyond the bytes of a prefix opened with
+    /// [`Chunk::open_prefix`](crate::Chunk::open_prefix). Fetching more of the chunk fixes it.
+    OutOfPrefix {
+        /// Index of the block that could not be read.
+        block: usize,
+        /// Bytes of the chunk that were available.
+        available: usize,
+    },
+
+    /// The header declares more decoded bytes than the limit allows.
+    DecodedLimitExceeded {
         /// Decoded size declared by the header (`nbytes`).
         declared: usize,
         /// The limit that was in force.
@@ -24,10 +52,7 @@ pub enum BloscError {
     },
 
     /// The estimated total working memory (output + filter scratch + sub-codec workspace)
-    /// exceeds the configured cap (see `DecodeLimits`).
-    #[error(
-        "blosc decode needs ~{required} bytes of working memory, exceeding the limit of {limit}"
-    )]
+    /// exceeds the limit (see [`DecodeLimits`](crate::DecodeLimits)).
     WorkingLimitExceeded {
         /// Estimated peak working memory for this buffer.
         required: usize,
@@ -35,20 +60,177 @@ pub enum BloscError {
         limit: usize,
     },
 
-    /// The buffer uses a feature this decoder does not implement (e.g. snappy, delta filter).
-    #[error("unsupported blosc feature: {0}")]
-    Unsupported(String),
-
-    /// A sub-codec (`blosclz`, `lz4`, `zlib`, `zstd`) failed to decode a stream.
-    #[error("{codec} decode error: {detail}")]
-    Codec {
-        /// Name of the failing sub-codec.
-        codec: &'static str,
-        /// Human-readable detail.
-        detail: String,
+    /// A block index passed to [`Chunk`](crate::Chunk) is not below `nblocks`.
+    BlockOutOfRange {
+        /// The index that was passed.
+        index: usize,
+        /// Number of blocks in the chunk.
+        nblocks: usize,
     },
 
-    /// A caller-supplied argument is invalid (e.g. element size 0, undersized output buffer).
-    #[error("invalid argument: {0}")]
+    /// A caller-supplied output buffer is shorter than the data to be written.
+    OutputTooSmall {
+        /// Bytes required.
+        needed: usize,
+        /// Bytes provided.
+        got: usize,
+    },
+
+    /// A caller-supplied argument is invalid (used by the [`shuffle`](crate::shuffle) helpers).
     InvalidArgument(&'static str),
+}
+
+/// Why a Blosc header was rejected (see [`Error::InvalidHeader`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeaderError {
+    /// Fewer than 16 bytes are available for the header.
+    Truncated {
+        /// Bytes available.
+        len: usize,
+    },
+    /// The element size (`typesize`) is zero.
+    ZeroTypesize,
+    /// The block size is zero although the buffer holds compressed data.
+    ZeroBlocksize,
+    /// The compressed size (`cbytes`) is smaller than the 16-byte header itself.
+    CbytesTooSmall {
+        /// Compressed size declared by the header.
+        cbytes: usize,
+    },
+    /// The compressed size (`cbytes`) is larger than the bytes available for the chunk.
+    CbytesOutOfBounds {
+        /// Compressed size declared by the header.
+        cbytes: usize,
+        /// Bytes available for the chunk (`src.len()` for [`Chunk::open`](crate::Chunk::open),
+        /// `stored_len` for [`Chunk::open_prefix`](crate::Chunk::open_prefix)).
+        available: usize,
+    },
+    /// A stored (memcpy'd) buffer whose `cbytes` is not `16 + nbytes`.
+    StoredSizeMismatch {
+        /// Decoded size declared by the header.
+        nbytes: usize,
+        /// Compressed size declared by the header.
+        cbytes: usize,
+    },
+    /// The block-offset table (4 bytes per block) does not fit in `cbytes`.
+    BlockTable,
+}
+
+/// A feature of the Blosc format that this decoder does not implement (see
+/// [`Error::Unsupported`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Unsupported {
+    /// Container format version other than 2 (c-blosc 1.x `BLOSC_VERSION_FORMAT`).
+    FormatVersion(u8),
+    /// Sub-codec format version other than 1.
+    CodecVersion(u8),
+    /// The `snappy` sub-codec.
+    Snappy,
+    /// The reserved delta-filter flag (`0x08`), which c-blosc 1.x also rejects.
+    DeltaFilter,
+    /// A sub-codec whose Cargo feature is disabled in this build.
+    CodecDisabled(Compressor),
+    /// A compressor code (bits 5..8 of the flags byte) with no known sub-codec.
+    UnknownCompressor(u8),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::InvalidHeader(e) => write!(f, "invalid blosc header: {e}"),
+            Self::Unsupported(e) => write!(f, "unsupported blosc feature: {e}"),
+            Self::Corrupt {
+                block: Some(block),
+                reason,
+            } => write!(f, "corrupt blosc block {block}: {reason}"),
+            Self::Corrupt {
+                block: None,
+                reason,
+            } => write!(f, "corrupt blosc data: {reason}"),
+            Self::Codec { compressor, block } => {
+                write!(
+                    f,
+                    "{compressor} stream of blosc block {block} failed to decode"
+                )
+            }
+            Self::OutOfPrefix { block, available } => write!(
+                f,
+                "blosc block {block} extends past the {available} bytes of the prefix"
+            ),
+            Self::DecodedLimitExceeded { declared, limit } => write!(
+                f,
+                "blosc header declares {declared} decoded bytes, exceeding the limit of {limit}"
+            ),
+            Self::WorkingLimitExceeded { required, limit } => write!(
+                f,
+                "blosc decode needs ~{required} bytes of working memory, exceeding the limit of {limit}"
+            ),
+            Self::BlockOutOfRange { index, nblocks } => write!(
+                f,
+                "blosc block index {index} out of range for {nblocks} blocks"
+            ),
+            Self::OutputTooSmall { needed, got } => write!(
+                f,
+                "output buffer too small (need {needed} bytes, got {got})"
+            ),
+            Self::InvalidArgument(what) => write!(f, "invalid argument: {what}"),
+        }
+    }
+}
+
+impl fmt::Display for HeaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Truncated { len } => write!(f, "truncated header ({len} < 16 bytes)"),
+            Self::ZeroTypesize => f.write_str("typesize is 0"),
+            Self::ZeroBlocksize => f.write_str("blocksize is 0"),
+            Self::CbytesTooSmall { cbytes } => {
+                write!(f, "cbytes {cbytes} is smaller than the 16-byte header")
+            }
+            Self::CbytesOutOfBounds { cbytes, available } => write!(
+                f,
+                "cbytes {cbytes} out of bounds ({available} bytes available)"
+            ),
+            Self::StoredSizeMismatch { nbytes, cbytes } => write!(
+                f,
+                "stored buffer of {nbytes} bytes needs cbytes {}, got {cbytes}",
+                nbytes.saturating_add(16)
+            ),
+            Self::BlockTable => f.write_str("block-offset table does not fit in cbytes"),
+        }
+    }
+}
+
+impl fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::FormatVersion(v) => write!(f, "blosc format version {v} (supported: 2)"),
+            Self::CodecVersion(v) => write!(f, "sub-codec format version {v} (supported: 1)"),
+            Self::Snappy => f.write_str("snappy sub-codec"),
+            Self::DeltaFilter => f.write_str("delta filter flag (0x08) in a Blosc 1.x buffer"),
+            Self::CodecDisabled(c) => {
+                write!(f, "{c} sub-codec (crate built without the `{c}` feature)")
+            }
+            Self::UnknownCompressor(code) => write!(f, "unknown sub-codec id {code}"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+impl core::error::Error for HeaderError {}
+impl core::error::Error for Unsupported {}
+
+impl From<HeaderError> for Error {
+    fn from(e: HeaderError) -> Self {
+        Self::InvalidHeader(e)
+    }
+}
+
+impl From<Unsupported> for Error {
+    fn from(e: Unsupported) -> Self {
+        Self::Unsupported(e)
+    }
 }

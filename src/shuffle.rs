@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use crate::BloscError;
+use crate::Error;
 
 /// Interleave two byte planes into `dst[..count * 2]`.
 fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
@@ -48,13 +48,9 @@ fn unshuffle_planes_8(planes: [&[u8]; 8], dst: &mut [u8]) {
 /// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle) into a caller-supplied
 /// destination buffer (resized to `src.len()`, reusing its existing allocation without zeroing
 /// when `dst.len() >= src.len()`).
-pub fn unshuffle_bytes_into(
-    src: &[u8],
-    dst: &mut Vec<u8>,
-    elem_size: usize,
-) -> Result<(), BloscError> {
+pub fn unshuffle_bytes_into(src: &[u8], dst: &mut Vec<u8>, elem_size: usize) -> Result<(), Error> {
     if elem_size == 0 {
-        return Err(BloscError::InvalidArgument("elementsize must be >= 1"));
+        return Err(Error::InvalidArgument("elementsize must be >= 1"));
     }
     dst.resize(src.len(), 0);
     if elem_size == 1 || src.is_empty() {
@@ -66,7 +62,7 @@ pub fn unshuffle_bytes_into(
 }
 
 /// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle).
-pub fn unshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, BloscError> {
+pub fn unshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     unshuffle_bytes_into(src, &mut out, elem_size)?;
     Ok(out)
@@ -175,9 +171,9 @@ pub fn unbitshuffle_bytes_into(
     dst: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
     elem_size: usize,
-) -> Result<(), BloscError> {
+) -> Result<(), Error> {
     if elem_size == 0 {
-        return Err(BloscError::InvalidArgument("elementsize must be >= 1"));
+        return Err(Error::InvalidArgument("elementsize must be >= 1"));
     }
     dst.resize(src.len(), 0);
     if src.is_empty() {
@@ -188,7 +184,7 @@ pub fn unbitshuffle_bytes_into(
 }
 
 /// Bit-unshuffle a buffer whose bits were transposed across all of its elements.
-pub fn unbitshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, BloscError> {
+pub fn unbitshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     unbitshuffle_bytes_into(src, &mut out, &mut Vec::new(), elem_size)?;
     Ok(out)
