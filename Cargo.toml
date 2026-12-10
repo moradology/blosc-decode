@@ -26,6 +26,9 @@ include = [
     "/src/blosc/tests.rs",
     "/src/lz4/tests.rs",
     "/src/shuffle/tests.rs",
+    "/src/zlib.rs",
+    "/src/zlib/simd.rs",
+    "/src/zlib/tests.rs",
     "/tests/fixtures/",
 ]
 
@@ -38,20 +41,20 @@ default = ["std", "zlib", "zstd"]
 ## Link `std` (implements `std::error::Error` through `core::error::Error` either way).
 ## Without it the crate is `no_std + alloc`.
 std = ["ruzstd?/std"]
-## `zlib` sub-codec via `flate2`/`zlib-rs` (requires `std`).
-zlib = ["std", "dep:flate2"]
+## `zlib` sub-codec (in-crate RFC 1950/1951 decoder; works without `std`).
+zlib = []
 ## `zstd` sub-codec via `ruzstd` (works without `std`).
 zstd = ["dep:ruzstd"]
-## Enable runtime-dispatched SIMD (AVX2 on `x86_64`) for shuffle and bitshuffle filters.
+## Enable runtime-dispatched SIMD (AVX2 on `x86_64`) for shuffle, bitshuffle, and zlib Adler-32.
 ## Off by default so the crate remains 100% `#![forbid(unsafe_code)]`.
 simd = []
 
 [dependencies]
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
 ruzstd = { version = "0.9", default-features = false, features = ["hash"], optional = true }
 
 [dev-dependencies]
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 stats_alloc = "0.1"
 
 [lints.rust]

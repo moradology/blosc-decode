@@ -1,0 +1,373 @@
+use alloc::vec;
+use alloc::vec::Vec;
+
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use std::io::Write;
+
+use super::{Error, ZlibScratch, adler32, adler32_scalar, decompress_into};
+
+fn encode_zlib(data: &[u8], level: Compression) -> Vec<u8> {
+    let mut enc = ZlibEncoder::new(Vec::new(), level);
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+/// Simple deterministic xorshift64* PRNG for reproducible tests.
+struct Rng(u64);
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn next_u8(&mut self) -> u8 {
+        (self.next_u64() >> 56) as u8
+    }
+}
+
+/// Minimal bit-writer for crafting exact RFC 1950/1951 edge-case bitstreams.
+struct BitWriter {
+    out: Vec<u8>,
+    bitbuf: u64,
+    bits: u32,
+}
+impl BitWriter {
+    fn new_zlib() -> Self {
+        Self {
+            out: vec![0x78, 0x9C], // CM=8, CINFO=7, FCHECK valid, FDICT=0
+            bitbuf: 0,
+            bits: 0,
+        }
+    }
+    fn write_bits(&mut self, val: u32, n: u32) {
+        self.bitbuf |= (val as u64) << self.bits;
+        self.bits += n;
+        while self.bits >= 8 {
+            self.out.push(self.bitbuf as u8);
+            self.bitbuf >>= 8;
+            self.bits -= 8;
+        }
+    }
+    fn align_byte(&mut self) {
+        if self.bits > 0 {
+            self.out.push(self.bitbuf as u8);
+            self.bitbuf = 0;
+            self.bits = 0;
+        }
+    }
+    fn finish(mut self, payload: &[u8]) -> Vec<u8> {
+        self.align_byte();
+        let csum = adler32_scalar(payload);
+        self.out.extend_from_slice(&csum.to_be_bytes());
+        self.out
+    }
+}
+
+#[test]
+fn adler32_matches_scalar_and_known_vectors() {
+    assert_eq!(adler32(b""), 1);
+    assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+
+    // Test lengths around SIMD (32, 64, 5120) and NMAX (5552) boundaries.
+    let mut rng = Rng(0xDEAD_BEEF_CAFE_BABE);
+    let max_len = 20_000;
+    let data: Vec<u8> = (0..max_len).map(|_| rng.next_u8()).collect();
+
+    for &len in &[
+        0, 1, 2, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 5119, 5120, 5121, 5551,
+        5552, 5553, 10240, 11104, 16384, 20000,
+    ] {
+        assert_eq!(
+            adler32(&data[..len]),
+            adler32_scalar(&data[..len]),
+            "len={len}"
+        );
+    }
+
+    // All 0xFF worst case for overflow testing (several NMAX chunks).
+    let all_ff = vec![0xFFu8; 25_000];
+    assert_eq!(adler32(&all_ff), adler32_scalar(&all_ff));
+}
+
+#[test]
+fn roundtrip_stored_fixed_dynamic_all_levels() {
+    let mut scratch = ZlibScratch::new();
+    let mut rng = Rng(0x1234_5678_9ABC_DEF0);
+
+    let payloads: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", vec![]),
+        ("single_byte", vec![42]),
+        ("hello", b"hello, pure-Rust 1-shot zlib!".to_vec()),
+        ("zeros_64k", vec![0u8; 65536]),
+        ("ones_100k", vec![0xAAu8; 100_000]),
+        ("rle_period_2", (0..10_000).map(|i| (i % 2) as u8).collect()),
+        ("rle_period_3", (0..10_000).map(|i| (i % 3) as u8).collect()),
+        ("rle_period_5", (0..10_000).map(|i| (i % 5) as u8).collect()),
+        ("rle_period_7", (0..10_000).map(|i| (i % 7) as u8).collect()),
+        (
+            "rle_period_13",
+            (0..10_000).map(|i| (i % 13) as u8).collect(),
+        ),
+        (
+            "rle_period_16",
+            (0..10_000).map(|i| (i % 16) as u8).collect(),
+        ),
+        (
+            "rle_period_17",
+            (0..10_000).map(|i| (i % 17) as u8).collect(),
+        ),
+        ("random_64k", (0..65536).map(|_| rng.next_u8()).collect()),
+        (
+            "smooth_f32_32k",
+            (0..8192u32)
+                .flat_map(|i| ((i as f32) * 0.01).sin().to_le_bytes())
+                .collect(),
+        ),
+        ("long_dist_32768", {
+            let mut v: Vec<u8> = (0..32768).map(|_| rng.next_u8()).collect();
+            let head = v[0..258].to_vec();
+            v.extend_from_slice(&head);
+            v
+        }),
+    ];
+
+    let levels = [
+        Compression::none(),
+        Compression::fast(),
+        Compression::new(3),
+        Compression::default(),
+        Compression::best(),
+    ];
+
+    for (name, payload) in &payloads {
+        for &level in &levels {
+            let enc = encode_zlib(payload, level);
+            let mut out = vec![0xCCu8; payload.len()];
+            let n = decompress_into(&enc, &mut out, &mut scratch)
+                .unwrap_or_else(|e| panic!("{name} level={} failed: {e:?}", level.level()));
+            assert_eq!(n, payload.len(), "{name} level={}", level.level());
+            assert_eq!(out, *payload, "{name} level={}", level.level());
+
+            // Also test decoding into a larger buffer.
+            let mut big_out = vec![0xDDu8; payload.len() + 123];
+            let n2 = decompress_into(&enc, &mut big_out, &mut scratch).unwrap();
+            assert_eq!(n2, payload.len());
+            assert_eq!(&big_out[..n2], payload.as_slice());
+
+            // Output too small (for non-empty payloads).
+            if !payload.is_empty() {
+                let mut small = vec![0u8; payload.len() - 1];
+                assert_eq!(
+                    decompress_into(&enc, &mut small, &mut scratch),
+                    Err(Error::OutputTooSmall),
+                    "{name} level={} output too small",
+                    level.level()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn force_15_bit_huffman_codes() {
+    // Construct a payload with exponentially decaying symbol frequencies (Fibonacci-like)
+    // to force a 15-bit canonical Huffman tree exercising litlen subtables.
+    let mut payload = Vec::new();
+    let mut count = 1usize;
+    let mut prev = 1usize;
+    for sym in 0..22u8 {
+        for _ in 0..count {
+            payload.push(sym);
+        }
+        let next = count + prev;
+        prev = count;
+        count = next;
+    }
+    // Mix in some unique pairs to avoid pure RLE collapsing the tree.
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for i in (1..payload.len()).rev() {
+        let j = (rng.next_u64() as usize) % (i + 1);
+        payload.swap(i, j);
+    }
+
+    let enc = encode_zlib(&payload, Compression::best());
+    let mut out = vec![0u8; payload.len()];
+    let mut scratch = ZlibScratch::new();
+    let n = decompress_into(&enc, &mut out, &mut scratch).unwrap();
+    assert_eq!(n, payload.len());
+    assert_eq!(out, payload);
+}
+
+#[test]
+fn crafted_fixed_and_single_symbol_dist_tree() {
+    let mut scratch = ZlibScratch::new();
+
+    // 1. Crafted fixed Huffman block: literal A (65 -> 8-bit code 0b01110001 = 48+65=113),
+    //    followed by EOB (256 -> 7-bit code 0b0000000).
+    let mut bw = BitWriter::new_zlib();
+    bw.write_bits(1, 1); // BFINAL = 1
+    bw.write_bits(1, 2); // BTYPE = 01 (fixed)
+    // Fixed code for 65: 48 + 65 = 113 = 0b0111_0001, reversed 8 bits = 0b1000_1110
+    bw.write_bits(113u8.reverse_bits() as u32, 8);
+    // Fixed code for 256 (EOB): 0 (7 bits)
+    bw.write_bits(0, 7);
+    let stream = bw.finish(b"A");
+    let mut out = [0u8; 4];
+    assert_eq!(decompress_into(&stream, &mut out, &mut scratch), Ok(1));
+    assert_eq!(&out[..1], b"A");
+
+    // 2. Crafted dynamic block with a 1-symbol distance tree (RFC 1951 single-symbol edge case):
+    //    litlen: sym a (97) len=1, sym 256 (EOB) len=2, sym 257 (len 3) len=2 -> complete!
+    //    dist:   sym 0 (dist 1) len=1 -> single-symbol incomplete distance tree!
+    //    Data: a, match(len=3, dist=1), EOB -> "aaaa"
+    let mut bw = BitWriter::new_zlib();
+    bw.write_bits(1, 1); // BFINAL = 1
+    bw.write_bits(2, 2); // BTYPE = 10 (dynamic)
+    // HLIT = 258 - 257 = 1 (symbols 0..=257)
+    bw.write_bits(1, 5);
+    // HDIST = 1 - 1 = 0 (symbol 0 only)
+    bw.write_bits(0, 5);
+    // HCLEN: we need precode symbols 18 (len=2), 17 (len=2), 1 (len=2), 2 (len=2) -> 4 syms of len 2 (complete!)
+    // PRECODE_ORDER indices: 16(0), 17(1), 18(2), 0(3), 8(4), 7(5), 9(6), 6(7), 10(8), 5(9), 11(10), 4(11), 12(12), 3(13), 13(14), 2(15), 14(16), 1(17), 15(18)
+    // Need up to index 17 -> hclen = 18 -> write 18 - 4 = 14
+    bw.write_bits(14, 4);
+    let mut pre = [0u32; 19];
+    pre[1] = 2; // sym 17 -> code 10 (rev 01)
+    pre[2] = 2; // sym 18 -> code 11 (rev 11)
+    pre[15] = 2; // sym 2 -> code 01 (rev 10)
+    pre[17] = 2; // sym 1 -> code 00 (rev 00)
+    // Sorted by (len, sym): sym 1 (code 00, rev 00), sym 2 (code 01, rev 10), sym 17 (code 10, rev 01), sym 18 (code 11, rev 11)
+    for &p in &pre[..18] {
+        bw.write_bits(p, 3);
+    }
+    // Encode 258 litlen lengths + 1 dist length = 259 lengths:
+    // 0..97: 97 zeros -> sym 18 (11 + 86 = 97)
+    bw.write_bits(0b11, 2);
+    bw.write_bits(86, 7);
+    // 97 (a): len 1 -> sym 1
+    bw.write_bits(0b00, 2);
+    // 98..256: 158 zeros -> 138 (sym 18, 127) + 20 (sym 18, 9)
+    bw.write_bits(0b11, 2);
+    bw.write_bits(127, 7);
+    bw.write_bits(0b11, 2);
+    bw.write_bits(9, 7);
+    // 256 (EOB): len 2 -> sym 2
+    bw.write_bits(0b10, 2);
+    // 257 (len 3): len 2 -> sym 2
+    bw.write_bits(0b10, 2);
+    // dist 0: len 1 -> sym 1
+    bw.write_bits(0b00, 2);
+
+    // Litlen canonical codes:
+    // sym 97 (len 1): 0
+    // sym 256 (len 2): 10 (rev 01)
+    // sym 257 (len 2): 11 (rev 11)
+    // Dist canonical code:
+    // sym 0 (len 1): 0
+    bw.write_bits(0b0, 1); // a
+    bw.write_bits(0b11, 2); // len 3
+    bw.write_bits(0b0, 1); // dist 1
+    bw.write_bits(0b01, 2); // EOB
+    let stream = bw.finish(b"aaaa");
+
+    let mut out = [0u8; 4];
+    assert_eq!(decompress_into(&stream, &mut out, &mut scratch), Ok(4));
+    assert_eq!(&out, b"aaaa");
+}
+
+#[test]
+fn rejects_malformed_and_edge_errors() {
+    let mut scratch = ZlibScratch::new();
+    let valid = encode_zlib(b"hello world hello world", Compression::default());
+    let mut out = [0u8; 64];
+
+    // Sanity check valid stream passes.
+    assert_eq!(decompress_into(&valid, &mut out, &mut scratch), Ok(23));
+
+    // Too short (< 6 bytes).
+    for len in 0..6 {
+        assert_eq!(
+            decompress_into(&valid[..len], &mut out, &mut scratch),
+            Err(Error::Malformed)
+        );
+    }
+
+    // Bad CM (!= 8).
+    let mut bad_cm = valid.clone();
+    bad_cm[0] = 0x79;
+    bad_cm[1] = (31 - ((bad_cm[0] as u16 * 256) % 31)) as u8;
+    assert_eq!(
+        decompress_into(&bad_cm, &mut out, &mut scratch),
+        Err(Error::Malformed)
+    );
+
+    // Bad CINFO (> 7).
+    let mut bad_cinfo = valid.clone();
+    bad_cinfo[0] = 0x88;
+    bad_cinfo[1] = (31 - ((bad_cinfo[0] as u16 * 256) % 31)) as u8;
+    assert_eq!(
+        decompress_into(&bad_cinfo, &mut out, &mut scratch),
+        Err(Error::Malformed)
+    );
+
+    // Bad FCHECK.
+    let mut bad_fcheck = valid.clone();
+    bad_fcheck[1] ^= 1;
+    assert_eq!(
+        decompress_into(&bad_fcheck, &mut out, &mut scratch),
+        Err(Error::Malformed)
+    );
+
+    // FDICT = 1 (preset dictionary unsupported).
+    let mut fdict = valid.clone();
+    fdict[0] = 0x78;
+    fdict[1] = 0xBB; // 0x78BB % 31 == 0, bit 5 (FDICT) = 1
+    assert_eq!(
+        decompress_into(&fdict, &mut out, &mut scratch),
+        Err(Error::Malformed)
+    );
+
+    // Bad Adler-32 checksum.
+    let mut bad_adler = valid.clone();
+    let last = bad_adler.len() - 1;
+    bad_adler[last] ^= 0x01;
+    assert_eq!(
+        decompress_into(&bad_adler, &mut out, &mut scratch),
+        Err(Error::BadChecksum)
+    );
+
+    // Trailing bytes after Adler-32.
+    let mut trailing = valid.clone();
+    trailing.push(0x00);
+    assert_eq!(
+        decompress_into(&trailing, &mut out, &mut scratch),
+        Err(Error::Malformed)
+    );
+
+    // Truncated DEFLATE stream (missing bytes before trailer).
+    let mut truncated = valid.clone();
+    truncated.remove(valid.len() - 5);
+    assert!(decompress_into(&truncated, &mut out, &mut scratch).is_err());
+
+    // Reserved BTYPE = 11.
+    let mut bw = BitWriter::new_zlib();
+    bw.write_bits(1, 1); // BFINAL = 1
+    bw.write_bits(3, 2); // BTYPE = 11 (invalid)
+    let bad_btype = bw.finish(b"");
+    assert_eq!(
+        decompress_into(&bad_btype, &mut out, &mut scratch),
+        Err(Error::Malformed)
+    );
+
+    // Stored block with LEN != !NLEN.
+    let mut bad_stored = vec![0x78, 0x01, 0x01, 0x04, 0x00, 0x00, 0x00, 1, 2, 3, 4];
+    bad_stored.extend_from_slice(&adler32_scalar(&[1, 2, 3, 4]).to_be_bytes());
+    assert_eq!(
+        decompress_into(&bad_stored, &mut out, &mut scratch),
+        Err(Error::Malformed)
+    );
+}

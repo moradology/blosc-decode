@@ -18,9 +18,9 @@
 //! | Feature | Default | Effect |
 //! |---------|---------|--------|
 //! | `std`   | yes     | Link `std`. Without it the crate is `no_std + alloc`. |
-//! | `zlib`  | yes     | `zlib` sub-codec via `flate2` / `zlib-rs` (implies `std`). |
+//! | `zlib`  | yes     | `zlib` sub-codec (in-crate RFC 1950/1951 decoder; works without `std`). |
 //! | `zstd`  | yes     | `zstd` sub-codec via `ruzstd` (works without `std`). |
-//! | `simd`  | no      | Runtime-dispatched AVX2 SIMD for `shuffle`/`bitshuffle` on `x86_64` (opt-in `unsafe`). |
+//! | `simd`  | no      | Runtime-dispatched AVX2 SIMD for `shuffle`/`bitshuffle`/zlib Adler-32 on `x86_64` (opt-in `unsafe`). |
 //!
 //! `blosclz`, `lz4`/`lz4hc` and both shuffle filters are always available. A buffer that needs
 //! a sub-codec whose feature is disabled fails with [`Unsupported::CodecDisabled`] when opened.
@@ -55,6 +55,8 @@ mod blosc;
 mod error;
 pub mod lz4;
 pub mod shuffle;
+#[cfg(feature = "zlib")]
+mod zlib;
 
 pub use blosc::{
     Chunk, Compressor, DecodeLimits, Encoding, Filter, Header, PrefixOpen, Scratch, decompress,

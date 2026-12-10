@@ -1,7 +1,7 @@
 //! Pure-Rust Blosc 1.x container decoder.
 //!
 //! Parses the 16-byte Blosc header and block offset table, decodes each block/stream with
-//! `blosclz` (in-crate), `lz4` (vendored safe decoder), `zlib` (`flate2`/`zlib-rs`, feature
+//! `blosclz` (in-crate), `lz4` (vendored safe decoder), `zlib` (in-crate decoder, feature
 //! `zlib`) or `zstd` (`ruzstd`, feature `zstd`), and applies the header's `shuffle` or
 //! `bitshuffle` inverse filter.
 
@@ -426,7 +426,7 @@ pub struct Scratch {
 #[derive(Default)]
 struct CodecScratch {
     #[cfg(feature = "zlib")]
-    zlib: Option<flate2::Decompress>,
+    zlib: Option<alloc::boxed::Box<crate::zlib::ZlibScratch>>,
     #[cfg(feature = "zstd")]
     zstd: Option<alloc::boxed::Box<ruzstd::decoding::FrameDecoder>>,
     /// Largest zstd stream decoded with `self.zstd`, used to bound its retained workspace
@@ -454,14 +454,9 @@ impl CodecScratch {
     }
 
     #[cfg(feature = "zlib")]
-    fn zlib_decoder(&mut self) -> &mut flate2::Decompress {
-        match &mut self.zlib {
-            Some(dec) => {
-                dec.reset(true);
-                dec
-            }
-            slot @ None => slot.insert(flate2::Decompress::new(true)),
-        }
+    fn zlib_scratch(&mut self) -> &mut crate::zlib::ZlibScratch {
+        self.zlib
+            .get_or_insert_with(|| alloc::boxed::Box::new(crate::zlib::ZlibScratch::new()))
     }
 }
 
@@ -1423,18 +1418,7 @@ fn decompress_blosc_stream(
 #[cfg(feature = "zlib")]
 /// Decode a zlib stream into exactly `dst`, requiring the stream to end at `dst.len()` bytes.
 fn inflate_zlib_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Option<usize> {
-    if src.len() < 6 {
-        return None;
-    }
-    let dec = codecs.zlib_decoder();
-    let status = dec
-        .decompress(src, dst, flate2::FlushDecompress::Finish)
-        .ok()?;
-    if matches!(status, flate2::Status::StreamEnd) && dec.total_in() == src.len() as u64 {
-        usize::try_from(dec.total_out()).ok()
-    } else {
-        None
-    }
+    crate::zlib::decompress_into(src, dst, codecs.zlib_scratch()).ok()
 }
 
 #[cfg(feature = "zstd")]
