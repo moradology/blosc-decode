@@ -1254,6 +1254,13 @@ fn decode_huffman_tree(src: &[u8], scratch: &mut ZstdScratch) -> Result<usize, E
     weights[num_weights] = last_weight;
     rank_count[num_weights >> 6][usize::from(last_weight)] += 1;
 
+    // Canonical Huffman trees always have an even number (>= 2) of deepest-level (weight 1)
+    // symbols; matching libzstd `HUF_readStats_wksp_internal`.
+    let rank1 = rank_count[0][1] + rank_count[1][1] + rank_count[2][1] + rank_count[3][1];
+    if rank1 < 2 || (rank1 & 1) != 0 {
+        return Err(Error::Malformed);
+    }
+
     // Build the flat 11-bit lookup table (2048 entries, 4 KiB) of `(symbol << 8) | nb_bits`.
     // Codes are canonical: weight classes occupy consecutive ranges in increasing weight
     // order, and within a class symbols appear in increasing order, each repeated

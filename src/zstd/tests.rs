@@ -1210,3 +1210,19 @@ fn two_byte_zero_sequence_count_rejects_trailing_bytes() {
         Err(Error::Malformed)
     );
 }
+
+#[test]
+fn canonical_huffman_requires_at_least_two_even_rank1_symbols() {
+    // Regression from `zstd_structured` differential fuzzing against C libzstd 1.6.0:
+    // FSE-compressed Huffman weights whose resulting canonical tree has 0 weight-1 symbols
+    // (rejected by libzstd `HUF_readStats_wksp_internal` as non-canonical).
+    let non_canonical: &[u8] = &[
+        40, 181, 47, 253, 32, 24, 165, 0, 0, 130, 1, 4, 10, 240, 165, 31, 19, 90, 154, 251, 139,
+        226, 5, 251, 195, 43, 230, 31, 0,
+    ];
+    let mut out = [0u8; 64];
+    assert_eq!(
+        decompress_into(non_canonical, &mut out, 1 << 20, &mut ZstdScratch::new()),
+        Err(Error::Malformed)
+    );
+}

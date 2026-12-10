@@ -13,8 +13,10 @@ arbitrary = { version = "1", features = ["derive"] }
 blosc-decode = { path = ".." }
 # Reference decoder for `raw_lz4`: bundles the C lz4 1.10.0 sources (`LZ4_decompress_safe`).
 lz4-sys = "1.11"
-# Reference decoder for `zstd_diff`: bundles C libzstd (`ZSTD_decompressDCtx`).
+# Reference decoder for `zstd_diff` & `zstd_structured`: bundles C libzstd (`ZSTD_decompressDCtx`).
 zstd-sys = { version = "2", default-features = false, features = ["std"] }
+# Reference decoder for `zlib_diff`: `zlib-rs` via `flate2`.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
 # Keep the fuzz crate out of any parent workspace.
 [workspace]
@@ -37,6 +39,20 @@ bench = false
 [[bin]]
 name = "zstd_diff"
 path = "fuzz_targets/zstd_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zstd_structured"
+path = "fuzz_targets/zstd_structured.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zlib_diff"
+path = "fuzz_targets/zlib_diff.rs"
 test = false
 doc = false
 bench = false
