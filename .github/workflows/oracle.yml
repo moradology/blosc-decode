@@ -1,0 +1,25 @@
+name: Oracle
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: 8388608
+
+jobs:
+  c-blosc:
+    # Fresh frames from pinned c-blosc 1.21.7 (python-blosc 1.11.3) and liblz4 (lz4 4.4.4),
+    # decoded by blosc-decode; any valid-frame byte mismatch fails the job.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
+      - run: sudo apt-get update && sudo apt-get install -y cmake build-essential
+      - run: tests/oracle/run.sh
