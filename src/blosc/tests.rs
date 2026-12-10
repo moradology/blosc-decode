@@ -898,3 +898,27 @@ fn oversized_output_allocation_is_an_error_not_a_panic() {
     );
     assert_eq!(alloc_output(5).unwrap(), [0u8; 5]);
 }
+
+/// `zstd_rle_64(7)` with the content-checksum flag set and `checksum` appended.
+#[cfg(feature = "zstd")]
+fn zstd_rle_64_checksummed(checksum: [u8; 4]) -> Vec<u8> {
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x24, 64, 0x03, 0x02, 0, 7];
+    frame.extend_from_slice(&checksum);
+    frame
+}
+
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_content_checksum_is_verified() {
+    // xxh64 of 64 bytes of 0x07, low 32 bits, little endian.
+    let good = zstd_rle_64_checksummed([0x95, 0x92, 0xe5, 0x39]);
+    assert_eq!(
+        decompress_with(&zstd_chunk(&good, 64, 1, 0), DecodeLimits::new(64)).unwrap(),
+        [7u8; 64]
+    );
+    let bad = zstd_rle_64_checksummed([0, 0, 0, 0]);
+    assert!(matches!(
+        decompress_with(&zstd_chunk(&bad, 64, 1, 0), DecodeLimits::new(64)),
+        Err(Error::Codec { .. })
+    ));
+}

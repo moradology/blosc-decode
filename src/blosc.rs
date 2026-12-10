@@ -1160,6 +1160,12 @@ fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, &'static str> {
     if dec.read(&mut extra).map_err(|_| "corrupt zstd frame")? > 0 {
         return Err("frame decodes to more bytes than expected");
     }
+    let frame = dec.into_frame_decoder();
+    if let Some(stored) = frame.get_checksum_from_data()
+        && frame.get_calculated_checksum() != Some(stored)
+    {
+        return Err("zstd content checksum mismatch");
+    }
     Ok(total)
 }
 

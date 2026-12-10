@@ -44,7 +44,7 @@ zstd = ["dep:ruzstd"]
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
-ruzstd = { version = "0.9", default-features = false, optional = true }
+ruzstd = { version = "0.9", default-features = false, features = ["hash"], optional = true }
 
 [dev-dependencies]
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode"] }
