@@ -56,13 +56,13 @@ fn zstd_window_cap(stream_len: usize) -> usize {
 
 /// Upper bound on the transient sub-codec workspace needed to decode one stream of at most
 /// `stream_len` bytes.
-fn codec_workspace_bytes(compcode: u8, stream_len: usize) -> usize {
-    match compcode {
-        COMP_ZLIB => ZLIB_WORKSPACE_BYTES,
-        COMP_ZSTD => zstd_window_cap(stream_len)
+fn codec_workspace_bytes(codec: SubCodec, stream_len: usize) -> usize {
+    match codec {
+        SubCodec::Zlib => ZLIB_WORKSPACE_BYTES,
+        SubCodec::Zstd => zstd_window_cap(stream_len)
             .saturating_mul(ZSTD_WINDOW_COPIES)
             .saturating_add(ZSTD_FIXED_WORKSPACE_BYTES),
-        _ => 0,
+        SubCodec::BloscLz | SubCodec::Lz4 => 0,
     }
 }
 
@@ -95,7 +95,7 @@ impl DecodeLimits {
     pub fn new(max_decoded_bytes: usize) -> Self {
         let max_working_bytes = max_decoded_bytes
             .saturating_mul(2)
-            .saturating_add(codec_workspace_bytes(COMP_ZSTD, max_decoded_bytes))
+            .saturating_add(codec_workspace_bytes(SubCodec::Zstd, max_decoded_bytes))
             .max(max_decoded_bytes.saturating_add(ZLIB_WORKSPACE_BYTES));
         Self {
             max_decoded_bytes,
@@ -154,41 +154,73 @@ fn check_supported(version: u8, versionlz: u8, flags: u8, nbytes: usize) -> Resu
     if (flags & BLOSC_MEMCPYED) != 0 {
         return Ok(());
     }
-    match flags >> 5 {
-        COMP_BLOSCLZ | COMP_LZ4 => {}
-        #[cfg(feature = "zlib")]
-        COMP_ZLIB => {}
-        #[cfg(not(feature = "zlib"))]
-        COMP_ZLIB => {
-            return Err(BloscError::Unsupported(
-                "zlib sub-codec (crate built without the `zlib` feature)".into(),
-            ));
-        }
-        #[cfg(feature = "zstd")]
-        COMP_ZSTD => {}
-        #[cfg(not(feature = "zstd"))]
-        COMP_ZSTD => {
-            return Err(BloscError::Unsupported(
-                "zstd sub-codec (crate built without the `zstd` feature)".into(),
-            ));
-        }
-        COMP_SNAPPY => {
-            return Err(BloscError::Unsupported(
-                "snappy sub-codec (supported: blosclz, lz4, zlib, zstd)".into(),
-            ));
-        }
-        other => {
-            return Err(BloscError::Unsupported(format!(
-                "unknown blosc sub-codec id {other}"
-            )));
-        }
-    }
+    SubCodec::from_code(flags >> 5)?;
     if versionlz != BLOSC_CODEC_VERSION_FORMAT {
         return Err(BloscError::Unsupported(format!(
             "sub-codec format version {versionlz} (supported: {BLOSC_CODEC_VERSION_FORMAT})"
         )));
     }
     Ok(())
+}
+
+/// Sub-codec this crate can decode (the closed set `check_supported` admits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubCodec {
+    BloscLz,
+    Lz4,
+    Zlib,
+    Zstd,
+}
+
+impl SubCodec {
+    /// Map the header's compressor code, rejecting codes (or feature-gated codecs) this build
+    /// cannot decode with [`BloscError::Unsupported`].
+    fn from_code(code: u8) -> Result<Self, BloscError> {
+        match code {
+            COMP_BLOSCLZ => Ok(Self::BloscLz),
+            COMP_LZ4 => Ok(Self::Lz4),
+            #[cfg(feature = "zlib")]
+            COMP_ZLIB => Ok(Self::Zlib),
+            #[cfg(not(feature = "zlib"))]
+            COMP_ZLIB => Err(BloscError::Unsupported(
+                "zlib sub-codec (crate built without the `zlib` feature)".into(),
+            )),
+            #[cfg(feature = "zstd")]
+            COMP_ZSTD => Ok(Self::Zstd),
+            #[cfg(not(feature = "zstd"))]
+            COMP_ZSTD => Err(BloscError::Unsupported(
+                "zstd sub-codec (crate built without the `zstd` feature)".into(),
+            )),
+            COMP_SNAPPY => Err(BloscError::Unsupported(
+                "snappy sub-codec (supported: blosclz, lz4, zlib, zstd)".into(),
+            )),
+            other => Err(BloscError::Unsupported(format!(
+                "unknown blosc sub-codec id {other}"
+            ))),
+        }
+    }
+}
+
+/// The single shuffle filter a chunk applies (c-blosc never applies both).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    None,
+    ByteShuffle,
+    BitShuffle,
+}
+
+impl Filter {
+    /// c-blosc applies byte-shuffle when its flag is set and typesize > 1, otherwise
+    /// bitshuffle when that flag is set.
+    fn from_header(hdr: &BloscHeader) -> Self {
+        if (hdr.flags & BLOSC_DOSHUFFLE) != 0 && hdr.typesize > 1 {
+            Self::ByteShuffle
+        } else if (hdr.flags & BLOSC_DOBITSHUFFLE) != 0 {
+            Self::BitShuffle
+        } else {
+            Self::None
+        }
+    }
 }
 
 fn corrupt(detail: impl Into<String>) -> BloscError {
@@ -324,9 +356,9 @@ pub struct BloscBlockDecoder<'a> {
     /// Bytes of `src` that may be read: `hdr.cbytes` for a full open, `min(src.len(), cbytes)`
     /// for a prefix open. (`hdr.cbytes` itself is always the true compressed size.)
     available_len: usize,
-    compcode: u8,
-    do_shuffle: bool,
-    do_bitshuffle: bool,
+    /// `None` for empty and memcpy'd chunks, which have no compressed streams.
+    codec: Option<SubCodec>,
+    filter: Filter,
     split: bool,
 }
 
@@ -389,9 +421,8 @@ impl<'a> BloscBlockDecoder<'a> {
                 nblocks: 0,
                 available_len: hdr.cbytes,
                 bstarts_end: BLOSC_MIN_HEADER_LEN,
-                compcode: hdr.compcode(),
-                do_shuffle: false,
-                do_bitshuffle: false,
+                codec: None,
+                filter: Filter::None,
                 split: false,
             });
         }
@@ -415,11 +446,8 @@ impl<'a> BloscBlockDecoder<'a> {
             )));
         }
 
-        let compcode = hdr.compcode();
-        // c-blosc applies one filter: byte-shuffle when its flag is set and typesize > 1,
-        // otherwise bitshuffle when that flag is set.
-        let do_shuffle = (hdr.flags & BLOSC_DOSHUFFLE) != 0 && hdr.typesize > 1;
-        let do_bitshuffle = !do_shuffle && (hdr.flags & BLOSC_DOBITSHUFFLE) != 0;
+        let codec = SubCodec::from_code(hdr.compcode())?;
+        let filter = Filter::from_header(&hdr);
         let split = (hdr.flags & BLOSC_NON_SPLIT) == 0;
 
         Ok(Self {
@@ -428,9 +456,8 @@ impl<'a> BloscBlockDecoder<'a> {
             nblocks,
             bstarts_end,
             available_len: hdr.cbytes,
-            compcode,
-            do_shuffle,
-            do_bitshuffle,
+            codec: Some(codec),
+            filter,
             split,
         })
     }
@@ -506,9 +533,8 @@ impl<'a> BloscBlockDecoder<'a> {
             blocksize,
             cbytes,
         };
-        let compcode = hdr.compcode();
-        let do_shuffle = (hdr.flags & BLOSC_DOSHUFFLE) != 0 && hdr.typesize > 1;
-        let do_bitshuffle = !do_shuffle && (hdr.flags & BLOSC_DOBITSHUFFLE) != 0;
+        let codec = SubCodec::from_code(hdr.compcode())?;
+        let filter = Filter::from_header(&hdr);
         let split = (hdr.flags & BLOSC_NON_SPLIT) == 0;
         let dec = Self {
             src,
@@ -516,9 +542,8 @@ impl<'a> BloscBlockDecoder<'a> {
             nblocks,
             bstarts_end,
             available_len: src.len().min(cbytes),
-            compcode,
-            do_shuffle,
-            do_bitshuffle,
+            codec: Some(codec),
+            filter,
             split,
         };
         dec.check_working_limit(limits.max_working_bytes)?;
@@ -533,25 +558,28 @@ impl<'a> BloscBlockDecoder<'a> {
     /// whatever output the caller does not allocate.
     pub fn working_bytes_estimate(&self) -> usize {
         let block = self.max_block_len();
-        let scratch = if self.do_shuffle || self.do_bitshuffle {
+        let scratch = if self.filter != Filter::None || self.has_split_blocks() {
             block
         } else {
             0
         };
-        let codec = if self.nblocks == 0 {
-            0
-        } else {
-            codec_workspace_bytes(self.compcode, block)
-        };
+        let codec = self
+            .codec
+            .map_or(0, |codec| codec_workspace_bytes(codec, block));
         self.hdr
             .nbytes
             .saturating_add(scratch)
             .saturating_add(codec)
     }
 
-    /// Byte offset just past the last compressed stream of block `j`, after checking that the
-    /// block offset and every stream header/payload lie within `self.src[..self.available_len]`.
-    fn block_envelope_end(&self, j: usize) -> Result<usize, &'static str> {
+    /// Locate block `j` and return a cursor over its compressed streams, after checking that the
+    /// block offset lies within `self.src[..self.available_len]`. Stream headers and payloads
+    /// are validated as the cursor advances.
+    ///
+    /// This is the single parser of the block/stream envelope: both
+    /// [`Self::validate_block_table`] / [`Self::block_in_prefix`] and
+    /// [`Self::decode_block_into`] go through it.
+    fn parse_block_streams(&self, j: usize) -> Result<BlockStreams<'a>, &'static str> {
         let bsize = self
             .checked_block_len(j)
             .ok_or("block index out of range")?;
@@ -559,44 +587,38 @@ impl<'a> BloscBlockDecoder<'a> {
             .checked_mul(4)
             .and_then(|n| BLOSC_MIN_HEADER_LEN.checked_add(n))
             .ok_or("block offset position overflow")?;
-        let &off_bytes = self
-            .src
-            .get(off_pos..self.available_len)
+        let src: &'a [u8] = &self.src[..self.available_len];
+        let &off_bytes = src
+            .get(off_pos..)
             .and_then(|s| s.first_chunk::<4>())
             .ok_or("truncated block offset")?;
         let bstart = i32::from_le_bytes(off_bytes);
-        if bstart < 0
-            || (bstart as usize) < self.bstarts_end
-            || (bstart as usize) > self.available_len
-        {
+        if bstart < 0 || (bstart as usize) < self.bstarts_end || (bstart as usize) > src.len() {
             return Err("block offset outside the compressed payload");
         }
-        if self.is_split_block(bsize) && !bsize.is_multiple_of(self.hdr.typesize) {
+        let is_split = self.is_split_block(bsize);
+        if is_split && !bsize.is_multiple_of(self.hdr.typesize) {
+            // c-blosc rejects this too: the streams would not cover the block.
             return Err("split block is not a multiple of typesize");
         }
-        let nstreams = if self.is_split_block(bsize) {
-            self.hdr.typesize
-        } else {
-            1
-        };
-        let mut pos = bstart as usize;
-        for _ in 0..nstreams {
-            let &ct_bytes = self
-                .src
-                .get(pos..self.available_len)
-                .and_then(|s| s.first_chunk::<4>())
-                .ok_or("truncated stream header")?;
-            let ct = i32::from_le_bytes(ct_bytes);
-            if ct < 0 {
-                return Err("negative stream size");
-            }
-            pos = pos
-                .checked_add(4)
-                .and_then(|p| p.checked_add(ct as usize))
-                .filter(|&next| next <= self.available_len)
-                .ok_or("truncated stream payload")?;
+        let nstreams = if is_split { self.hdr.typesize } else { 1 };
+        Ok(BlockStreams {
+            src,
+            pos: bstart as usize,
+            remaining: nstreams,
+            bsize,
+            nstreams,
+            stream_uncomp: bsize / nstreams,
+        })
+    }
+
+    /// Check block `j`'s offset and every stream envelope (cheap; touches no payload).
+    fn check_block_envelope(&self, j: usize) -> Result<(), &'static str> {
+        let mut streams = self.parse_block_streams(j)?;
+        while streams.remaining > 0 {
+            streams.next_stream()?;
         }
-        Ok(pos)
+        Ok(())
     }
 
     /// Check the block offset table and every stream envelope (cheap; touches no payload).
@@ -605,10 +627,17 @@ impl<'a> BloscBlockDecoder<'a> {
     /// buffer is rejected without allocating `nbytes`.
     pub fn validate_block_table(&self) -> Result<(), BloscError> {
         for j in 0..self.nblocks {
-            self.block_envelope_end(j)
+            self.check_block_envelope(j)
                 .map_err(|e| corrupt(format!("blosc block {j}: {e}")))?;
         }
         Ok(())
+    }
+
+    /// Whether any block of this chunk is split into several streams.
+    fn has_split_blocks(&self) -> bool {
+        self.nblocks > 0
+            && self.is_split_block(self.hdr.blocksize)
+            && self.hdr.nbytes >= self.hdr.blocksize
     }
 
     /// Whether block `j` of `bsize` bytes was split into `typesize` streams.
@@ -623,7 +652,7 @@ impl<'a> BloscBlockDecoder<'a> {
 
     /// True if every compressed stream of block `j` lies completely within `self.src[..self.available_len]`.
     pub fn block_in_prefix(&self, j: usize) -> bool {
-        self.block_envelope_end(j).is_ok()
+        self.check_block_envelope(j).is_ok()
     }
 
     /// The parsed Blosc header. `cbytes` is always the chunk's true compressed size, even when
@@ -699,114 +728,78 @@ impl<'a> BloscBlockDecoder<'a> {
 
     /// Decode and unfilter block `j` directly into `&mut out_block[..bsize]` using in-place
     /// decompression and `unshuffle_into` / `unbitshuffle_into`.
+    ///
+    /// `out_block` is written only once the whole block has decoded: on `Err` its contents are
+    /// untouched.
     pub fn decode_block_into(
         &self,
         j: usize,
         out_block: &mut [u8],
         scratch: &mut BloscScratch,
     ) -> Result<usize, BloscError> {
-        let Some(bsize) = self.checked_block_len(j) else {
-            return Err(corrupt(format!(
-                "blosc block index {j} out of range (nblocks {})",
-                self.nblocks
-            )));
-        };
+        let block_err = |e: &'static str| corrupt(format!("blosc block {j}: {e}"));
+        let mut streams = self.parse_block_streams(j).map_err(block_err)?;
+        let BlockStreams {
+            bsize,
+            nstreams,
+            stream_uncomp,
+            ..
+        } = streams;
         if out_block.len() < bsize {
             return Err(corrupt(format!(
                 "blosc block {j} output buffer too small (need {bsize}, have {})",
                 out_block.len()
             )));
         }
-        let off_pos = BLOSC_MIN_HEADER_LEN
-            .checked_add(
-                j.checked_mul(4)
-                    .ok_or_else(|| corrupt("block offset overflow"))?,
-            )
-            .ok_or_else(|| corrupt("block offset overflow"))?;
-        let Some(&off_bytes) = self
-            .src
-            .get(off_pos..self.available_len)
-            .and_then(|s| s.first_chunk::<4>())
-        else {
-            return Err(corrupt(format!("truncated blosc block {j} offset")));
+        let Some(codec) = self.codec else {
+            return Err(corrupt("chunk has no compressed blocks"));
         };
-        let bstart = i32::from_le_bytes(off_bytes);
-        if bstart < 0
-            || (bstart as usize) < self.bstarts_end
-            || (bstart as usize) > self.available_len
-        {
-            return Err(corrupt(format!("invalid blosc block {j} offset {bstart}")));
-        }
         let out_block = &mut out_block[..bsize];
 
-        let mut pos = bstart as usize;
-
-        let is_split_block = self.is_split_block(bsize);
-        if is_split_block && !bsize.is_multiple_of(self.hdr.typesize) {
-            // c-blosc rejects this too: the streams would not cover the block.
-            return Err(corrupt(format!(
-                "split block {j} of {bsize} bytes is not a multiple of typesize {}",
-                self.hdr.typesize
-            )));
-        }
-        let nstreams = if is_split_block { self.hdr.typesize } else { 1 };
-        let stream_uncomp = bsize / nstreams;
-
         // A bitshuffle block whose element count is not a multiple of 8 was stored as-is.
-        let filter_block = self.do_shuffle
-            || (self.do_bitshuffle && blosc_block_is_bitshuffled(bsize, self.hdr.typesize));
+        let filter = match self.filter {
+            Filter::BitShuffle if !blosc_block_is_bitshuffled(bsize, self.hdr.typesize) => {
+                Filter::None
+            }
+            f => f,
+        };
 
-        // Fast path: unsplit verbatim filtered block — unshuffle/unbitshuffle directly from the
-        // borrowed input slice into `out_block`, skipping `block_scratch` entirely.
-        if filter_block && nstreams == 1 {
-            let Some(&ct_bytes) = self
-                .src
-                .get(pos..self.available_len)
-                .and_then(|s| s.first_chunk::<4>())
-            else {
-                return Err(corrupt(format!("truncated stream header in block {j}")));
-            };
-            let ctbytes_raw = i32::from_le_bytes(ct_bytes);
-            if ctbytes_raw < 0 {
-                return Err(corrupt(format!(
-                    "negative stream cbytes {ctbytes_raw} in block {j}"
-                )));
-            }
-            let ctbytes = ctbytes_raw as usize;
-            if ctbytes == bsize {
-                pos += 4;
-                if pos + ctbytes > self.available_len {
-                    return Err(corrupt(format!(
-                        "truncated stream payload in block {j} (need {ctbytes})"
-                    )));
-                }
-                let comp_slice = &self.src[pos..pos + ctbytes];
-                if self.do_shuffle {
-                    unshuffle_into(comp_slice, out_block, self.hdr.typesize);
-                } else {
-                    // `block_scratch` is otherwise unused on this path, so it doubles as the
-                    // bit-transpose buffer for non-standard element widths. Size it up front so
-                    // `unbitshuffle_into` never grows it with amortized (over-)allocation.
-                    if !matches!(self.hdr.typesize, 1 | 2 | 4 | 8 | 16) {
-                        scratch.ensure_len(self.max_block_len());
+        // Fast path: unsplit verbatim/zero filtered block — unshuffle/unbitshuffle directly from
+        // the borrowed input slice into `out_block`, skipping `block_scratch` entirely.
+        if filter != Filter::None && nstreams == 1 {
+            match streams.clone().next_stream().map_err(block_err)? {
+                StreamSlice::Verbatim(comp_slice) => {
+                    if filter == Filter::ByteShuffle {
+                        unshuffle_into(comp_slice, out_block, self.hdr.typesize);
+                    } else {
+                        // `block_scratch` is otherwise unused on this path, so it doubles as the
+                        // bit-transpose buffer for non-standard element widths. Size it up front
+                        // so `unbitshuffle_into` never grows it with amortized over-allocation.
+                        if !matches!(self.hdr.typesize, 1 | 2 | 4 | 8 | 16) {
+                            scratch.ensure_len(self.max_block_len());
+                        }
+                        unbitshuffle_into(
+                            comp_slice,
+                            out_block,
+                            self.hdr.typesize,
+                            &mut scratch.block_scratch,
+                        );
                     }
-                    unbitshuffle_into(
-                        comp_slice,
-                        out_block,
-                        self.hdr.typesize,
-                        &mut scratch.block_scratch,
-                    );
+                    return Ok(bsize);
                 }
-                return Ok(bsize);
-            }
-            if ctbytes == 0 {
-                // Zero-run optimization: filtering all zeros produces all zeros.
-                out_block.fill(0);
-                return Ok(bsize);
+                StreamSlice::ZeroRun => {
+                    // Filtering all zeros produces all zeros.
+                    out_block.fill(0);
+                    return Ok(bsize);
+                }
+                StreamSlice::Compressed(_) => {}
             }
         }
 
-        let block_dst = if filter_block {
+        // Decode into scratch whenever a filter follows or several streams could fail part-way,
+        // so `out_block` is only written after the whole block succeeded.
+        let staged = filter != Filter::None || nstreams > 1;
+        let block_dst = if staged {
             scratch.ensure_len(self.max_block_len().max(bsize));
             &mut scratch.block_scratch[..bsize]
         } else {
@@ -814,61 +807,84 @@ impl<'a> BloscBlockDecoder<'a> {
         };
 
         for stream_dst in block_dst.chunks_exact_mut(stream_uncomp) {
-            let Some(&ct_bytes) = self
-                .src
-                .get(pos..self.available_len)
-                .and_then(|s| s.first_chunk::<4>())
-            else {
-                return Err(corrupt(format!("truncated stream header in block {j}")));
-            };
-            let ctbytes_raw = i32::from_le_bytes(ct_bytes);
-            pos += 4;
-            if ctbytes_raw < 0 {
-                return Err(corrupt(format!(
-                    "negative stream cbytes {ctbytes_raw} in block {j}"
-                )));
-            }
-            let ctbytes = ctbytes_raw as usize;
-            if ctbytes == 0 {
+            match streams.next_stream().map_err(block_err)? {
                 // Zero-run optimization: stream is all zero bytes.
-                stream_dst.fill(0);
-                continue;
-            }
-            if pos + ctbytes > self.available_len {
-                return Err(corrupt(format!(
-                    "truncated stream payload in block {j} (need {ctbytes})"
-                )));
-            }
-            let comp_slice = &self.src[pos..pos + ctbytes];
-            pos += ctbytes;
-
-            if ctbytes == stream_uncomp {
-                // Uncompressed stream (stored verbatim because compression did not shrink it).
-                stream_dst.copy_from_slice(comp_slice);
-            } else {
-                decompress_blosc_stream(self.compcode, comp_slice, stream_dst, j)?;
+                StreamSlice::ZeroRun => stream_dst.fill(0),
+                // Stored verbatim because compression did not shrink it.
+                StreamSlice::Verbatim(comp_slice) => stream_dst.copy_from_slice(comp_slice),
+                StreamSlice::Compressed(comp_slice) => {
+                    decompress_blosc_stream(codec, comp_slice, stream_dst, j)?;
+                }
             }
         }
 
-        // Apply inverse filter(s) to the decoded block.
-        if filter_block {
-            if self.do_shuffle {
-                unshuffle_into(
-                    &scratch.block_scratch[..bsize],
-                    out_block,
-                    self.hdr.typesize,
-                );
-            } else {
-                // Reuses `block_scratch` as the transpose buffer: no second block-sized buffer.
-                unbitshuffle_in_place_src(
-                    &mut scratch.block_scratch[..bsize],
-                    out_block,
-                    self.hdr.typesize,
-                );
-            }
+        match filter {
+            Filter::None if staged => out_block.copy_from_slice(&scratch.block_scratch[..bsize]),
+            Filter::None => {}
+            Filter::ByteShuffle => unshuffle_into(
+                &scratch.block_scratch[..bsize],
+                out_block,
+                self.hdr.typesize,
+            ),
+            // Reuses `block_scratch` as the transpose buffer: no second block-sized buffer.
+            Filter::BitShuffle => unbitshuffle_in_place_src(
+                &mut scratch.block_scratch[..bsize],
+                out_block,
+                self.hdr.typesize,
+            ),
         }
 
         Ok(bsize)
+    }
+}
+
+/// One compressed stream of a block, classified by its envelope header.
+#[derive(Debug, Clone, Copy)]
+enum StreamSlice<'a> {
+    /// `ctbytes == 0`: the stream decodes to all zero bytes.
+    ZeroRun,
+    /// `ctbytes == uncompressed length`: stored as-is.
+    Verbatim(&'a [u8]),
+    /// Sub-codec payload.
+    Compressed(&'a [u8]),
+}
+
+/// Cursor over the streams of one block (see [`BloscBlockDecoder::parse_block_streams`]).
+#[derive(Debug, Clone)]
+struct BlockStreams<'a> {
+    /// The readable part of the chunk (`src[..available_len]`).
+    src: &'a [u8],
+    pos: usize,
+    remaining: usize,
+    bsize: usize,
+    nstreams: usize,
+    stream_uncomp: usize,
+}
+
+impl<'a> BlockStreams<'a> {
+    fn next_stream(&mut self) -> Result<StreamSlice<'a>, &'static str> {
+        debug_assert!(self.remaining > 0);
+        self.remaining = self.remaining.saturating_sub(1);
+        let &ct_bytes = self
+            .src
+            .get(self.pos..)
+            .and_then(|s| s.first_chunk::<4>())
+            .ok_or("truncated stream header")?;
+        let ct =
+            usize::try_from(i32::from_le_bytes(ct_bytes)).map_err(|_| "negative stream size")?;
+        let start = self.pos + 4;
+        let end = start
+            .checked_add(ct)
+            .filter(|&end| end <= self.src.len())
+            .ok_or("truncated stream payload")?;
+        self.pos = end;
+        Ok(if ct == 0 {
+            StreamSlice::ZeroRun
+        } else if ct == self.stream_uncomp {
+            StreamSlice::Verbatim(&self.src[start..end])
+        } else {
+            StreamSlice::Compressed(&self.src[start..end])
+        })
     }
 }
 
@@ -964,42 +980,33 @@ fn blosc_block_is_bitshuffled(bsize: usize, typesize: usize) -> bool {
 }
 
 fn decompress_blosc_stream(
-    compcode: u8,
+    codec: SubCodec,
     src: &[u8],
     dst: &mut [u8],
     block_index: usize,
 ) -> Result<(), BloscError> {
     let codec_error = |codec: &'static str, detail: String| BloscError::Codec { codec, detail };
-    let written = match compcode {
-        COMP_BLOSCLZ => return decompress_blosclz(src, dst, block_index),
-        COMP_LZ4 => {
+    let written = match codec {
+        SubCodec::BloscLz => return decompress_blosclz(src, dst, block_index),
+        SubCodec::Lz4 => {
             crate::lz4::decompress_into(src, dst).map_err(|e| codec_error("lz4", e.to_string()))?
         }
         #[cfg(feature = "zlib")]
-        COMP_ZLIB => inflate_zlib_into(src, dst).map_err(|e| codec_error("zlib", e))?,
+        SubCodec::Zlib => inflate_zlib_into(src, dst).map_err(|e| codec_error("zlib", e))?,
         #[cfg(feature = "zstd")]
-        COMP_ZSTD => zstd_into(src, dst).map_err(|e| codec_error("zstd", e))?,
+        SubCodec::Zstd => zstd_into(src, dst).map_err(|e| codec_error("zstd", e))?,
+        // `SubCodec::from_code` never yields these without their feature; stay defensive.
         #[cfg(not(feature = "zlib"))]
-        COMP_ZLIB => {
+        SubCodec::Zlib => {
             return Err(BloscError::Unsupported(
                 "zlib sub-codec (crate built without the `zlib` feature)".into(),
             ));
         }
         #[cfg(not(feature = "zstd"))]
-        COMP_ZSTD => {
+        SubCodec::Zstd => {
             return Err(BloscError::Unsupported(
                 "zstd sub-codec (crate built without the `zstd` feature)".into(),
             ));
-        }
-        COMP_SNAPPY => {
-            return Err(BloscError::Unsupported(
-                "snappy sub-codec (supported: blosclz, lz4, zlib, zstd)".into(),
-            ));
-        }
-        other => {
-            return Err(BloscError::Unsupported(format!(
-                "unknown blosc sub-codec id {other}"
-            )));
         }
     };
     check_blosc_stream_size(written, dst.len(), block_index)

@@ -531,7 +531,7 @@ fn zstd_estimate_covers_ring_buffer_growth_overlap() {
     // Growing the ring buffer holds the old (<= window + slack) and new (<= 2 x window + slack)
     // allocations at once, so the window term must be at least three windows.
     let window = 8usize << 20;
-    let estimate = codec_workspace_bytes(COMP_ZSTD, window);
+    let estimate = codec_workspace_bytes(SubCodec::Zstd, window);
     assert!(estimate >= 3 * window + 2 * 2 * 128 * 1024);
 }
 
@@ -598,4 +598,33 @@ fn open_prefix_preserves_true_header_cbytes() {
     let whole = BloscBlockDecoder::open(&buf, 16).unwrap();
     assert_eq!(whole.header().cbytes, full);
     assert!(whole.block_in_prefix(1));
+}
+
+#[test]
+fn failed_later_stream_leaves_out_block_untouched() {
+    // One split block: typesize 2, 512 bytes -> 2 streams of 256. Stream 0 is stored
+    // verbatim (decodes fine); stream 1 is a 3-byte blosclz stream that cannot fill 256 bytes.
+    let (typesize, bsize) = (2usize, 512usize);
+    let bstart = 16 + 4;
+    let cbytes = bstart + (4 + 256) + (4 + 3);
+    let mut buf = vec![2u8, 1, 0, typesize as u8];
+    for v in [bsize as u32, bsize as u32, cbytes as u32, bstart as u32] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf.extend_from_slice(&256u32.to_le_bytes());
+    buf.extend_from_slice(&[0x11; 256]);
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&[0x01, 0x22, 0x33]);
+
+    let dec = BloscBlockDecoder::open(&buf, bsize).unwrap();
+    let mut out = vec![0xAAu8; bsize];
+    let err = dec.decode_block_into(0, &mut out, &mut BloscScratch::default());
+    assert!(err.is_err(), "{err:?}");
+    assert!(
+        out.iter().all(|&b| b == 0xAA),
+        "out_block was partially written"
+    );
+
+    // The working-memory estimate accounts for the staging block.
+    assert_eq!(dec.working_bytes_estimate(), bsize + bsize);
 }
