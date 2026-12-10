@@ -143,8 +143,8 @@ impl ZlibScratch {
 #[inline]
 pub(crate) fn adler32(data: &[u8]) -> u32 {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if data.len() >= 64 && simd::has_avx2() {
-        // SAFETY: `simd::has_avx2()` verified AVX2 support.
+    if data.len() >= 64 && crate::has_avx2() {
+        // SAFETY: `crate::has_avx2()` verified AVX2 support.
         return unsafe { simd::adler32_avx2(data) };
     }
     adler32_scalar(data)

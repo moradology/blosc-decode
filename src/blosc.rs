@@ -88,6 +88,7 @@ impl DecodeLimits {
     /// `max_decoded_bytes` can need (output + one full block of scratch + a zstd window for
     /// a single-stream block + fixed codec state), so it never rejects a frame that the decoded
     /// cap admits. Use [`Self::with_max_working_bytes`] for a tighter budget.
+    #[inline]
     #[must_use]
     pub fn new(max_decoded_bytes: usize) -> Self {
         let max_working_bytes = max_decoded_bytes
@@ -101,6 +102,7 @@ impl DecodeLimits {
     }
 
     /// Replace the working-memory cap.
+    #[inline]
     #[must_use]
     pub fn with_max_working_bytes(mut self, max_working_bytes: usize) -> Self {
         self.max_working_bytes = max_working_bytes;
@@ -108,11 +110,13 @@ impl DecodeLimits {
     }
 
     /// Cap on the header-declared decoded size.
+    #[inline]
     pub fn max_decoded_bytes(&self) -> usize {
         self.max_decoded_bytes
     }
 
     /// Cap on the estimated total working memory.
+    #[inline]
     pub fn max_working_bytes(&self) -> usize {
         self.max_working_bytes
     }
@@ -197,6 +201,7 @@ impl Compressor {
     }
 
     /// The codec name as c-blosc and numcodecs spell it (`"blosclz"`, `"lz4"`, ...).
+    #[inline]
     pub fn name(self) -> &'static str {
         match self {
             Self::BloscLz => "blosclz",
@@ -362,28 +367,33 @@ impl Header {
     }
 
     /// Element size in bytes (always `>= 1`).
+    #[inline]
     pub fn typesize(&self) -> usize {
         usize::from(self.typesize)
     }
 
     /// Total decoded size in bytes.
+    #[inline]
     pub fn nbytes(&self) -> usize {
         self.nbytes
     }
 
     /// Nominal decoded size of each block (the last block may be shorter, and a crafted header
     /// may declare more than [`Self::nbytes`]; size buffers with [`Chunk::max_block_len`]).
+    #[inline]
     pub fn blocksize(&self) -> usize {
         self.blocksize
     }
 
     /// Total compressed size of the chunk in bytes, including the header. Always the value
     /// stored in the header, even for a chunk opened from a shorter prefix.
+    #[inline]
     pub fn cbytes(&self) -> usize {
         self.cbytes
     }
 
     /// How the payload is stored.
+    #[inline]
     pub fn encoding(&self) -> Encoding {
         self.encoding
     }
@@ -474,12 +484,14 @@ impl fmt::Debug for Scratch {
 
 impl Scratch {
     /// An empty scratch; nothing is allocated until a block or sub-codec stream needs it.
+    #[inline]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Estimated bytes currently retained by this scratch: the exact capacity of the block
     /// staging buffer plus an upper bound on any cached sub-codec decoder state (`zlib`, `zstd`).
+    #[inline]
     pub fn allocated_bytes(&self) -> usize {
         self.block_scratch
             .capacity()
@@ -664,6 +676,7 @@ impl<'a> Chunk<'a> {
 
     /// Byte range of the decoded output that block `j` produces, or `None` if
     /// `j >= nblocks()`. The last block may be shorter than [`Header::blocksize`].
+    #[inline]
     pub fn block_range(&self, j: usize) -> Option<Range<usize>> {
         if j >= self.nblocks {
             return None;
@@ -703,6 +716,7 @@ impl<'a> Chunk<'a> {
     /// [`Encoding::Stored`] chunk whose payload is fully readable; `None` otherwise.
     ///
     /// A zero-copy fast path: every chunk can also be decoded with [`Self::decode_into`].
+    #[inline]
     pub fn stored_bytes(&self) -> Option<&'a [u8]> {
         match self.header.encoding {
             Encoding::Empty => Some(&[]),
@@ -718,6 +732,7 @@ impl<'a> Chunk<'a> {
     ///
     /// Decoding block by block with [`Self::decode_block_into`] needs the same amount minus
     /// whatever output the caller does not allocate.
+    #[inline]
     pub fn working_bytes_estimate(&self) -> usize {
         working_bytes_estimate(&self.header)
     }
@@ -1421,76 +1436,6 @@ fn zstd_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Result<us
         .map_err(|_| "invalid zstd frame header")?;
     crate::zstd::decompress_parsed_into(src, dst, hdr, codecs.zstd_scratch())
         .map_err(|_| "corrupt zstd frame")
-}
-
-#[cfg(all(test, feature = "zstd"))]
-/// Validate the zstd frame header of a stream expected to decode to `expected` bytes.
-///
-/// Rejects skippable frames, frames whose declared content size differs from `expected`, and
-/// frames whose window exceeds [`zstd_window_cap`]`(expected)`: the decoder reserves the
-/// declared window up front, so an unchecked window lets a tiny stream force a large
-/// allocation.
-fn check_zstd_frame_header(src: &[u8], expected: usize) -> Result<(), &'static str> {
-    const ZSTD_MAGIC: u32 = 0xFD2F_B528;
-    let Some((&magic, rest)) = src.split_first_chunk::<4>() else {
-        return Err("truncated zstd frame");
-    };
-    if u32::from_le_bytes(magic) != ZSTD_MAGIC {
-        return Err("not a zstd frame (bad magic or skippable frame)");
-    }
-    let Some((&fhd, mut rest)) = rest.split_first() else {
-        return Err("truncated zstd frame header");
-    };
-    let fcs_flag = fhd >> 6;
-    let single_segment = (fhd & 0x20) != 0;
-    if (fhd & 0x08) != 0 {
-        return Err("zstd frame header reserved bit set");
-    }
-    let mut window: Option<u64> = None;
-    if !single_segment {
-        let Some((&wd, r)) = rest.split_first() else {
-            return Err("truncated zstd window descriptor");
-        };
-        rest = r;
-        let exponent = u32::from(wd >> 3);
-        let base = 1u64 << (10 + exponent);
-        window = Some(base + (base / 8) * u64::from(wd & 7));
-    }
-    let dict_len = [0usize, 1, 2, 4][usize::from(fhd & 3)];
-    let Some(r) = rest.get(dict_len..) else {
-        return Err("truncated zstd dictionary id");
-    };
-    rest = r;
-    let fcs_len = match fcs_flag {
-        0 if single_segment => 1,
-        0 => 0,
-        1 => 2,
-        2 => 4,
-        _ => 8,
-    };
-    if fcs_len > 0 {
-        let Some(bytes) = rest.get(..fcs_len) else {
-            return Err("truncated zstd frame content size");
-        };
-        let mut le = [0u8; 8];
-        le[..fcs_len].copy_from_slice(bytes);
-        let mut fcs = u64::from_le_bytes(le);
-        if fcs_len == 2 {
-            fcs += 256;
-        }
-        if fcs != expected as u64 {
-            return Err("frame content size differs from the stream's decoded size");
-        }
-        if single_segment {
-            window = Some(fcs);
-        }
-    }
-    let window = window.unwrap_or(0);
-    let cap = zstd_window_cap(expected) as u64;
-    if window > cap {
-        return Err("frame window exceeds the cap for the stream's decoded size");
-    }
-    Ok(())
 }
 
 /// Pure-Rust bounds-checked BloscLZ decoder (Blosc1 format).

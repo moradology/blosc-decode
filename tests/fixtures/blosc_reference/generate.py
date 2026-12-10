@@ -6,7 +6,7 @@ c-blosc does for element counts that are not a multiple of 8, for a partial last
 and for bytes left over after the last whole element.
 
     uv run --no-project --python 3.12 --with numcodecs==0.17.1 --with numpy \
-        crates/cogzilla-zarr/tests/fixtures/blosc_reference/generate.py
+        tests/fixtures/blosc_reference/generate.py
 """
 
 import struct

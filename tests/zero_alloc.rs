@@ -37,20 +37,24 @@ fn record_alloc(bytes: usize) {
 unsafe impl GlobalAlloc for ThreadLocalCountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record_alloc(layout.size());
+        // SAFETY: `layout` satisfies `GlobalAlloc::alloc` preconditions forwarded from the caller.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` and `layout` satisfy `GlobalAlloc::dealloc` preconditions forwarded from the caller.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record_alloc(layout.size());
+        // SAFETY: `layout` satisfies `GlobalAlloc::alloc_zeroed` preconditions forwarded from the caller.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         record_alloc(new_size.saturating_sub(layout.size()));
+        // SAFETY: `ptr`, `layout`, and `new_size` satisfy `GlobalAlloc::realloc` preconditions forwarded from the caller.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }

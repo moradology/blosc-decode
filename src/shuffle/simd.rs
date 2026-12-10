@@ -3,23 +3,6 @@
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-/// Runtime/compile-time AVX2 availability check.
-#[inline]
-pub(super) fn has_avx2() -> bool {
-    #[cfg(target_feature = "avx2")]
-    {
-        true
-    }
-    #[cfg(all(not(target_feature = "avx2"), feature = "std"))]
-    {
-        std::is_x86_feature_detected!("avx2")
-    }
-    #[cfg(all(not(target_feature = "avx2"), not(feature = "std")))]
-    {
-        false
-    }
-}
-
 /// AVX2 2-byte unshuffle: interleaves `p0` and `p1` into `dst[..count * 2]`.
 ///
 /// # Safety

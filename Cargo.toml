@@ -62,4 +62,8 @@ ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"]
 unreachable_pub = "warn"
 missing_docs = "warn"
 missing_debug_implementations = "warn"
+unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

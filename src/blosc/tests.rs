@@ -420,8 +420,8 @@ fn zstd_window_and_content_size_are_bounded() {
     let buf = zstd_chunk(&huge_window, 64, 1, 0);
     assert_eq!(decompress_with(&buf, DecodeLimits::new(64)), zstd_err);
     assert_eq!(
-        check_zstd_frame_header(&huge_window, 64),
-        Err("frame window exceeds the cap for the stream's decoded size")
+        crate::zstd::validate_frame_header(&huge_window, Some(64), zstd_window_cap(64)),
+        Err(crate::zstd::Error::WindowTooLarge)
     );
     // The same frame with a 1 KiB window decodes.
     huge_window[5] = 0;
@@ -438,8 +438,8 @@ fn zstd_window_and_content_size_are_bounded() {
         zstd_err
     );
     assert_eq!(
-        check_zstd_frame_header(&wrong_fcs, 64),
-        Err("frame content size differs from the stream's decoded size")
+        crate::zstd::validate_frame_header(&wrong_fcs, Some(64), zstd_window_cap(64)),
+        Err(crate::zstd::Error::Malformed)
     );
 
     // Skippable frames are not zstd data frames.
@@ -1100,9 +1100,8 @@ fn scratch_recovers_cleanly_after_codec_errors_and_cross_codec_reuse() {
         "rejected zstd header must not allocate cached FrameDecoder"
     );
 
-    // Frame passing `check_zstd_frame_header` (dict_id=1) but failing `FrameDecoder::reset`
-    // (missing dictionary) must NOT retain an uninitialized `FrameDecoder` or inflate
-    // `allocated_bytes()`.
+    // Frame with an unsupported dictionary ID (`dict_id = 1`) must fail header validation
+    // BEFORE allocating `ZstdScratch` or inflating `allocated_bytes()`.
     let dict_frame = [0x28u8, 0xb5, 0x2f, 0xfd, 0x21, 0x01, 64, 0x03, 0x02, 0, 9];
     assert!(matches!(
         decompress_into_with_scratch(&zstd_chunk(&dict_frame, 64, 1, 0), &mut out, &mut scratch),

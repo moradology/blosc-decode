@@ -5,23 +5,6 @@ use core::arch::x86_64::*;
 
 const MOD_ADLER: u32 = 65521;
 
-/// Runtime/compile-time AVX2 availability check.
-#[inline]
-pub(super) fn has_avx2() -> bool {
-    #[cfg(target_feature = "avx2")]
-    {
-        true
-    }
-    #[cfg(all(not(target_feature = "avx2"), feature = "std"))]
-    {
-        std::is_x86_feature_detected!("avx2")
-    }
-    #[cfg(all(not(target_feature = "avx2"), not(feature = "std")))]
-    {
-        false
-    }
-}
-
 /// Horizontal sum of 8 unsigned 32-bit lanes in an AVX2 vector, returned as `u64`.
 #[target_feature(enable = "avx2")]
 #[inline]

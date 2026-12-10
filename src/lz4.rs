@@ -8,8 +8,7 @@
 //! - Decodes **raw LZ4 blocks** (not the framed `.lz4` stream container format). Callers pass the
 //!   compressed block slice `src` and a pre-sized output buffer `dst` large enough to hold the
 //!   expected uncompressed payload.
-//! - Vendored from the `cogzilla-lz4` crate: zero dependencies, zero heap allocations, and no
-//!   `unsafe` code.
+//! - Zero dependencies, zero heap allocations, and no `unsafe` code.
 //! - Main public items: [`decompress_into`] and [`Error`].
 //!
 //! # Example

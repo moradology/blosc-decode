@@ -13,8 +13,8 @@ mod simd;
 /// Interleave two byte planes into `dst[..count * 2]`.
 pub(crate) fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if simd::has_avx2() {
-        // SAFETY: `simd::has_avx2()` verified AVX2 support on this CPU.
+    if crate::has_avx2() {
+        // SAFETY: `crate::has_avx2()` verified AVX2 support on this CPU.
         unsafe { simd::unshuffle_planes_2_avx2(p0, p1, dst) };
         return;
     }
@@ -79,8 +79,8 @@ fn pack_8_tile<const T: usize>(planes: [&[u8; T]; 8], out: &mut [u64; T]) {
 /// over L1-resident stack tiles so LLVM auto-vectorizes cleanly on SSE2, AVX2, NEON, and WASM.
 pub(crate) fn unshuffle_planes_4(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], dst: &mut [u8]) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if simd::has_avx2() {
-        // SAFETY: `simd::has_avx2()` verified AVX2 support on this CPU.
+    if crate::has_avx2() {
+        // SAFETY: `crate::has_avx2()` verified AVX2 support on this CPU.
         unsafe { simd::unshuffle_planes_4_avx2(p0, p1, p2, p3, dst) };
         return;
     }
@@ -118,8 +118,8 @@ pub(crate) fn unshuffle_planes_4(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], dst
 /// Interleave eight byte planes into `dst[..count * 8]` via 4+4 plane pairing over L1 tiles.
 pub(crate) fn unshuffle_planes_8(planes: [&[u8]; 8], dst: &mut [u8]) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if simd::has_avx2() {
-        // SAFETY: `simd::has_avx2()` verified AVX2 support on this CPU.
+    if crate::has_avx2() {
+        // SAFETY: `crate::has_avx2()` verified AVX2 support on this CPU.
         unsafe { simd::unshuffle_planes_8_avx2(planes, dst) };
         return;
     }
@@ -151,8 +151,8 @@ pub(crate) fn unshuffle_planes_8(planes: [&[u8]; 8], dst: &mut [u8]) {
 /// Interleave 16 byte planes into `dst[..count * 16]` via 8+8 plane pairing over L1 tiles.
 pub(crate) fn unshuffle_planes_16(planes: [&[u8]; 16], dst: &mut [u8]) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if simd::has_avx2() {
-        // SAFETY: `simd::has_avx2()` verified AVX2 support on this CPU.
+    if crate::has_avx2() {
+        // SAFETY: `crate::has_avx2()` verified AVX2 support on this CPU.
         unsafe { simd::unshuffle_planes_16_avx2(planes, dst) };
         return;
     }
@@ -290,8 +290,8 @@ pub(crate) fn unbitshuffle_tiled_planes<const N: usize>(
     n_groups: usize,
 ) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if matches!(N, 2 | 4 | 8 | 16) && simd::has_avx2() {
-        // SAFETY: `simd::has_avx2()` verified AVX2 support on this CPU.
+    if matches!(N, 2 | 4 | 8 | 16) && crate::has_avx2() {
+        // SAFETY: `crate::has_avx2()` verified AVX2 support on this CPU.
         unsafe { simd::unbitshuffle_tiled_planes_avx2::<N>(byte_planes, dst, n_groups) };
         return;
     }
@@ -543,8 +543,8 @@ fn transpose_bit_rows32(rows: [&[u8; 32]; 8], dst: &mut [u8; 256]) {
 #[inline(never)]
 fn transpose_bit_plane_batch32(planes: &[&[u8]; 8], byte_dst: &mut [u8]) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if simd::has_avx2() {
-        // SAFETY: `simd::has_avx2()` verified AVX2 support on this CPU.
+    if crate::has_avx2() {
+        // SAFETY: `crate::has_avx2()` verified AVX2 support on this CPU.
         unsafe { simd::transpose_bit_plane_avx2(planes, byte_dst) };
         return;
     }

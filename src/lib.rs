@@ -1,6 +1,4 @@
 #![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
-#![cfg_attr(feature = "simd", deny(unsafe_op_in_unsafe_fn))]
-#![deny(clippy::undocumented_unsafe_blocks)]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)] // plain chunk iteration is clearer than `as_chunks` here
@@ -66,6 +64,27 @@ pub use blosc::{
     decompress_with_scratch,
 };
 pub use error::{Error, HeaderError, Unsupported};
+
+/// Runtime/compile-time AVX2 availability check shared by `shuffle::simd` and `zlib::simd`.
+///
+/// When `std` is disabled (`no_std`), runtime CPU feature detection is unavailable, so AVX2 is
+/// only reported when enabled at compile time (e.g. `-C target-feature=+avx2`).
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn has_avx2() -> bool {
+    #[cfg(target_feature = "avx2")]
+    {
+        true
+    }
+    #[cfg(all(not(target_feature = "avx2"), feature = "std"))]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(all(not(target_feature = "avx2"), not(feature = "std")))]
+    {
+        false
+    }
+}
 
 /// Compiles and runs the README example as a doctest.
 #[cfg(doctest)]
