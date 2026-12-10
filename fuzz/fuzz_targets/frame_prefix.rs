@@ -6,7 +6,7 @@
 //!
 //! Invariants:
 //! * A whole-frame decode equals block-by-block assembly (random order, reused scratch).
-//! * Every block that decodes from a prefix (`open_prefix` + `block_in_prefix`) equals its
+//! * Every block that decodes from a prefix (`open_prefix` + `block_available`) equals its
 //!   counterpart in the whole-frame decode, and must decode whenever the whole frame did.
 //! * Out-of-range indices and short destinations are rejected without writing; bytes outside
 //!   the destination slice (canaries) are never touched.
@@ -15,7 +15,9 @@
 #![no_main]
 
 use arbitrary::{Arbitrary, Unstructured};
-use blosc_decode::{BloscBlockDecoder, BloscScratch, DecodeLimits, decompress_with_limits};
+use blosc_decode::{
+    Chunk, DecodeLimits, Error, PrefixOpen, Scratch, decompress_into, decompress_with,
+};
 use libfuzzer_sys::fuzz_target;
 
 /// Keep fuzzing allocations modest.
@@ -58,23 +60,25 @@ fn block_order(seed: u32, nblocks: usize) -> Vec<usize> {
 /// checking each against `full` when the whole-frame decode succeeded. `must_decode(j)` says
 /// whether block `j` has to succeed given `full` is `Some`.
 fn exercise(
-    dec: &BloscBlockDecoder<'_>,
+    dec: &Chunk<'_>,
     order: &[usize],
     params: &Params,
     full: Option<&[u8]>,
-    scratch: &mut BloscScratch,
+    scratch: &mut Scratch,
     must_decode: impl Fn(usize) -> bool,
 ) {
     let canary = params.canary ^ 0xA5;
     let tweak = usize::from(params.dest_tweak >> 1);
     for &j in order {
-        let Some(bsize) = dec.checked_block_len(j) else {
-            assert_eq!(dec.block_len(j), 0);
-            assert!(!dec.block_in_prefix(j));
+        let Some(range) = dec.block_range(j) else {
+            assert!(!dec.block_available(j));
             let mut buf = [canary; 2 * GUARD + 8];
-            assert!(
-                dec.decode_block_into(j, &mut buf[GUARD..GUARD + 8], scratch)
-                    .is_err()
+            assert_eq!(
+                dec.decode_block_into(j, &mut buf[GUARD..GUARD + 8], scratch),
+                Err(Error::BlockOutOfRange {
+                    index: j,
+                    nblocks: dec.nblocks()
+                })
             );
             assert!(
                 buf.iter().all(|&b| b == canary),
@@ -82,7 +86,9 @@ fn exercise(
             );
             continue;
         };
-        assert!(bsize <= dec.max_block_len());
+        let bsize = range.len();
+        assert!(bsize > 0 && bsize <= dec.max_block_len());
+        assert!(range.end <= dec.header().nbytes());
         let short = params.dest_tweak & 1 == 1 && bsize > 0;
         let dest_len = if short {
             bsize - 1 - tweak % bsize
@@ -97,7 +103,14 @@ fn exercise(
             "canary outside destination overwritten (block {j})"
         );
         if short {
-            assert!(res.is_err(), "short destination accepted for block {j}");
+            assert_eq!(
+                res,
+                Err(Error::OutputTooSmall {
+                    needed: bsize,
+                    got: dest_len
+                }),
+                "short destination accepted for block {j}"
+            );
             assert!(
                 buf.iter().all(|&b| b == canary),
                 "write into short destination"
@@ -110,18 +123,23 @@ fn exercise(
             Ok(n) => {
                 assert_eq!(n, bsize);
                 if let Some(full) = full {
-                    let start = j * dec.blocksize();
                     assert_eq!(
                         &buf[GUARD..GUARD + bsize],
-                        &full[start..start + bsize],
+                        &full[range],
                         "block {j} differs from whole-frame decode"
                     );
                 }
             }
-            Err(e) => assert!(
-                full.is_none() || !must_decode(j),
-                "block {j} failed ({e}) although the whole frame decoded"
-            ),
+            Err(e) => {
+                assert!(
+                    full.is_none() || !must_decode(j),
+                    "block {j} failed ({e}) although the whole frame decoded"
+                );
+                // A block reported available never fails for want of bytes.
+                if dec.block_available(j) {
+                    assert!(!matches!(e, Error::OutOfPrefix { .. }), "block {j}: {e}");
+                }
+            }
         }
         assert!(
             scratch.allocated_bytes() <= dec.max_block_len(),
@@ -147,27 +165,35 @@ fuzz_target!(|data: &[u8]| {
         n => derived.with_max_working_bytes(n as usize % (derived.max_working_bytes() + 1)),
     };
 
-    let full = decompress_with_limits(frame, limits);
+    let full = decompress_with(frame, limits);
     if let Ok(out) = &full {
         assert!(out.len() <= limits.max_decoded_bytes());
+        // `decompress_into` agrees when the destination is exactly the decoded size.
+        let mut into = vec![0u8; out.len()];
+        assert_eq!(decompress_into(frame, &mut into), Ok(out.len()));
+        assert_eq!(&into, out);
     }
 
-    match BloscBlockDecoder::open_with_limits(frame, limits) {
+    match Chunk::open(frame, limits) {
         Ok(dec) => {
+            let nbytes = dec.header().nbytes();
             let estimate = dec.working_bytes_estimate();
             assert!(estimate <= limits.max_working_bytes());
-            assert!(dec.nbytes() <= limits.max_decoded_bytes());
-            assert!(dec.max_block_len() <= dec.nbytes());
+            assert!(nbytes <= limits.max_decoded_bytes());
+            assert!(dec.max_block_len() <= nbytes);
+            assert_eq!(dec.nblocks() == 0, nbytes == 0);
+            assert!((0..dec.nblocks()).all(|j| dec.block_available(j)));
             let order = block_order(params.order_seed, dec.nblocks());
 
             if let Ok(out) = &full {
-                assert_eq!(out.len(), dec.nbytes());
-                if let Some(raw) = dec.memcpy_slice() {
+                assert_eq!(out.len(), nbytes);
+                if let Some(raw) = dec.stored_bytes() {
                     assert_eq!(raw, &out[..]);
-                } else {
+                }
+                {
                     // Assemble in shuffled order with one reused scratch.
-                    let mut assembled = vec![0u8; dec.nbytes()];
-                    let mut scratch = BloscScratch::default();
+                    let mut assembled = vec![0u8; nbytes];
+                    let mut scratch = Scratch::new();
                     let mut visit: Vec<usize> = (0..dec.nblocks()).collect();
                     let mut state = u64::from(params.order_seed);
                     for i in (1..visit.len()).rev() {
@@ -177,10 +203,10 @@ fuzz_target!(|data: &[u8]| {
                         visit.swap(i, (state >> 33) as usize % (i + 1));
                     }
                     for j in visit {
-                        let start = j * dec.blocksize();
-                        let len = dec.block_len(j);
+                        let range = dec.block_range(j).expect("j < nblocks");
+                        let len = range.len();
                         let n = dec
-                            .decode_block_into(j, &mut assembled[start..start + len], &mut scratch)
+                            .decode_block_into(j, &mut assembled[range], &mut scratch)
                             .expect("block decode failed although the whole frame decoded");
                         assert_eq!(n, len);
                     }
@@ -190,7 +216,7 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
 
-            let mut scratch = BloscScratch::default();
+            let mut scratch = Scratch::new();
             exercise(
                 &dec,
                 &order,
@@ -212,19 +238,31 @@ fuzz_target!(|data: &[u8]| {
         n => n as usize % (frame.len() + 1),
     };
     let prefix = &frame[..cut];
-    if let Ok(Some(pdec)) =
-        BloscBlockDecoder::open_prefix_with_limits(prefix, frame.len() as u64, limits)
-    {
+    let opened = Chunk::open_prefix(prefix, frame.len(), limits);
+    if full.is_ok() {
+        // Whatever the whole frame passes, a prefix of it passes too (or asks for more).
+        assert!(opened.is_ok(), "prefix open failed: {opened:?}");
+    }
+    if let Ok(PrefixOpen::NeedMore { min_len }) = opened {
+        assert!(min_len > cut && min_len <= frame.len());
+        // Fetching `min_len` bytes always makes progress.
+        if let Ok(PrefixOpen::NeedMore { min_len: next }) =
+            Chunk::open_prefix(&frame[..min_len], frame.len(), limits)
+        {
+            assert!(next > min_len, "no progress: {min_len} -> {next}");
+        }
+    }
+    if let Ok(PrefixOpen::Ready(pdec)) = opened {
         assert!(pdec.working_bytes_estimate() <= limits.max_working_bytes());
         let order = block_order(params.order_seed.rotate_left(16), pdec.nblocks());
-        let mut scratch = BloscScratch::default();
+        let mut scratch = Scratch::new();
         exercise(
             &pdec,
             &order,
             &params,
             full.as_deref().ok(),
             &mut scratch,
-            |j| pdec.block_in_prefix(j),
+            |j| pdec.block_available(j),
         );
     }
 });

@@ -54,3 +54,8 @@ pub use blosc::{
     decompress_into, decompress_with,
 };
 pub use error::{Error, HeaderError, Unsupported};
+
+/// Compiles and runs the README example as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
