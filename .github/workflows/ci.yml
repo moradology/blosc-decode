@@ -114,3 +114,9 @@ jobs:
       - name: zlib_diff (60 s)
         working-directory: fuzz
         run: cargo fuzz run zlib_diff -- -max_total_time=60 -rss_limit_mb=2048
+      - name: zstd_adversarial (60 s)
+        working-directory: fuzz
+        run: cargo fuzz run zstd_adversarial -- -max_total_time=60 -rss_limit_mb=2048
+      - name: zlib_structured (60 s)
+        working-directory: fuzz
+        run: cargo fuzz run zlib_structured -- -max_total_time=60 -rss_limit_mb=2048
