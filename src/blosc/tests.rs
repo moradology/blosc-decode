@@ -409,16 +409,19 @@ fn block_table_is_validated_before_output_allocation() {
 #[cfg(feature = "zstd")]
 #[test]
 fn zstd_window_and_content_size_are_bounded() {
-    let zstd_err = Err(Error::Codec {
-        compressor: Compressor::Zstd,
-        block: 0,
-    });
     // Non-single-segment frame declaring a 128 MiB window (exponent 17) for a 64-byte stream:
-    // ruzstd would reserve the full window before decoding a byte.
+    // the frame header validator rejects it before decoding.
     let mut huge_window = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 17 << 3];
     huge_window.extend_from_slice(&[0x03, 0x02, 0, 9]); // last RLE block of 64 bytes
     let buf = zstd_chunk(&huge_window, 64, 1, 0);
-    assert_eq!(decompress_with(&buf, DecodeLimits::new(64)), zstd_err);
+    assert_eq!(
+        decompress_with(&buf, DecodeLimits::new(64)),
+        Err(Error::Codec {
+            compressor: Compressor::Zstd,
+            block: 0,
+            reason: "zstd frame window exceeds stream cap",
+        })
+    );
     assert_eq!(
         crate::zstd::validate_frame_header(&huge_window, Some(64), zstd_window_cap(64)),
         Err(crate::zstd::Error::WindowTooLarge)
@@ -435,7 +438,11 @@ fn zstd_window_and_content_size_are_bounded() {
     wrong_fcs[5] = 65;
     assert_eq!(
         decompress_with(&zstd_chunk(&wrong_fcs, 64, 1, 0), DecodeLimits::new(64)),
-        zstd_err
+        Err(Error::Codec {
+            compressor: Compressor::Zstd,
+            block: 0,
+            reason: "malformed zstd frame",
+        })
     );
     assert_eq!(
         crate::zstd::validate_frame_header(&wrong_fcs, Some(64), zstd_window_cap(64)),
@@ -448,7 +455,11 @@ fn zstd_window_and_content_size_are_bounded() {
     skippable.extend_from_slice(&[0; 4]);
     assert_eq!(
         decompress_with(&zstd_chunk(&skippable, 64, 1, 0), DecodeLimits::new(64)),
-        zstd_err
+        Err(Error::Codec {
+            compressor: Compressor::Zstd,
+            block: 0,
+            reason: "malformed zstd frame",
+        })
     );
 }
 
@@ -873,7 +884,8 @@ fn failed_later_stream_leaves_out_block_untouched() {
         err,
         Err(Error::Codec {
             compressor: Compressor::BloscLz,
-            block: 0
+            block: 0,
+            reason: "decoded length mismatch",
         })
     );
     // Not part of the API contract (`out` is unspecified after an error), but split blocks are
@@ -919,10 +931,14 @@ fn zstd_content_checksum_is_verified() {
         [7u8; 64]
     );
     let bad = zstd_rle_64_checksummed([0, 0, 0, 0]);
-    assert!(matches!(
+    assert_eq!(
         decompress_with(&zstd_chunk(&bad, 64, 1, 0), DecodeLimits::new(64)),
-        Err(Error::Codec { .. })
-    ));
+        Err(Error::Codec {
+            compressor: Compressor::Zstd,
+            block: 0,
+            reason: "zstd content checksum mismatch",
+        })
+    );
 }
 
 #[cfg(feature = "zstd")]
@@ -948,11 +964,14 @@ fn zlib_trailing_bytes_are_rejected() {
     let stream = [120u8, 156, 99, 101, 165, 12, 0, 0, 40, 224, 1, 65];
     let mut out = [0u8; 64];
     let mut codecs = CodecScratch::default();
-    assert_eq!(inflate_zlib_into(&stream, &mut out, &mut codecs), Some(64));
+    assert_eq!(inflate_zlib_into(&stream, &mut out, &mut codecs), Ok(64));
     assert_eq!(out, [5u8; 64]);
     let mut padded = stream.to_vec();
     padded.push(0);
-    assert_eq!(inflate_zlib_into(&padded, &mut out, &mut codecs), None);
+    assert_eq!(
+        inflate_zlib_into(&padded, &mut out, &mut codecs),
+        Err("malformed zlib stream")
+    );
 }
 
 #[test]
@@ -1087,13 +1106,14 @@ fn scratch_recovers_cleanly_after_codec_errors_and_cross_codec_reuse() {
     // Hostile zstd huge-window header must fail BEFORE allocating the cached zstd decoder.
     let mut huge_window = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 17 << 3];
     huge_window.extend_from_slice(&[0x03, 0x02, 0, 9]);
-    assert!(matches!(
+    assert_eq!(
         decompress_into_with_scratch(&zstd_chunk(&huge_window, 64, 1, 0), &mut out, &mut scratch),
         Err(Error::Codec {
             compressor: Compressor::Zstd,
-            block: 0
+            block: 0,
+            reason: "zstd frame window exceeds stream cap",
         })
-    ));
+    );
     assert_eq!(
         scratch.allocated_bytes(),
         0,
@@ -1103,13 +1123,14 @@ fn scratch_recovers_cleanly_after_codec_errors_and_cross_codec_reuse() {
     // Frame with an unsupported dictionary ID (`dict_id = 1`) must fail header validation
     // BEFORE allocating `ZstdScratch` or inflating `allocated_bytes()`.
     let dict_frame = [0x28u8, 0xb5, 0x2f, 0xfd, 0x21, 0x01, 64, 0x03, 0x02, 0, 9];
-    assert!(matches!(
+    assert_eq!(
         decompress_into_with_scratch(&zstd_chunk(&dict_frame, 64, 1, 0), &mut out, &mut scratch),
         Err(Error::Codec {
             compressor: Compressor::Zstd,
-            block: 0
+            block: 0,
+            reason: "zstd frame requires an unsupported dictionary",
         })
-    ));
+    );
     assert_eq!(
         scratch.allocated_bytes(),
         0,
@@ -1172,7 +1193,7 @@ fn scratch_recovers_cleanly_after_codec_errors_and_cross_codec_reuse() {
 #[test]
 fn blosclz_small_offsets_and_edge_cases() {
     // Empty input -> 0 bytes.
-    assert_eq!(decompress_blosclz(&[], &mut []), Some(0));
+    assert_eq!(decompress_blosclz(&[], &mut []), Ok(0));
 
     // Exercise dist = 1, 2, 3, 4, 8 (both short <= 16 and long > 16 matches) and non-overlapping.
     for dist in [1usize, 2, 3, 4, 5, 8, 16, 20] {
@@ -1215,7 +1236,7 @@ fn blosclz_small_offsets_and_edge_cases() {
             let mut out = vec![0u8; expected.len()];
             assert_eq!(
                 decompress_blosclz(&src, &mut out),
-                Some(expected.len()),
+                Ok(expected.len()),
                 "dist={dist} match_len={match_len}"
             );
             assert_eq!(out, expected, "dist={dist} match_len={match_len}");
@@ -1296,4 +1317,49 @@ fn frame_prefix_ci_crash_input_respects_scratch_and_working_budget() {
             assert!(pscratch.allocated_bytes() <= budget);
         }
     }
+}
+
+#[test]
+fn standard_traits_const_limits_and_header_nblocks() {
+    use core::hash::Hash;
+
+    fn assert_hash_eq_copy<T: Copy + Eq + Hash>() {}
+    fn assert_copy<T: Copy>() {}
+
+    assert_hash_eq_copy::<Header>();
+    assert_hash_eq_copy::<DecodeLimits>();
+    assert_hash_eq_copy::<Error>();
+    assert_hash_eq_copy::<HeaderError>();
+    assert_hash_eq_copy::<Unsupported>();
+    assert_hash_eq_copy::<Compressor>();
+    assert_hash_eq_copy::<Filter>();
+    assert_hash_eq_copy::<Encoding>();
+    assert_copy::<Chunk<'_>>();
+    assert_copy::<PrefixOpen<'_>>();
+
+    // `DecodeLimits` constructors and accessors work in `const` context.
+    const LIMITS: DecodeLimits = DecodeLimits::new(64 << 20).with_max_working_bytes(128 << 20);
+    const MAX_DEC: usize = LIMITS.max_decoded_bytes();
+    const MAX_WORK: usize = LIMITS.max_working_bytes();
+    assert_eq!(MAX_DEC, 64 << 20);
+    assert_eq!(MAX_WORK, 128 << 20);
+
+    // `Header::nblocks()` is public and matches `Chunk::nblocks()`.
+    let chunk_bytes = two_block_verbatim_chunk();
+    let header = Header::parse(&chunk_bytes[..Header::LEN]).unwrap();
+    assert_eq!(header.nblocks(), 2);
+    let chunk = Chunk::open(&chunk_bytes, DecodeLimits::new(16)).unwrap();
+    let chunk_copy = chunk; // proves `Chunk: Copy`
+    assert_eq!(chunk.nblocks(), header.nblocks());
+    assert_eq!(chunk_copy.nblocks(), 2);
+
+    // `From<lz4::Error> for Error`
+    let lz4_err: Error = crate::lz4::Error::Malformed.into();
+    assert_eq!(lz4_err, Error::Lz4(crate::lz4::Error::Malformed));
+    assert!(alloc::format!("{lz4_err}").contains("malformed LZ4 block"));
+
+    // `Filter` Display
+    assert_eq!(alloc::format!("{}", Filter::None), "none");
+    assert_eq!(alloc::format!("{}", Filter::Shuffle), "shuffle");
+    assert_eq!(alloc::format!("{}", Filter::BitShuffle), "bitshuffle");
 }

@@ -9,7 +9,7 @@ use crate::Compressor;
 
 /// Errors returned while decoding a Blosc buffer or applying a shuffle filter.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Error {
     /// The 16-byte header is truncated or self-inconsistent, or the buffer is shorter than the
     /// header says.
@@ -32,6 +32,8 @@ pub enum Error {
         compressor: Compressor,
         /// Index of the block the stream belongs to.
         block: usize,
+        /// Why the sub-codec rejected the stream.
+        reason: &'static str,
     },
 
     /// Block `block` lies (partly) beyond the bytes of a prefix opened with
@@ -75,6 +77,19 @@ pub enum Error {
         /// Bytes provided.
         got: usize,
     },
+
+    /// A caller-supplied scratch buffer is shorter than required (used by
+    /// [`shuffle::unbitshuffle_into`](crate::shuffle::unbitshuffle_into)).
+    ScratchTooSmall {
+        /// Bytes required.
+        needed: usize,
+        /// Bytes provided.
+        got: usize,
+    },
+
+    /// A standalone raw LZ4 block decode via [`lz4::decompress_into`](crate::lz4::decompress_into)
+    /// failed.
+    Lz4(crate::lz4::Error),
 
     /// A caller-supplied argument is invalid (used by the [`shuffle`](crate::shuffle) helpers).
     InvalidArgument(&'static str),
@@ -149,10 +164,14 @@ impl fmt::Display for Error {
                 block: None,
                 reason,
             } => write!(f, "corrupt blosc data: {reason}"),
-            Self::Codec { compressor, block } => {
+            Self::Codec {
+                compressor,
+                block,
+                reason,
+            } => {
                 write!(
                     f,
-                    "{compressor} stream of blosc block {block} failed to decode"
+                    "{compressor} stream of blosc block {block} failed to decode: {reason}"
                 )
             }
             Self::OutOfPrefix { block, available } => write!(
@@ -175,6 +194,11 @@ impl fmt::Display for Error {
                 f,
                 "output buffer too small (need {needed} bytes, got {got})"
             ),
+            Self::ScratchTooSmall { needed, got } => write!(
+                f,
+                "scratch buffer too small (need {needed} bytes, got {got})"
+            ),
+            Self::Lz4(e) => write!(f, "raw lz4 decode failed: {e}"),
             Self::InvalidArgument(what) => write!(f, "invalid argument: {what}"),
         }
     }
@@ -232,5 +256,11 @@ impl From<HeaderError> for Error {
 impl From<Unsupported> for Error {
     fn from(e: Unsupported) -> Self {
         Self::Unsupported(e)
+    }
+}
+
+impl From<crate::lz4::Error> for Error {
+    fn from(e: crate::lz4::Error) -> Self {
+        Self::Lz4(e)
     }
 }

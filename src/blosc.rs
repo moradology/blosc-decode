@@ -44,7 +44,7 @@ fn zstd_window_cap(stream_len: usize) -> usize {
 
 /// Upper bound on the transient sub-codec workspace needed to decode one stream of at most
 /// `stream_len` bytes.
-fn codec_workspace_bytes(compressor: Compressor, _stream_len: usize) -> usize {
+const fn codec_workspace_bytes(compressor: Compressor, _stream_len: usize) -> usize {
     match compressor {
         Compressor::Zlib => ZLIB_WORKSPACE_BYTES,
         Compressor::Zstd => ZSTD_WORKSPACE_BYTES,
@@ -65,7 +65,7 @@ fn codec_workspace_bytes(compressor: Compressor, _stream_len: usize) -> usize {
 /// assert_eq!(limits.max_decoded_bytes(), 1 << 20);
 /// assert_eq!(limits.max_working_bytes(), 3 << 20);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DecodeLimits {
     max_decoded_bytes: usize,
     max_working_bytes: usize,
@@ -90,11 +90,12 @@ impl DecodeLimits {
     /// cap admits. Use [`Self::with_max_working_bytes`] for a tighter budget.
     #[inline]
     #[must_use]
-    pub fn new(max_decoded_bytes: usize) -> Self {
-        let max_working_bytes = max_decoded_bytes
+    pub const fn new(max_decoded_bytes: usize) -> Self {
+        let a = max_decoded_bytes
             .saturating_mul(2)
-            .saturating_add(codec_workspace_bytes(Compressor::Zstd, max_decoded_bytes))
-            .max(max_decoded_bytes.saturating_add(ZLIB_WORKSPACE_BYTES));
+            .saturating_add(codec_workspace_bytes(Compressor::Zstd, max_decoded_bytes));
+        let b = max_decoded_bytes.saturating_add(ZLIB_WORKSPACE_BYTES);
+        let max_working_bytes = if a > b { a } else { b };
         Self {
             max_decoded_bytes,
             max_working_bytes,
@@ -104,20 +105,20 @@ impl DecodeLimits {
     /// Replace the working-memory cap.
     #[inline]
     #[must_use]
-    pub fn with_max_working_bytes(mut self, max_working_bytes: usize) -> Self {
+    pub const fn with_max_working_bytes(mut self, max_working_bytes: usize) -> Self {
         self.max_working_bytes = max_working_bytes;
         self
     }
 
     /// Cap on the header-declared decoded size.
     #[inline]
-    pub fn max_decoded_bytes(&self) -> usize {
+    pub const fn max_decoded_bytes(&self) -> usize {
         self.max_decoded_bytes
     }
 
     /// Cap on the estimated total working memory.
     #[inline]
-    pub fn max_working_bytes(&self) -> usize {
+    pub const fn max_working_bytes(&self) -> usize {
         self.max_working_bytes
     }
 }
@@ -202,7 +203,7 @@ impl Compressor {
 
     /// The codec name as c-blosc and numcodecs spell it (`"blosclz"`, `"lz4"`, ...).
     #[inline]
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::BloscLz => "blosclz",
             Self::Lz4 => "lz4",
@@ -244,6 +245,16 @@ impl Filter {
     }
 }
 
+impl fmt::Display for Filter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::None => "none",
+            Self::Shuffle => "shuffle",
+            Self::BitShuffle => "bitshuffle",
+        })
+    }
+}
+
 /// How the payload of a Blosc buffer is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
@@ -265,7 +276,7 @@ pub enum Encoding {
 /// [`Header::parse`] accepts only headers this build can decode, so every `Header` satisfies
 /// `typesize() >= 1`, `cbytes() >= Header::LEN`, `blocksize() >= 1` unless the buffer is empty,
 /// and (for compressed buffers) a block-offset table that fits in `cbytes()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Header {
     typesize: u8,
     nbytes: usize,
@@ -368,38 +379,39 @@ impl Header {
 
     /// Element size in bytes (always `>= 1`).
     #[inline]
-    pub fn typesize(&self) -> usize {
-        usize::from(self.typesize)
+    pub const fn typesize(&self) -> usize {
+        self.typesize as usize
     }
 
     /// Total decoded size in bytes.
     #[inline]
-    pub fn nbytes(&self) -> usize {
+    pub const fn nbytes(&self) -> usize {
         self.nbytes
     }
 
     /// Nominal decoded size of each block (the last block may be shorter, and a crafted header
     /// may declare more than [`Self::nbytes`]; size buffers with [`Chunk::max_block_len`]).
     #[inline]
-    pub fn blocksize(&self) -> usize {
+    pub const fn blocksize(&self) -> usize {
         self.blocksize
     }
 
     /// Total compressed size of the chunk in bytes, including the header. Always the value
     /// stored in the header, even for a chunk opened from a shorter prefix.
     #[inline]
-    pub fn cbytes(&self) -> usize {
+    pub const fn cbytes(&self) -> usize {
         self.cbytes
     }
 
     /// How the payload is stored.
     #[inline]
-    pub fn encoding(&self) -> Encoding {
+    pub const fn encoding(&self) -> Encoding {
         self.encoding
     }
 
     /// Number of blocks: 0 for an empty buffer, else `ceil(nbytes / blocksize)`.
-    fn nblocks(&self) -> usize {
+    #[inline]
+    pub const fn nblocks(&self) -> usize {
         if self.nbytes == 0 {
             0
         } else {
@@ -512,7 +524,7 @@ impl Scratch {
 }
 
 /// Result of [`Chunk::open_prefix`].
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum PrefixOpen<'a> {
     /// The prefix holds the header and block-offset table; blocks can be decoded from it as far
     /// as [`Chunk::block_available`] says.
@@ -547,7 +559,7 @@ pub enum PrefixOpen<'a> {
 /// assert_eq!(&out[..n], b"ef");
 /// # Ok::<(), blosc_decode::Error>(())
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct Chunk<'a> {
     /// The readable bytes of the chunk: `src[..cbytes]` for a full open, possibly fewer for a
     /// prefix open. Always holds the header, and the block-offset table if compressed.
@@ -962,7 +974,7 @@ impl<'a> Chunk<'a> {
                         }
                         let start = k * stream_uncomp;
                         let stream_dst = &mut scratch.block_scratch[start..start + stream_uncomp];
-                        if !decompress_blosc_stream(
+                        if let Err(reason) = decompress_blosc_stream(
                             compressor,
                             comp_slice,
                             stream_dst,
@@ -971,6 +983,7 @@ impl<'a> Chunk<'a> {
                             return Err(Error::Codec {
                                 compressor,
                                 block: j,
+                                reason,
                             });
                         }
                         *slot = PlaneSrc::Scratch;
@@ -1063,7 +1076,7 @@ impl<'a> Chunk<'a> {
                 // Stored verbatim because compression did not shrink it.
                 StreamSlice::Verbatim(comp_slice) => stream_dst.copy_from_slice(comp_slice),
                 StreamSlice::Compressed(comp_slice) => {
-                    if !decompress_blosc_stream(
+                    if let Err(reason) = decompress_blosc_stream(
                         compressor,
                         comp_slice,
                         stream_dst,
@@ -1072,6 +1085,7 @@ impl<'a> Chunk<'a> {
                         return Err(Error::Codec {
                             compressor,
                             block: j,
+                            reason,
                         });
                     }
                 }
@@ -1399,60 +1413,83 @@ fn blosc_block_is_bitshuffled(bsize: usize, typesize: usize) -> bool {
     bsize >= typesize && (bsize / typesize).is_multiple_of(8)
 }
 
-/// Decompress one sub-codec stream into exactly `dst`; `false` if it is malformed or does not
-/// decode to exactly `dst.len()` bytes.
+/// Decompress one sub-codec stream into exactly `dst`; returns a diagnostic reason if the
+/// stream is malformed, violates a sub-codec check, or does not decode to `dst.len()` bytes.
 fn decompress_blosc_stream(
     compressor: Compressor,
     src: &[u8],
     dst: &mut [u8],
     #[allow(unused_variables)] codecs: &mut CodecScratch,
-) -> bool {
+) -> Result<(), &'static str> {
     let written = match compressor {
-        Compressor::BloscLz => decompress_blosclz(src, dst),
-        Compressor::Lz4 => crate::lz4::decompress_into(src, dst).ok(),
+        Compressor::BloscLz => decompress_blosclz(src, dst)?,
+        Compressor::Lz4 => crate::lz4::decompress_into(src, dst).map_err(|e| match e {
+            crate::lz4::Error::OutputTooSmall => "lz4 output exceeds expected block/stream size",
+            crate::lz4::Error::Malformed => "malformed lz4 block",
+        })?,
         #[cfg(feature = "zlib")]
-        Compressor::Zlib => inflate_zlib_into(src, dst, codecs),
+        Compressor::Zlib => inflate_zlib_into(src, dst, codecs)?,
         #[cfg(feature = "zstd")]
-        Compressor::Zstd => zstd_into(src, dst, codecs).ok(),
+        Compressor::Zstd => zstd_into(src, dst, codecs)?,
         // `Header::parse` rejects sub-codecs whose feature is disabled.
         #[cfg(not(feature = "zlib"))]
-        Compressor::Zlib => None,
+        Compressor::Zlib => return Err("zlib feature disabled"),
         #[cfg(not(feature = "zstd"))]
-        Compressor::Zstd => None,
+        Compressor::Zstd => return Err("zstd feature disabled"),
     };
-    written == Some(dst.len())
+    if written != dst.len() {
+        return Err("decoded length mismatch");
+    }
+    Ok(())
 }
 
 #[cfg(feature = "zlib")]
 /// Decode a zlib stream into exactly `dst`, requiring the stream to end at `dst.len()` bytes.
-fn inflate_zlib_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Option<usize> {
-    crate::zlib::decompress_into(src, dst, codecs.zlib_scratch()).ok()
+fn inflate_zlib_into(
+    src: &[u8],
+    dst: &mut [u8],
+    codecs: &mut CodecScratch,
+) -> Result<usize, &'static str> {
+    crate::zlib::decompress_into(src, dst, codecs.zlib_scratch()).map_err(|e| match e {
+        crate::zlib::Error::OutputTooSmall => "zlib output exceeds expected block/stream size",
+        crate::zlib::Error::Malformed => "malformed zlib stream",
+        crate::zlib::Error::BadChecksum => "zlib Adler-32 checksum mismatch",
+    })
 }
 
 #[cfg(feature = "zstd")]
 /// Decode a single zstd frame into exactly `dst`; extra output beyond `dst.len()` is an error.
 fn zstd_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Result<usize, &'static str> {
+    let map_zstd_err = |e: crate::zstd::Error| match e {
+        crate::zstd::Error::OutputTooSmall => "zstd output exceeds expected block/stream size",
+        crate::zstd::Error::Malformed => "malformed zstd frame",
+        crate::zstd::Error::BadChecksum => "zstd content checksum mismatch",
+        crate::zstd::Error::UnsupportedDictionary => "zstd frame requires an unsupported dictionary",
+        crate::zstd::Error::WindowTooLarge => "zstd frame window exceeds stream cap",
+    };
     let hdr = crate::zstd::validate_frame_header(src, Some(dst.len()), zstd_window_cap(dst.len()))
-        .map_err(|_| "invalid zstd frame header")?;
-    crate::zstd::decompress_parsed_into(src, dst, hdr, codecs.zstd_scratch())
-        .map_err(|_| "corrupt zstd frame")
+        .map_err(map_zstd_err)?;
+    crate::zstd::decompress_parsed_into(src, dst, hdr, codecs.zstd_scratch()).map_err(map_zstd_err)
 }
 
 /// Pure-Rust bounds-checked BloscLZ decoder (Blosc1 format).
-/// Returns the number of bytes written, or `None` if the stream is malformed.
-fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+/// Returns the number of bytes written, or a static reason string if the stream is malformed.
+fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Result<usize, &'static str> {
     const FAST_SRC_SLACK: usize = 36;
     const FAST_DST_SLACK: usize = 64;
 
     if src.is_empty() {
-        return Some(0);
+        return Ok(0);
     }
 
     // The top 3 bits of the very first byte in a BloscLZ/FastLZ stream carry the format
     // level; masking with 31 yields the initial literal run count (1..=32 bytes).
     let first_lit = (src[0] & 31) as usize + 1;
-    if 1 + first_lit > src.len() || first_lit > dst.len() {
-        return None;
+    if 1 + first_lit > src.len() {
+        return Err("truncated blosclz literal run");
+    }
+    if first_lit > dst.len() {
+        return Err("blosclz output exceeds expected block/stream size");
     }
     dst[..first_lit].copy_from_slice(&src[1..1 + first_lit]);
     let mut ip = 1 + first_lit;
@@ -1494,7 +1531,7 @@ fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
                 }
                 let dist = ofs + 1;
                 if dist > op {
-                    return None;
+                    return Err("invalid blosclz match offset");
                 }
                 if dist >= 8 {
                     let m = op - dist;
@@ -1508,7 +1545,7 @@ fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
                 // Long match: >= 9 bytes.
                 loop {
                     if ip >= src.len() {
-                        return None;
+                        return Err("truncated blosclz match length");
                     }
                     let code = src[ip] as usize;
                     ip += 1;
@@ -1538,20 +1575,23 @@ fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
                 }
                 let match_len = match_len.saturating_add(2);
                 if ip >= src.len() {
-                    return None;
+                    return Err("truncated blosclz match offset");
                 }
                 ofs += src[ip] as usize;
                 ip += 1;
                 if ofs == 0x1FFF {
                     if ip + 2 > src.len() {
-                        return None;
+                        return Err("truncated blosclz extended match offset");
                     }
                     ofs += ((src[ip] as usize) << 8) | (src[ip + 1] as usize);
                     ip += 2;
                 }
                 let dist = ofs + 1;
-                if dist > op || match_len > dst.len() - op {
-                    return None;
+                if dist > op {
+                    return Err("invalid blosclz match offset");
+                }
+                if match_len > dst.len() - op {
+                    return Err("blosclz output exceeds expected block/stream size");
                 }
                 if op + match_len <= fast_oend {
                     crate::lz4::copy_match_fastloop(dst, op, dist, match_len);
@@ -1569,8 +1609,11 @@ fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
         ip += 1;
         if ctrl < 32 {
             let lit_len = ctrl + 1;
-            if ip + lit_len > src.len() || lit_len > dst.len() - op {
-                return None;
+            if ip + lit_len > src.len() {
+                return Err("truncated blosclz literal run");
+            }
+            if lit_len > dst.len() - op {
+                return Err("blosclz output exceeds expected block/stream size");
             }
             dst[op..op + lit_len].copy_from_slice(&src[ip..ip + lit_len]);
             ip += lit_len;
@@ -1581,7 +1624,7 @@ fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
             if match_len == 7 {
                 loop {
                     if ip >= src.len() {
-                        return None;
+                        return Err("truncated blosclz match length");
                     }
                     let code = src[ip] as usize;
                     ip += 1;
@@ -1593,26 +1636,29 @@ fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Option<usize> {
             }
             let match_len = match_len.saturating_add(2);
             if ip >= src.len() {
-                return None;
+                return Err("truncated blosclz match offset");
             }
             ofs += src[ip] as usize;
             ip += 1;
             if ofs == 0x1FFF {
                 if ip + 2 > src.len() {
-                    return None;
+                    return Err("truncated blosclz extended match offset");
                 }
                 ofs += ((src[ip] as usize) << 8) | (src[ip + 1] as usize);
                 ip += 2;
             }
             let dist = ofs + 1;
-            if dist > op || match_len > dst.len() - op {
-                return None;
+            if dist > op {
+                return Err("invalid blosclz match offset");
+            }
+            if match_len > dst.len() - op {
+                return Err("blosclz output exceeds expected block/stream size");
             }
             crate::lz4::copy_match_general(dst, op, dist, match_len);
             op += match_len;
         }
     }
-    Some(op)
+    Ok(op)
 }
 
 #[cfg(test)]
