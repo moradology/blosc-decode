@@ -61,7 +61,7 @@
 
 use alloc::vec::Vec;
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
 mod simd;
 
 #[cfg(test)]
@@ -75,10 +75,25 @@ pub(crate) const MAX_BLOCK_SIZE: usize = 128 * 1024;
 
 /// Readable padding after the literals of a block, so the sequence fastloop can copy
 /// literals in 16-byte chunks without per-sequence end-of-literals checks.
-const LITERALS_SLACK: usize = 64;
+/// Precomputed `(high_bit << 12) | ((next_state << (9 - high_bit)) - 512)` for
+/// `next_state` in `1..=1023` (1024-entry table; the counter reaches up to `1023`),
+/// eliminating `bsr` and variable `shl %cl` per state.
+pub(crate) const FSE_NEXT_LUT: [u16; 1024] = {
+    let mut t = [0u16; 1024];
+    let mut i = 1usize;
+    while i < 1024 {
+        let hb = i.ilog2() as usize;
+        let base9 = (i << (9 - hb)) - 512;
+        t[i] = (base9 as u16) | ((hb as u16) << 12);
+        i += 1;
+    }
+    t
+};
+
+pub(crate) const LITERALS_SLACK: usize = 64;
 
 /// Maximum Huffman table accuracy log (RFC 8878 Section 4.2.1.3).
-const HUF_MAX_LOG: usize = 11;
+pub(crate) const HUF_MAX_LOG: usize = 11;
 const HUF_TABLE_SIZE: usize = 1 << HUF_MAX_LOG; // 2048
 
 /// Maximum FSE accuracy logs (RFC 8878 Section 3.1.1.3.2.2 & 4.2.1.2).
@@ -1160,7 +1175,7 @@ fn decode_literals<'a>(
                 return Err(Error::Malformed);
             }
 
-            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
             if !single_stream && regen_size >= 4096 {
                 ensure_huf_table2(scratch);
             }
@@ -1518,7 +1533,10 @@ fn huf_decode_tail(
 /// Lazily evaluate and populate `scratch.huf_table2` (11-bit double-symbol Huffman table)
 /// using canonical `split` binary search: entries below `split` have `nb1 > 11 - min_bits`
 /// and can never fit a second symbol, so only `table[split..]` needs a second lookup.
-#[cfg(any(all(feature = "simd", target_arch = "x86_64"), test))]
+#[cfg(any(
+    all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"),
+    test
+))]
 fn ensure_huf_table2(scratch: &mut ZstdScratch) {
     if scratch.huf_table2_ready {
         return;
@@ -1580,7 +1598,7 @@ fn ensure_huf_table2(scratch: &mut ZstdScratch) {
 /// Decode a 4-stream Huffman literals block into `dst`, interleaving all 4 independent
 /// `u64` bit-containers in one hot loop so the CPU overlaps all 4 table-lookup chains.
 #[cfg_attr(
-    not(all(feature = "simd", target_arch = "x86_64")),
+    not(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64")),
     allow(unused_variables)
 )]
 fn huf_decode_4streams(
@@ -1623,7 +1641,7 @@ fn huf_decode_4streams(
     let mut op = 0usize;
     let fast_limit = total - 3 * part;
 
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
     if fast_limit >= 5 && simd::has_avx2_bmi2() {
         let [op0, op1, op2, op3] = if let Some(x2) = table2.filter(|_| fast_limit >= 11) {
             // SAFETY: `simd::has_avx2_bmi2()` verified AVX2, BMI1, and BMI2 support,
@@ -2116,20 +2134,6 @@ fn build_fse_table(
         }
     }
 
-    // Precomputed `(high_bit << 12) | ((next_state << (9 - high_bit)) - 512)` for
-    // `next_state` in `1..=1023` (1024-entry table; the counter reaches up to `1023`),
-    // eliminating `bsr` and variable `shl %cl` per state.
-    const FSE_NEXT_LUT: [u16; 1024] = {
-        let mut t = [0u16; 1024];
-        let mut i = 1usize;
-        while i < 1024 {
-            let hb = i.ilog2() as usize;
-            let base9 = (i << (9 - hb)) - 512;
-            t[i] = (base9 as u16) | ((hb as u16) << 12);
-            i += 1;
-        }
-        t
-    };
     let shift = 9 - table_log;
     for (state, &sym) in symbols[..table_size].iter().enumerate() {
         let next = &mut sym_next[usize::from(sym) & 63];
@@ -2276,7 +2280,12 @@ fn top_bits(x: u64, n: u32) -> usize {
 /// without waiting for the extra bits. An invalid repeat (`rep[0] - 1 == 0`) yields offset
 /// 0, which the executors reject.
 #[inline(always)]
-fn resolve_offset(of_code: u8, offset_value: u32, lit_len: usize, rep: &mut [usize; 3]) -> usize {
+pub(crate) fn resolve_offset(
+    of_code: u8,
+    offset_value: u32,
+    lit_len: usize,
+    rep: &mut [usize; 3],
+) -> usize {
     debug_assert_eq!(of_code > 1, offset_value > 3);
     let [r0, r1, r2] = *rep;
     let idx = (offset_value as usize).wrapping_sub(usize::from(lit_len != 0));
@@ -2434,7 +2443,7 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
     let mut seqs_left = num_seq;
     let fast_limit = limits.block_limit.saturating_sub(FASTLOOP_OUT_SLACK);
 
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
     if seqs_left > 1 && br.ptr >= 8 && out_pos <= fast_limit && simd::has_avx2_bmi2() {
         let mut st = simd::SeqFastState {
             seq_idx: 0,

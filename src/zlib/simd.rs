@@ -1,6 +1,6 @@
 //! Opt-in runtime-dispatched AVX2 Adler-32 and AVX2+BMI2 DEFLATE fastloop (`feature = "simd"`).
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 use core::arch::x86_64::*;
 
 const MOD_ADLER: u32 = 65521;
@@ -191,9 +191,9 @@ unsafe fn refill_ptr(in_ptr: &mut *const u8, bitbuf: &mut u64, bits: &mut u32) {
 
 /// 16-byte-aligned `vpshufb` shuffle masks to tile a `d`-byte pattern (`1 <= d < 16`) across 16 bytes.
 #[repr(C, align(16))]
-struct AlignedShuf([[u8; 16]; 16]);
+pub(crate) struct AlignedShuf(pub(crate) [[u8; 16]; 16]);
 
-const SMALL_DIST_SHUF: AlignedShuf = AlignedShuf([
+pub(crate) const SMALL_DIST_SHUF: AlignedShuf = AlignedShuf([
     [0; 16],                                               // d = 0 (unused)
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],      // d = 1
     [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],      // d = 2 (step 16)
@@ -213,7 +213,8 @@ const SMALL_DIST_SHUF: AlignedShuf = AlignedShuf([
 ]);
 
 /// Largest multiple of `d` that is `<= 16` (advance step for tiled 16-byte `vpshufb` stores).
-const SMALL_DIST_STEP: [u8; 16] = [0, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11, 12, 13, 14, 15];
+pub(crate) const SMALL_DIST_STEP: [u8; 16] =
+    [0, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11, 12, 13, 14, 15];
 
 /// AVX2+BMI2 DEFLATE Huffman fastloop with optional 2-symbol double-literal packing,
 /// BMI2 `bzhi`+`shrx` bit extraction, early `offset_table` preload, and 64-byte AVX2 match copies.

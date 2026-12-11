@@ -1,5 +1,9 @@
 # `blosc-decode`
 
+[![CI](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml/badge.svg)](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml)
+[![Lean 4 Proofs](https://img.shields.io/badge/Lean%204-87%20theorems%20(0%20sorry)-blueviolet)](proofs/lean/)
+[![Kani Verified](https://img.shields.io/badge/Kani-verified-brightgreen)](src/kani_proofs.rs)
+
 **Pure-Rust decoder for Blosc 1.x containers** (`#![forbid(unsafe_code)]` by default; optional `simd` feature for runtime-dispatched AVX2) (the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs). No C toolchain required; builds for `wasm32-unknown-unknown`. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
 Not yet published to crates.io.

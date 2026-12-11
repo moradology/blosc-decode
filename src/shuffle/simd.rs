@@ -1,6 +1,6 @@
 //! Opt-in runtime-dispatched AVX2 kernels for byte-unshuffle and bit-unshuffle (`feature = "simd"`).
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 use core::arch::x86_64::*;
 
 /// AVX2 2-byte unshuffle: interleaves `p0` and `p1` into `dst[..count * 2]`.

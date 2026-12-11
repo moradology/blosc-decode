@@ -121,3 +121,23 @@ jobs:
       - name: zlib_structured (60 s)
         working-directory: fuzz
         run: cargo fuzz run zlib_structured -- -max_total_time=60 -rss_limit_mb=2048
+
+  lean4:
+    runs-on: thales
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Lean 4 proofs and audit axioms
+        run: |
+          export PATH="$HOME/.elan/bin:$PATH"
+          cd proofs/lean
+          lake build
+          lake env lean check_axioms.lean
+
+  kani:
+    runs-on: thales
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Kani formal verification harnesses
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo kani --all-features --output-format terse -j

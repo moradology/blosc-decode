@@ -22,8 +22,8 @@
 //! # Ok::<(), blosc_decode::zlib::Error>(())
 //! ```
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
-mod simd;
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
+pub(crate) mod simd;
 
 #[cfg(test)]
 mod tests;
@@ -94,7 +94,7 @@ pub(super) const HUFFDEC_SUBTABLE_POINTER: u32 = 0x2000_0000;
 //             (dist_base in 1..=24577 < 32768, extra in 0..=13, cw_len in 1..=9, total in 1..=22)
 // - Invalid:  0                                                 (dist_base == 0 -> rejected)
 // - Subtable: OFFSET_SUBTABLE_POINTER | (sub_start << 16) | (sub_bits << 8) | OFFSET_TABLEBITS
-const OFFSET_SUBTABLE_POINTER: u32 = 0x8000_0000;
+pub(crate) const OFFSET_SUBTABLE_POINTER: u32 = 0x8000_0000;
 
 /// Bitmasks `(1 << n) - 1` for `n = 0..=15` (avoids variable `shl` in offset extra-bit extraction).
 const EXTRA_MASK: [usize; 16] = [
@@ -197,7 +197,7 @@ impl ZlibScratch {
 #[inline]
 #[must_use]
 pub fn adler32(data: &[u8]) -> u32 {
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
     if data.len() >= 64 && crate::has_avx2() {
         // SAFETY: `crate::has_avx2()` verified AVX2 support.
         return unsafe { simd::adler32_avx2(data) };
@@ -332,7 +332,7 @@ fn build_precode_table(
 
 /// Encode a single literal/length/EOB symbol into its packed `u32` entry.
 #[inline(always)]
-fn make_litlen_entry(sym: u16, cw_len: u32) -> u32 {
+pub(crate) fn make_litlen_entry(sym: u16, cw_len: u32) -> u32 {
     if sym < 256 {
         HUFFDEC_LITERAL | (1u32 << 24) | ((sym as u32) << 8) | cw_len
     } else if sym == 256 {
@@ -349,7 +349,7 @@ fn make_litlen_entry(sym: u16, cw_len: u32) -> u32 {
 
 /// Encode a single distance symbol into its packed `u32` entry.
 #[inline(always)]
-fn make_offset_entry(sym: u16, cw_len: u32) -> u32 {
+pub(crate) fn make_offset_entry(sym: u16, cw_len: u32) -> u32 {
     if sym < 30 {
         let idx = sym as usize;
         let extra = DIST_EXTRA[idx] as u32;
@@ -1335,11 +1335,11 @@ fn decode_huffman_block(
 
     let mut hit_eob = false;
 
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
     let mut ran_simd = false;
-    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64")))]
     let ran_simd = false;
-    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
     if src.len() > 32 && dst.len() > FASTLOOP_OUT_MARGIN && simd::has_avx2_bmi2() {
         hit_eob = if has_double {
             // SAFETY: `simd::has_avx2_bmi2()` verified AVX2 and BMI2 support on this CPU,

@@ -32,6 +32,7 @@ include = [
     "/src/zstd.rs",
     "/src/zstd/simd.rs",
     "/src/zstd/tests.rs",
+    "/src/kani_proofs.rs",
     "/tests/fixtures/",
 ]
 
@@ -67,7 +68,7 @@ unreachable_pub = "warn"
 missing_docs = "warn"
 missing_debug_implementations = "warn"
 unsafe_op_in_unsafe_fn = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(kani)"] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"

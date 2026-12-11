@@ -1,7 +1,7 @@
 //! Opt-in runtime-dispatched AVX2+BMI1+BMI2 4-stream Huffman (4X1) and fused FSE
 //! sequence fastloops for Zstandard (`feature = "simd"`).
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 use core::arch::x86_64::*;
 
 use super::{

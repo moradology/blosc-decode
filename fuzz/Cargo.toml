@@ -18,6 +18,9 @@ zstd-sys = { version = "2", default-features = false, features = ["std"] }
 # Reference decoder for `zlib_diff`: `zlib-rs` via `flate2`.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
+[target.'cfg(all(target_arch = "x86_64", target_pointer_width = "64"))'.dependencies]
+blosc-decode = { path = "..", features = ["simd"] }
+
 # Keep the fuzz crate out of any parent workspace.
 [workspace]
 members = ["."]

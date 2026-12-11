@@ -59,6 +59,8 @@ extern crate alloc;
 
 mod blosc;
 mod error;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod lz4;
 pub mod shuffle;
 #[cfg(feature = "zlib")]
@@ -76,18 +78,22 @@ pub use error::{Error, HeaderError, Unsupported};
 ///
 /// When `std` is disabled (`no_std`), runtime CPU feature detection is unavailable, so AVX2 is
 /// only reported when enabled at compile time (e.g. `-C target-feature=+avx2`).
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
 #[inline]
 pub(crate) fn has_avx2() -> bool {
-    #[cfg(target_feature = "avx2")]
+    #[cfg(kani)]
+    {
+        return false;
+    }
+    #[cfg(all(not(kani), target_feature = "avx2"))]
     {
         true
     }
-    #[cfg(all(not(target_feature = "avx2"), feature = "std"))]
+    #[cfg(all(not(kani), not(target_feature = "avx2"), feature = "std"))]
     {
         std::is_x86_feature_detected!("avx2")
     }
-    #[cfg(all(not(target_feature = "avx2"), not(feature = "std")))]
+    #[cfg(all(not(kani), not(target_feature = "avx2"), not(feature = "std")))]
     {
         false
     }
