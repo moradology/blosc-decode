@@ -1189,7 +1189,8 @@ fn decode_literals<'a>(
                 feature = "simd",
                 any(
                     all(target_arch = "x86_64", target_pointer_width = "64"),
-                    all(not(kani), target_arch = "aarch64", target_pointer_width = "64")
+                    all(not(kani), target_arch = "aarch64", target_pointer_width = "64"),
+                    all(not(kani), target_arch = "wasm32", target_feature = "simd128")
                 )
             ))]
             if !single_stream && regen_size >= 4096 {
@@ -1557,6 +1558,12 @@ fn huf_decode_tail(
         target_arch = "aarch64",
         target_pointer_width = "64"
     ),
+    all(
+        feature = "simd",
+        not(kani),
+        target_arch = "wasm32",
+        target_feature = "simd128"
+    ),
     test
 ))]
 fn ensure_huf_table2(scratch: &mut ZstdScratch) {
@@ -1624,7 +1631,8 @@ fn ensure_huf_table2(scratch: &mut ZstdScratch) {
         feature = "simd",
         any(
             all(target_arch = "x86_64", target_pointer_width = "64"),
-            all(not(kani), target_arch = "aarch64", target_pointer_width = "64")
+            all(not(kani), target_arch = "aarch64", target_pointer_width = "64"),
+            all(not(kani), target_arch = "wasm32", target_feature = "simd128")
         )
     )),
     allow(unused_variables)

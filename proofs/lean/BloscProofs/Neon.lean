@@ -9,8 +9,8 @@ and `src/zstd/simd_neon.rs`:
 1. 16-element NEON byte-unshuffle tile decomposition, plane bounds, scalar-tail bounds,
    and exact 0-byte slack for `elem_size ∈ {2, 4, 8, 16}`, plus 16-group NEON bitshuffle
    tile bounds and remainder bound `8 * (G % 16) ≤ 120 < 128`.
-2. NEON Adler-32 chunk non-overflow bounds (`MAX_BLOCKS_PER_CHUNK = 344`, 5504 ≤ 5552 bytes):
-   paired `uint16x8_t` weighted product (`≤ 12240 ≤ 65535`), `uint32x4_t` lane and horizontal
+2. NEON Adler-32 chunk non-overflow bounds (at most 172 rows, 5504 ≤ 5552 bytes):
+   `uint16x8_t` column sums (`≤ 43860 ≤ 65535`), `uint32x4_t` lane and horizontal
    `vaddvq_u32` sums (`< 2^32`), and chunk `new_s2 < 2^32`.
 3. NEON `zlib` 16B/32B wild-copy bounds (`copy_match_neon`) across all distance classes
    (`dist ≥ 16`, `dist = 1`, `2 ≤ dist < 16` with `SMALL_DIST_STEP`) inside
@@ -134,41 +134,42 @@ theorem neon_bitshuffle_tiled_bounds
 
 /-! ## 2. NEON Adler-32 Chunk Non-Overflow Bounds -/
 
-/-- NEON Adler-32 chunking constants and non-overflow invariants (`adler32_neon`):
-    - `MAX_BLOCKS_PER_CHUNK = 344` gives `chunk_bytes = 5504 ≤ 5552` (RFC 1950 `NMAX`).
-    - Paired `vmull_u8` + 3×`vmlal_u8` in `uint16x8_t` has max lane `2 * (255*16 + 255*8) = 12240 ≤ 65535`.
-    - All 4-lane horizontal sums `vaddvq_u32(v_s1)`, `vaddvq_u32(v_s1_acc)`, and
-      `vaddvq_u32(v_s2)` stay strictly below `2^32` (no 32-bit wrap).
-    - Full chunk `new_s2` fits strictly below `2^32` (and is reduced in `u64`). -/
+/-- Each pair of 16-byte blocks forms one row. Padding the first partial row with
+    leading zeros bounds each column by 172 * 255. Each full row adds the preceding
+    byte sum to the prefix accumulator. The final column weights sum to 32 * 33 / 2.
+    The column sums fit in u16, and all horizontal sums and the combined Adler
+    update fit in u32 before the modular reduction. -/
 theorem neon_adler32_chunk_bounds
     (s1 s2 blocks : Nat)
     (hs1 : s1 < 65521) (hs2 : s2 < 65521)
     (hblocks : blocks ≤ 344) :
     let chunk_bytes := 16 * blocks
-    let max_u16_pair := 2 * (255 * 16 + 255 * 8)
-    let max_s1_total := 4 * (1020 * blocks)
-    let max_s1_acc_total := 4 * (1020 * (blocks * (blocks - 1) / 2))
-    let max_s2_w_total := 4 * (2 * max_u16_pair * ((blocks + 1) / 2))
+    let rows := (blocks + 1) / 2
+    let max_column := 255 * rows
+    let max_s1_total := 255 * chunk_bytes
+    let max_s1_acc_total := (32 * 255) * (rows * (rows - 1) / 2)
+    let max_s2_w_total := (32 * 33 / 2) * max_column
     chunk_bytes ≤ 5552 ∧
-    max_u16_pair ≤ 65535 ∧
+    max_column ≤ 65535 ∧
     max_s1_total < 2 ^ 32 ∧
     max_s1_acc_total < 2 ^ 32 ∧
     max_s2_w_total < 2 ^ 32 ∧
-    s2 + s1 * chunk_bytes + 16 * max_s1_acc_total + max_s2_w_total < 2 ^ 32 := by
-  intro chunk_bytes max_u16_pair max_s1_total max_s1_acc_total max_s2_w_total
-  have htri : blocks * (blocks - 1) / 2 ≤ 344 * 343 / 2 := by
-    have h1 : blocks * (blocks - 1) ≤ 344 * 343 :=
-      Nat.mul_le_mul hblocks (by omega)
+    s2 + s1 * chunk_bytes + 32 * max_s1_acc_total + max_s2_w_total < 2 ^ 32 := by
+  intro chunk_bytes rows max_column max_s1_total max_s1_acc_total max_s2_w_total
+  have hrows : rows ≤ 172 := by omega
+  have htri : rows * (rows - 1) / 2 ≤ 172 * 171 / 2 := by
+    have h1 : rows * (rows - 1) ≤ 172 * 171 :=
+      Nat.mul_le_mul hrows (by omega)
     exact Nat.div_le_div_right h1
   have hs1c : s1 * chunk_bytes ≤ 65520 * 5504 := by
     have hcb : chunk_bytes ≤ 5504 := by omega
     exact Nat.mul_le_mul (by omega) hcb
   have h1 : chunk_bytes ≤ 5552 := by omega
-  have h2 : max_u16_pair ≤ 65535 := by omega
+  have h2 : max_column ≤ 65535 := by omega
   have h3 : max_s1_total < 2 ^ 32 := by omega
   have h4 : max_s1_acc_total < 2 ^ 32 := by omega
   have h5 : max_s2_w_total < 2 ^ 32 := by omega
-  have h6 : s2 + s1 * chunk_bytes + 16 * max_s1_acc_total + max_s2_w_total < 2 ^ 32 := by omega
+  have h6 : s2 + s1 * chunk_bytes + 32 * max_s1_acc_total + max_s2_w_total < 2 ^ 32 := by omega
   exact ⟨h1, h2, h3, h4, h5, h6⟩
 
 /-! ## 3. NEON `zlib` 16B/32B Wild-Copy Bounds (`copy_match_neon`) -/

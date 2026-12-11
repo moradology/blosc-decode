@@ -889,15 +889,36 @@ fn failed_later_stream_leaves_out_block_untouched() {
             reason: "decoded length mismatch",
         })
     );
-    // Not part of the API contract (`out` is unspecified after an error), but split blocks are
-    // staged in scratch, so nothing reaches `out`.
+    // Preflight catches the short literal-only stream before writing stream 0.
     assert!(
         out.iter().all(|&b| b == 0xAA),
         "out_block was partially written"
     );
 
-    // The working-memory estimate accounts for the staging block.
-    assert_eq!(dec.working_bytes_estimate(), bsize + bsize);
+    assert_eq!(dec.working_bytes_estimate(), bsize);
+}
+
+#[test]
+fn unfiltered_split_streams_decode_without_scratch() {
+    // One zero run, one verbatim stream, and one literal followed by a 127-byte match.
+    let mut buf = vec![2, 1, 0, 3];
+    for v in [384u32, 384, 20 + 12 + 128 + 5, 20, 0, 128] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf.extend_from_slice(&[0x11; 128]);
+    buf.extend_from_slice(&5u32.to_le_bytes());
+    buf.extend_from_slice(&[0, 0x22, 0xe0, 118, 0]);
+
+    let limits = DecodeLimits::new(384).with_max_working_bytes(384);
+    let dec = Chunk::open(&buf, limits).unwrap();
+    assert_eq!(dec.header().block_working_bytes_estimate(), 0);
+    let mut scratch = Scratch::new();
+    let mut out = [0xaa; 384];
+    assert_eq!(dec.decode_block_into(0, &mut out, &mut scratch), Ok(384));
+    assert_eq!(scratch.allocated_bytes(), 0);
+    assert_eq!(&out[..128], &[0; 128]);
+    assert_eq!(&out[128..256], &[0x11; 128]);
+    assert_eq!(&out[256..], &[0x22; 128]);
 }
 
 #[test]

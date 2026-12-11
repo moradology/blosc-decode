@@ -577,14 +577,17 @@ pub(crate) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
 
             // Preload next `entry` BEFORE refilling (when `bits >= 11`, ~99% of matches)
             // so `entry` load overlaps with `refill_ptr` AND AVX2 match copy!
-            if (bits & 63) < LITLEN_TABLEBITS as u32 {
-                // SAFETY: At most 2 refills occurred so far (`in_ptr <= in_fast_limit + 14`, >= 18 bytes remain).
-                unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
+            // SAFETY: At most two prior refills advanced by <= 14 bytes, leaving
+            // >= 18 readable bytes. Both lookup indices are masked to 11 bits.
+            unsafe {
+                if (bits & 63) < LITLEN_TABLEBITS as u32 {
+                    refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits);
+                    entry = *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK);
+                } else {
+                    entry = *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK);
+                    refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits);
+                }
             }
-            // SAFETY: Masked index `< 2048 < LITLEN_TABLE_SIZE`.
-            entry = unsafe { *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK) };
-            // SAFETY: `in_ptr <= in_fast_limit + 21`, >= 11 bytes remain.
-            unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
 
             // SAFETY: `1 <= dist <= written` and `out_ptr + 346 <= dst.len()`, `length <= 258`.
             out_ptr = unsafe { copy_match_avx2(out_ptr, dist, length) };

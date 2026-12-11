@@ -12,13 +12,9 @@ use super::{
 
 const MOD_ADLER: u32 = 65521;
 
-/// Compute RFC 1950 Adler-32 using 2x-unrolled NEON `vpaddlq_u8` + `vpadalq_u16` + `vmull_u8`/`vmlal_u8`.
-///
-/// Each 16-byte block accumulates `s1` via `vpaddlq_u8` -> `vpadalq_u16` (4 × `u32` lanes,
-/// `<= 1020` per block) and weighted `s2` via `vmull_u8`/`vmlal_u8` (paired across two 16B blocks
-/// into `uint16x8_t`, max lane `2 * 255 * 24 = 12240 <= 65535`, then `vpadalq_u16`).
-/// Chunked at `344 * 16 = 5504 <= 5552` bytes so no `u32` lane or horizontal `vaddvq_u32` sum
-/// can ever overflow.
+/// Accumulate 32 byte columns, then weight their sums once per Adler-32 chunk.
+/// At most 172 rows contribute to each column (172 * 255 = 43,860 fits in u16).
+/// The 5,504-byte chunk stays below Adler-32's 5,552-byte reduction limit.
 ///
 /// # Safety
 /// Safe to call on any `aarch64` CPU (NEON is baseline).
@@ -26,58 +22,55 @@ const MOD_ADLER: u32 = 65521;
 pub(crate) unsafe fn adler32_neon(data: &[u8]) -> u32 {
     let mut s1: u32 = 1;
     let mut s2: u32 = 0;
-
-    static W_LO: [u8; 8] = [16, 15, 14, 13, 12, 11, 10, 9];
-    static W_HI: [u8; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
-
-    // SAFETY: `W_LO` and `W_HI` are static 8-byte arrays.
-    let (w_lo, w_hi) = unsafe { (vld1_u8(W_LO.as_ptr()), vld1_u8(W_HI.as_ptr())) };
-    let zero = vdupq_n_u32(0);
-
-    // 344 blocks * 16 bytes = 5504 bytes per reduction chunk (<= NMAX 5552, divisible by 2).
-    const MAX_BLOCKS_PER_CHUNK: usize = 344;
+    const WEIGHTS: [u16; 32] = [
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10,
+        9, 8, 7, 6, 5, 4, 3, 2, 1,
+    ];
 
     let mut ptr = data.as_ptr();
     let mut rem = data.len();
 
     while rem >= 16 {
-        let blocks = (rem / 16).min(MAX_BLOCKS_PER_CHUNK);
-        let chunk_bytes = blocks * 16;
+        let chunk_bytes = (rem & !15).min(5504);
+        let mut v_s1 = vdupq_n_u32(0);
+        let mut v_s1_acc = vdupq_n_u32(0);
+        let mut c0 = vdupq_n_u16(0);
+        let mut c1 = c0;
+        let mut c2 = c0;
+        let mut c3 = c0;
 
-        let mut v_s1 = zero;
-        let mut v_s1_acc = zero;
-        let mut v_s2 = zero;
-
-        let pairs = blocks / 2;
-        let mut i = 0;
-        while i < pairs {
-            let off = i * 32;
-            // SAFETY: `off + 32 <= pairs * 32 <= blocks * 16 <= rem`.
+        // Right-align a partial first row so its bytes have weights 16..1.
+        let mut off = chunk_bytes % 32;
+        if off != 0 {
+            // SAFETY: At least 16 bytes remain.
+            let v = unsafe { vld1q_u8(ptr) };
+            c2 = vaddw_u8(c2, vget_low_u8(v));
+            c3 = vaddw_u8(c3, vget_high_u8(v));
+            v_s1 = vpadalq_u16(v_s1, vpaddlq_u8(v));
+        }
+        while off < chunk_bytes {
+            // SAFETY: The remaining chunk is a positive multiple of 32 bytes.
             let (v0, v1) = unsafe { (vld1q_u8(ptr.add(off)), vld1q_u8(ptr.add(off + 16))) };
-
-            let s1_1 = vpadalq_u16(v_s1, vpaddlq_u8(v0));
-            v_s1_acc = vaddq_u32(v_s1_acc, vaddq_u32(v_s1, s1_1));
-            v_s1 = vpadalq_u16(s1_1, vpaddlq_u8(v1));
-
-            // Pair weighted products of two 16B blocks in `u16` (max lane `2 * 255 * 24 = 12240 <= 65535`).
-            let p = vmull_u8(vget_low_u8(v0), w_lo);
-            let p = vmlal_u8(p, vget_high_u8(v0), w_hi);
-            let p = vmlal_u8(p, vget_low_u8(v1), w_lo);
-            let p = vmlal_u8(p, vget_high_u8(v1), w_hi);
-            v_s2 = vpadalq_u16(v_s2, p);
-
-            i += 1;
+            // Every preceding byte contributes once for each byte in this row.
+            v_s1_acc = vaddq_u32(v_s1_acc, v_s1);
+            v_s1 = vpadalq_u16(v_s1, vpaddlq_u8(v0));
+            v_s1 = vpadalq_u16(v_s1, vpaddlq_u8(v1));
+            c0 = vaddw_u8(c0, vget_low_u8(v0));
+            c1 = vaddw_u8(c1, vget_high_u8(v0));
+            c2 = vaddw_u8(c2, vget_low_u8(v1));
+            c3 = vaddw_u8(c3, vget_high_u8(v1));
+            off += 32;
         }
 
-        if (blocks & 1) != 0 {
-            let off = pairs * 32;
-            // SAFETY: `off + 16 == blocks * 16 <= rem`.
-            let v = unsafe { vld1q_u8(ptr.add(off)) };
-            v_s1_acc = vaddq_u32(v_s1_acc, v_s1);
-            v_s1 = vpadalq_u16(v_s1, vpaddlq_u8(v));
-            let p = vmull_u8(vget_low_u8(v), w_lo);
-            let p = vmlal_u8(p, vget_high_u8(v), w_hi);
-            v_s2 = vpadalq_u16(v_s2, p);
+        let mut v_s2 = vdupq_n_u32(0);
+        let mut w = WEIGHTS.as_ptr();
+        for cols in [c0, c1, c2, c3] {
+            // SAFETY: Each iteration consumes two groups of four of the 32 weights.
+            unsafe {
+                v_s2 = vmlal_u16(v_s2, vget_low_u16(cols), vld1_u16(w));
+                v_s2 = vmlal_u16(v_s2, vget_high_u16(cols), vld1_u16(w.add(4)));
+                w = w.add(8);
+            }
         }
 
         let chunk_s1 = vaddvq_u32(v_s1) as u64;
@@ -85,7 +78,7 @@ pub(crate) unsafe fn adler32_neon(data: &[u8]) -> u32 {
         let chunk_s2_w = vaddvq_u32(v_s2) as u64;
 
         let new_s2 =
-            (s2 as u64) + (s1 as u64) * (chunk_bytes as u64) + (chunk_s1_acc << 4) + chunk_s2_w;
+            (s2 as u64) + (s1 as u64) * (chunk_bytes as u64) + (chunk_s1_acc << 5) + chunk_s2_w;
         let new_s1 = (s1 as u64) + chunk_s1;
         s1 = (new_s1 % (MOD_ADLER as u64)) as u32;
         s2 = (new_s2 % (MOD_ADLER as u64)) as u32;
@@ -125,12 +118,6 @@ unsafe fn refill_ptr(in_ptr: &mut *const u8, bitbuf: &mut u64, bits: &mut u32) {
     // SAFETY: `((!*bits) & 63) >> 3 <= 7`, and caller keeps `in_ptr` within the input slice.
     *in_ptr = unsafe { (*in_ptr).add((((!*bits) & 63) >> 3) as usize) };
     *bits |= 56;
-}
-
-/// Keep the low `n & 63` bits of `x` (valid for all `0 <= n < 64`).
-#[inline(always)]
-fn mask_low_bits(x: u64, n: u32) -> u64 {
-    x & (1u64.wrapping_shl(n) - 1)
 }
 
 /// 16-byte-aligned NEON `tbl` shuffle masks to tile a `d`-byte pattern (`1 <= d < 16`) across 16 bytes.
@@ -405,7 +392,8 @@ pub(crate) unsafe fn decode_huffman_fastloop_neon<const HAS_DOUBLE: bool>(
                     bitbuf >>= LITLEN_TABLEBITS;
                     bits = bits.wrapping_sub(LITLEN_TABLEBITS as u32);
                     let sub_start = ((entry >> 16) & 0x1FFF) as usize;
-                    let sub_idx = mask_low_bits(bitbuf, (entry >> 8) & 0xF) as usize;
+                    let sub_idx =
+                        bitbuf as usize & super::EXTRA_MASK[((entry >> 8) & 0xF) as usize];
                     // SAFETY: `build_litlen_table` ensures `sub_start + sub_idx < LITLEN_TABLE_SIZE`.
                     entry = unsafe { *ll_ptr.add(sub_start + sub_idx) };
 
@@ -453,13 +441,13 @@ pub(crate) unsafe fn decode_huffman_fastloop_neon<const HAS_DOUBLE: bool>(
             let mut oentry = unsafe { *off_ptr.add((bitbuf as usize) & OFFSET_TABLEMASK) };
 
             let length = (((entry >> 16) & 0x1FF) as usize)
-                + (mask_low_bits(saved_len, entry).wrapping_shr(entry >> 25) as usize);
+                + ((saved_len.wrapping_shr(entry >> 25) & u64::from((entry >> 8) & 0x1f)) as usize);
 
             if (oentry as i32) < 0 {
                 bitbuf >>= OFFSET_TABLEBITS;
                 bits = bits.wrapping_sub(OFFSET_TABLEBITS as u32);
                 let sub_start = ((oentry >> 16) & 0x7FFF) as usize;
-                let sub_idx = mask_low_bits(bitbuf, (oentry >> 8) & 0xF) as usize;
+                let sub_idx = bitbuf as usize & super::EXTRA_MASK[((oentry >> 8) & 0xF) as usize];
                 // SAFETY: `build_offset_table` ensures `sub_start + sub_idx < OFFSET_TABLE_SIZE`.
                 oentry = unsafe { *off_ptr.add(sub_start + sub_idx) };
             }
@@ -468,7 +456,8 @@ pub(crate) unsafe fn decode_huffman_fastloop_neon<const HAS_DOUBLE: bool>(
             bitbuf = bitbuf.wrapping_shr(oentry);
             bits = bits.wrapping_sub(oentry);
             let dist = ((oentry >> 16) as usize)
-                + (mask_low_bits(saved_dist, oentry).wrapping_shr((oentry >> 8) & 0xF) as usize);
+                + ((saved_dist.wrapping_shr((oentry >> 8) & 0xF) as usize)
+                    & super::EXTRA_MASK[((oentry >> 12) & 0xF) as usize]);
 
             // SAFETY: `out_ptr >= out_base`.
             let written = unsafe { out_ptr.offset_from(out_base) } as usize;
@@ -476,14 +465,17 @@ pub(crate) unsafe fn decode_huffman_fastloop_neon<const HAS_DOUBLE: bool>(
                 return Err(Error::Malformed);
             }
 
-            if (bits & 63) < LITLEN_TABLEBITS as u32 {
-                // SAFETY: At most 2 refills occurred so far (`in_ptr <= in_fast_limit + 14`, >= 18 bytes remain).
-                unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
+            // SAFETY: At most two prior refills advanced by <= 14 bytes, leaving
+            // >= 18 readable bytes. Both lookup indices are masked to 11 bits.
+            unsafe {
+                if (bits & 63) < LITLEN_TABLEBITS as u32 {
+                    refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits);
+                    entry = *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK);
+                } else {
+                    entry = *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK);
+                    refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits);
+                }
             }
-            // SAFETY: Masked index `< 2048 < LITLEN_TABLE_SIZE`.
-            entry = unsafe { *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK) };
-            // SAFETY: `in_ptr <= in_fast_limit + 21`, >= 11 bytes remain.
-            unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
 
             // SAFETY: `1 <= dist <= written` and `out_ptr + 346 <= dst.len()`, `length <= 258`.
             out_ptr = unsafe { copy_match_neon(out_ptr, dist, length) };
