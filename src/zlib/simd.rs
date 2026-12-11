@@ -6,6 +6,9 @@ use core::arch::x86_64::*;
 const MOD_ADLER: u32 = 65521;
 
 /// Horizontal sum of 8 unsigned 32-bit lanes in an AVX2 vector, returned as `u64`.
+///
+/// The sums of the even-indexed lanes (`v[0] + v[2] + v[4] + v[6]`) and odd-indexed lanes
+/// (`v[1] + v[3] + v[5] + v[7]`) must each fit in `u32` (no 32-bit wrap) for an exact result.
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn hsum_epi32_u64(v: __m256i) -> u64 {
@@ -187,7 +190,7 @@ unsafe fn refill_ptr(in_ptr: &mut *const u8, bitbuf: &mut u64, bits: &mut u32) {
 }
 
 /// 16-byte-aligned `vpshufb` shuffle masks to tile a `d`-byte pattern (`1 <= d < 16`) across 16 bytes.
-#[repr(align(16))]
+#[repr(C, align(16))]
 struct AlignedShuf([[u8; 16]; 16]);
 
 const SMALL_DIST_SHUF: AlignedShuf = AlignedShuf([
@@ -223,6 +226,7 @@ const SMALL_DIST_STEP: [u8; 16] = [0, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11,
 ///
 /// # Safety
 /// - Caller must ensure AVX2 and BMI2 are supported on the current CPU.
+/// - `*in_pos_io <= src.len()` and `*out_pos_io <= dst.len()`.
 /// - `litlen_table` and `offset_table` must have been produced by `build_litlen_table` and
 ///   `build_offset_table` (so all subtable indices are strictly in-bounds).
 #[target_feature(enable = "avx2", enable = "bmi2")]
@@ -472,8 +476,8 @@ pub(super) unsafe fn decode_huffman_fastloop_avx2_bmi2<const HAS_DOUBLE: bool>(
                     _mm256_storeu_si256(out_ptr.add(32).cast::<__m256i>(), v1);
                 }
                 if length > 64 {
-                    // SAFETY: `out_ptr + 64` is within `dst`; 64-byte unrolled loop writes within
-                    // the 96-byte slack past `match_end` (`FASTLOOP_OUT_MARGIN = 258 + 96`).
+                    // SAFETY: `out_ptr + 64` is within `dst`; worst-case writes per iteration are
+                    // `6 + 64 * ceil(258 / 64) = 326 <= 355` (29 bytes remaining in `FASTLOOP_OUT_MARGIN`).
                     unsafe {
                         let mut d = out_ptr.add(64);
                         let mut s = match_ptr.add(64);

@@ -53,7 +53,7 @@ pub(super) fn has_avx2_bmi2() -> bool {
 ///
 /// For each `offset` in `2..16`, `SMALL_DIST_SHUF.0[offset][i] = i % offset`, so a single
 /// `_mm_shuffle_epi8` expands the `offset`-byte pattern to fill a 16-byte vector.
-#[repr(align(16))]
+#[repr(C, align(16))]
 struct AlignedShuf([[u8; 16]; 16]);
 
 static SMALL_DIST_SHUF: AlignedShuf = AlignedShuf([
@@ -87,8 +87,11 @@ static SMALL_DIST_STEP: [u8; 16] = [0, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11
 /// out; `c.trailing_zeros()` recovers exact consumed bits without maintaining `bb0..bb3`.
 ///
 /// # Safety
-/// Caller must ensure BMI1 and BMI2 are supported on the current CPU, `3 * part <= dst.len()`,
-/// and `b_k_ptr <= in_k.len().saturating_sub(8)` whenever `b_k_ptr >= 8`.
+/// - Caller must ensure BMI1 and BMI2 are supported on the current CPU.
+/// - For each stream `k` with `in_k.len() >= 8`, `*b_k_ptr <= in_k.len() - 8` and `*b_k_bits <= 8`.
+/// - `part == dst.len().div_ceil(4)` and `3 * part <= dst.len()` (which implies
+///   `dst.len() - 3 * part <= part`).
+/// - Every entry in `table` must encode a valid bit count in `1..=11` in its low byte.
 #[target_feature(enable = "bmi1,bmi2")]
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn huf_decode_4streams_x1_avx2(
@@ -295,7 +298,8 @@ pub(super) unsafe fn huf_decode_4streams_x1_avx2(
 /// Raw-pointer 4-stream 2-symbol-at-a-time (`4X2`) Huffman fastloop using an 11-bit
 /// double-symbol table (`[u32; 2048]`, 8 KiB) + BMI1 `tzcnt` + BMI2 `shlx`.
 ///
-/// Layout per entry: `nb_bits | (count << 8) | (sym1 << 16) | (sym2 << 24)`.
+/// Layout per entry: `nb_bits | (sym1 << 8) | (sym2 << 16) | (count << 24)`
+/// (`1 <= nb_bits <= 11`, `count in {1, 2}`).
 /// Placing `nb_bits` (`<= 11 < 64`) in bits `0..8` lets BMI2 `shlx` consume `e` directly
 /// with zero intermediate shift on the serial bit-container critical path.
 ///
@@ -305,9 +309,11 @@ pub(super) unsafe fn huf_decode_4streams_x1_avx2(
 /// Returns `[op0, op1, op2, op3]`, the number of decoded bytes written to each of the 4 streams.
 ///
 /// # Safety
-/// Caller must ensure BMI1 and BMI2 are supported on the current CPU, `3 * part <= dst.len()`,
-/// `dst.len() - 3 * part >= 11`, and `b_k_ptr <= in_k.len().saturating_sub(8)` whenever
-/// `b_k_ptr >= 8`.
+/// - Caller must ensure BMI1 and BMI2 are supported on the current CPU.
+/// - For each stream `k` with `in_k.len() >= 8`, `*b_k_ptr <= in_k.len() - 8` and `*b_k_bits <= 8`.
+/// - `part == dst.len().div_ceil(4)` and `3 * part <= dst.len()` (which implies
+///   `dst.len() - 3 * part <= part`).
+/// - Every entry in `x2_table` must have `nb_bits` in `1..=11` and `count` in `1..=2`.
 #[target_feature(enable = "bmi1,bmi2")]
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn huf_decode_4streams_x2_avx2(
@@ -450,8 +456,9 @@ pub(super) unsafe fn huf_decode_4streams_x2_avx2(
         let iters = ((rem_p >> 3) + 1).min((rem_o >> 4) + 1);
         for _ in 0..iters {
             // SAFETY: Across all `iters` steps, `o_k <= stream_k_end - 11` and `p_k >= in_k_base + 8`.
-            // 5 steps advance `o_k` by at most 10 bytes with a 2-byte write (max written byte is
-            // `o_k + 10 <= stream_k_end - 1`), so streams never overlap or exceed `dst`. Each `c_k`
+            // The first 4 steps advance `o_k` by at most 8 bytes and the 5th writes 2 bytes at
+            // `<= o_k + 8`, so the max byte touched is `o_k + 9 <= stream_k_end - 2` (1-byte margin
+            // inside the 11-byte guard), ensuring streams never overlap or exceed `dst`. Each `c_k`
             // shifts at most `7 + 5*11 = 62` bits, preserving the sentinel bit.
             unsafe {
                 step_x2!(c0, o0);
@@ -571,9 +578,15 @@ unsafe fn copy_literals_long_avx2(mut s: *const u8, mut d: *mut u8, rem: usize) 
 /// forwarding on `offset == 1` to avoid store-to-load stalls.
 ///
 /// # Safety
-/// Caller must ensure AVX2, BMI1, and BMI2 are supported on the current CPU, that
-/// `state.br_ptr <= bitstream.len().saturating_sub(8)` whenever `state.br_ptr >= 8`,
-/// and when `HAS_LIT_SLACK` is true that `lits.len() >= lits_len + 64`.
+/// - Caller must ensure AVX2, BMI1, and BMI2 are supported on the current CPU.
+/// - `ll_table`, `of_table`, and `ml_table` must be validated FSE tables whose entries preserve
+///   `state < (1 << active_log)` for each table, with initial `state.{ll,of,ml}_state` in bounds.
+/// - Whenever `bitstream.len() >= 8`, `state.br_ptr <= bitstream.len() - 8`, and `br_bits <= 64`
+///   at every raw reload.
+/// - `state.lit_pos <= lits_len <= lits.len()`, and when `HAS_LIT_SLACK` is true,
+///   `lits.len() >= lits_len + 64`.
+/// - `state.out_pos <= block_limit <= dst.len()` and
+///   `dst_fast_limit <= block_limit.saturating_sub(64)`.
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(

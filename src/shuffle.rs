@@ -456,7 +456,11 @@ pub(crate) fn unbitshuffle_tiled_planes<const N: usize>(
 ) {
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if matches!(N, 2 | 4 | 8 | 16) && crate::has_avx2() {
-        // SAFETY: `crate::has_avx2()` verified AVX2 support on this CPU.
+        assert!(byte_planes.iter().all(|p| n_groups <= p.len() / 8));
+        assert!(n_groups <= dst.len() / N / 8);
+        // SAFETY: `crate::has_avx2()` verified AVX2 support on this CPU, `N` is non-zero
+        // (`2 | 4 | 8 | 16`), and the assertions above guarantee each plane has `>= 8 * n_groups`
+        // bytes and `dst.len() >= n_groups * 8 * N` without overflow.
         unsafe { simd::unbitshuffle_tiled_planes_avx2::<N>(byte_planes, dst, n_groups) };
         return;
     }

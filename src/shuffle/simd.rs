@@ -290,7 +290,7 @@ pub(super) unsafe fn transpose_bit_tile32_avx2(
 /// AVX2 bit-plane transpose for `byte_dst.len() / 8` groups (8-byte output per group).
 ///
 /// # Safety
-/// Caller must ensure AVX2 is supported and each `planes[b].len() * 8 >= byte_dst.len()`.
+/// Caller must ensure AVX2 is supported on the current CPU.
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn transpose_bit_plane_avx2(planes: &[&[u8]; 8], byte_dst: &mut [u8]) {
     let n_groups = planes
@@ -350,7 +350,7 @@ pub(super) unsafe fn unbitshuffle_tiled_planes_avx2<const N: usize>(
             }
         }
         let out_slice = &mut dst[tile_idx * 256 * N..(tile_idx + 1) * 256 * N];
-        // SAFETY: AVX2 is enabled by the `#[target_feature(enable = "avx2")]` attribute.
+        // SAFETY: Caller guarantees AVX2 is supported on the current CPU.
         unsafe {
             match N {
                 2 => unshuffle_planes_2_avx2(&tile[0], &tile[1], out_slice),

@@ -2117,7 +2117,8 @@ fn build_fse_table(
     }
 
     // Precomputed `(high_bit << 12) | ((next_state << (9 - high_bit)) - 512)` for
-    // `next_state` in `1..=512`, eliminating `bsr` and variable `shl %cl` per state.
+    // `next_state` in `1..=1023` (1024-entry table; the counter reaches up to `1023`),
+    // eliminating `bsr` and variable `shl %cl` per state.
     const FSE_NEXT_LUT: [u16; 1024] = {
         let mut t = [0u16; 1024];
         let mut i = 1usize;
