@@ -1,17 +1,18 @@
-//! Internal x86_64 SIMD intrinsic bridge.
+//! Internal SIMD intrinsic bridges for `x86_64` (AVX2/BMI2) and `aarch64` (NEON).
 //!
-//! In normal builds (`not(kani)`), this module re-exports `core::arch::x86_64::*` with zero
-//! wrapper overhead and identical codegen.
+//! In normal builds (`not(kani)`), this module re-exports `core::arch::x86_64::*` (on `x86_64`)
+//! and `core::arch::aarch64::*` (under `neon::*` on `aarch64`) with zero wrapper overhead and
+//! identical codegen.
 //!
-//! Under Kani (`cfg(kani)`), it provides exact-width memory-access and alignment shims for the
-//! SIMD intrinsics used by `shuffle::simd`, `zlib::simd`, and `zstd::simd` so Kani/CBMC
-//! symbolically executes the real `unsafe` functions and verifies every 16-byte/32-byte load,
-//! store, alignment requirement, and BMI2 bit extraction.
+//! Under Kani (`cfg(kani)`), it provides exact-width memory-access and alignment shims for both
+//! `x86_64` and `aarch64` NEON intrinsics so Kani/CBMC symbolically executes every real `unsafe`
+//! SIMD kernel and verifies every 16-byte/32-byte load, store, alignment requirement, and bit
+//! extraction.
 
-#[cfg(not(kani))]
+#[cfg(all(not(kani), target_arch = "x86_64", target_pointer_width = "64"))]
 pub(crate) use core::arch::x86_64::*;
 
-#[cfg(kani)]
+#[cfg(all(kani, target_arch = "x86_64", target_pointer_width = "64"))]
 #[allow(
     non_camel_case_types,
     dead_code,
@@ -318,5 +319,250 @@ mod kani_shims {
     }
 }
 
-#[cfg(kani)]
+#[cfg(all(kani, target_arch = "x86_64", target_pointer_width = "64"))]
 pub(crate) use kani_shims::*;
+
+/// ARM64 (`aarch64`) NEON intrinsic bridge (native `core::arch::aarch64::*` on `aarch64`,
+/// exact-width CBMC memory & lane shims under `cfg(kani)`).
+#[cfg(any(all(target_arch = "aarch64", target_pointer_width = "64"), kani))]
+pub(crate) mod neon {
+    #[cfg(all(not(kani), target_arch = "aarch64", target_pointer_width = "64"))]
+    pub(crate) use core::arch::aarch64::*;
+
+    #[cfg(kani)]
+    #[allow(
+        non_camel_case_types,
+        dead_code,
+        clippy::too_many_arguments,
+        clippy::missing_safety_doc
+    )]
+    mod kani_neon_shims {
+        /// 16-byte-aligned 128-bit `u8x16` NEON register stand-in for Kani MIR verification.
+        #[derive(Copy, Clone)]
+        #[repr(align(16))]
+        pub(crate) struct uint8x16_t(pub(crate) [u8; 16]);
+
+        /// 8-byte-aligned 64-bit `u8x8` NEON register stand-in for Kani MIR verification.
+        #[derive(Copy, Clone)]
+        #[repr(align(8))]
+        pub(crate) struct uint8x8_t(pub(crate) [u8; 8]);
+
+        /// 16-byte-aligned 128-bit `u16x8` NEON register stand-in for Kani MIR verification.
+        #[derive(Copy, Clone)]
+        #[repr(align(16))]
+        pub(crate) struct uint16x8_t(pub(crate) [u8; 16]);
+
+        /// 16-byte-aligned 128-bit `u32x4` NEON register stand-in for Kani MIR verification.
+        #[derive(Copy, Clone)]
+        #[repr(align(16))]
+        pub(crate) struct uint32x4_t(pub(crate) [u8; 16]);
+
+        /// 16-byte-aligned 128-bit `u64x2` NEON register stand-in for Kani MIR verification.
+        #[derive(Copy, Clone)]
+        #[repr(align(16))]
+        pub(crate) struct uint64x2_t(pub(crate) [u8; 16]);
+
+        // --------------------------------------------------------------------
+        // Memory-access shims (exact 16-byte / 8-byte width checked by CBMC)
+        // --------------------------------------------------------------------
+
+        /// Unaligned 16-byte NEON load (`ld1`): CBMC checks all 16 bytes are readable in-bounds.
+        #[inline(always)]
+        pub(crate) unsafe fn vld1q_u8(ptr: *const u8) -> uint8x16_t {
+            // SAFETY: Caller guarantees `ptr` is valid for 16 readable bytes.
+            uint8x16_t(unsafe { core::ptr::read_unaligned(ptr.cast::<[u8; 16]>()) })
+        }
+
+        /// Unaligned 16-byte NEON store (`st1`): CBMC checks all 16 bytes are writable in-bounds.
+        #[inline(always)]
+        pub(crate) unsafe fn vst1q_u8(ptr: *mut u8, val: uint8x16_t) {
+            // SAFETY: Caller guarantees `ptr` is valid for 16 writable bytes.
+            unsafe { core::ptr::write_unaligned(ptr.cast::<[u8; 16]>(), val.0) };
+        }
+
+        /// Unaligned 8-byte NEON load (`ld1`): CBMC checks all 8 bytes are readable in-bounds.
+        #[inline(always)]
+        pub(crate) unsafe fn vld1_u8(ptr: *const u8) -> uint8x8_t {
+            // SAFETY: Caller guarantees `ptr` is valid for 8 readable bytes.
+            uint8x8_t(unsafe { core::ptr::read_unaligned(ptr.cast::<[u8; 8]>()) })
+        }
+
+        // --------------------------------------------------------------------
+        // Exact loop-free pattern-broadcast & table lookup shims
+        // --------------------------------------------------------------------
+
+        /// Broadcast a byte across all 16 lanes (`dup`).
+        #[inline(always)]
+        pub(crate) fn vdupq_n_u8(v: u8) -> uint8x16_t {
+            uint8x16_t([v; 16])
+        }
+
+        /// Broadcast a `u32` across all 4 lanes (`dup`).
+        #[inline(always)]
+        pub(crate) fn vdupq_n_u32(v: u32) -> uint32x4_t {
+            let b = v.to_le_bytes();
+            uint32x4_t([
+                b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3], b[0], b[1],
+                b[2], b[3],
+            ])
+        }
+
+        /// Broadcast a `u64` across both lanes (`dup`).
+        #[inline(always)]
+        pub(crate) fn vdupq_n_u64(v: u64) -> uint64x2_t {
+            let b = v.to_le_bytes();
+            uint64x2_t([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[0], b[1], b[2], b[3], b[4], b[5],
+                b[6], b[7],
+            ])
+        }
+
+        #[inline(always)]
+        fn tbl_lane(t: &[u8; 16], idx: u8) -> u8 {
+            if idx < 16 { t[idx as usize] } else { 0 }
+        }
+
+        /// Exact NEON `tbl` 16-byte table lookup (loop-free for CBMC).
+        #[inline(always)]
+        pub(crate) fn vqtbl1q_u8(t: uint8x16_t, idx: uint8x16_t) -> uint8x16_t {
+            uint8x16_t([
+                tbl_lane(&t.0, idx.0[0]),
+                tbl_lane(&t.0, idx.0[1]),
+                tbl_lane(&t.0, idx.0[2]),
+                tbl_lane(&t.0, idx.0[3]),
+                tbl_lane(&t.0, idx.0[4]),
+                tbl_lane(&t.0, idx.0[5]),
+                tbl_lane(&t.0, idx.0[6]),
+                tbl_lane(&t.0, idx.0[7]),
+                tbl_lane(&t.0, idx.0[8]),
+                tbl_lane(&t.0, idx.0[9]),
+                tbl_lane(&t.0, idx.0[10]),
+                tbl_lane(&t.0, idx.0[11]),
+                tbl_lane(&t.0, idx.0[12]),
+                tbl_lane(&t.0, idx.0[13]),
+                tbl_lane(&t.0, idx.0[14]),
+                tbl_lane(&t.0, idx.0[15]),
+            ])
+        }
+
+        // --------------------------------------------------------------------
+        // Pure lane-reordering, reinterpret, and ALU stubs (lane values never
+        // participate in pointer arithmetic or control flow).
+        // --------------------------------------------------------------------
+
+        #[inline(always)]
+        pub(crate) fn vzip1q_u8(a: uint8x16_t, _b: uint8x16_t) -> uint8x16_t {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn vzip2q_u8(_a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+            b
+        }
+        #[inline(always)]
+        pub(crate) fn vzip1q_u16(a: uint16x8_t, _b: uint16x8_t) -> uint16x8_t {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn vzip2q_u16(_a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+            b
+        }
+        #[inline(always)]
+        pub(crate) fn vzip1q_u32(a: uint32x4_t, _b: uint32x4_t) -> uint32x4_t {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn vzip2q_u32(_a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+            b
+        }
+        #[inline(always)]
+        pub(crate) fn vzip1q_u64(a: uint64x2_t, _b: uint64x2_t) -> uint64x2_t {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn vzip2q_u64(_a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
+            b
+        }
+
+        #[inline(always)]
+        pub(crate) fn vreinterpretq_u16_u8(a: uint8x16_t) -> uint16x8_t {
+            uint16x8_t(a.0)
+        }
+        #[inline(always)]
+        pub(crate) fn vreinterpretq_u8_u16(a: uint16x8_t) -> uint8x16_t {
+            uint8x16_t(a.0)
+        }
+        #[inline(always)]
+        pub(crate) fn vreinterpretq_u32_u16(a: uint16x8_t) -> uint32x4_t {
+            uint32x4_t(a.0)
+        }
+        #[inline(always)]
+        pub(crate) fn vreinterpretq_u8_u32(a: uint32x4_t) -> uint8x16_t {
+            uint8x16_t(a.0)
+        }
+        #[inline(always)]
+        pub(crate) fn vreinterpretq_u64_u8(a: uint8x16_t) -> uint64x2_t {
+            uint64x2_t(a.0)
+        }
+        #[inline(always)]
+        pub(crate) fn vreinterpretq_u8_u64(a: uint64x2_t) -> uint8x16_t {
+            uint8x16_t(a.0)
+        }
+
+        #[inline(always)]
+        pub(crate) fn vbslq_u8(mask: uint8x16_t, a: uint8x16_t, _b: uint8x16_t) -> uint8x16_t {
+            let _ = mask;
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn vshrq_n_u8<const N: i32>(a: uint8x16_t) -> uint8x16_t {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn vshlq_n_u8<const N: i32>(a: uint8x16_t) -> uint8x16_t {
+            a
+        }
+
+        #[inline(always)]
+        pub(crate) fn vget_low_u8(a: uint8x16_t) -> uint8x8_t {
+            uint8x8_t([
+                a.0[0], a.0[1], a.0[2], a.0[3], a.0[4], a.0[5], a.0[6], a.0[7],
+            ])
+        }
+        #[inline(always)]
+        pub(crate) fn vget_high_u8(a: uint8x16_t) -> uint8x8_t {
+            uint8x8_t([
+                a.0[8], a.0[9], a.0[10], a.0[11], a.0[12], a.0[13], a.0[14], a.0[15],
+            ])
+        }
+        #[inline(always)]
+        pub(crate) fn vpaddlq_u8(a: uint8x16_t) -> uint16x8_t {
+            uint16x8_t(a.0)
+        }
+        #[inline(always)]
+        pub(crate) fn vpadalq_u16(a: uint32x4_t, _b: uint16x8_t) -> uint32x4_t {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn vaddq_u32(a: uint32x4_t, _b: uint32x4_t) -> uint32x4_t {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn vmull_u8(a: uint8x8_t, _b: uint8x8_t) -> uint16x8_t {
+            uint16x8_t([
+                a.0[0], 0, a.0[1], 0, a.0[2], 0, a.0[3], 0, a.0[4], 0, a.0[5], 0, a.0[6], 0,
+                a.0[7], 0,
+            ])
+        }
+        #[inline(always)]
+        pub(crate) fn vmlal_u8(a: uint16x8_t, _b: uint8x8_t, _c: uint8x8_t) -> uint16x8_t {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn vaddvq_u32(a: uint32x4_t) -> u32 {
+            u32::from_le_bytes([a.0[0], a.0[1], a.0[2], a.0[3]])
+        }
+    }
+
+    #[cfg(kani)]
+    pub(crate) use kani_neon_shims::*;
+}

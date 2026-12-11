@@ -17,7 +17,7 @@
 //! | `std`   | yes     | Link `std`. Without it the crate is `no_std + alloc`. |
 //! | `zlib`  | yes     | `zlib` sub-codec (in-crate RFC 1950/1951 decoder; works without `std`). |
 //! | `zstd`  | yes     | `zstd` sub-codec (in-crate RFC 8878 decoder; works without `std`). |
-//! | `simd`  | no      | Runtime-dispatched AVX2 SIMD for `shuffle`, `bitshuffle`, and `zlib` Adler-32 on `x86_64` (opt-in `unsafe`). Without `std`, requires `-C target-feature=+avx2` (otherwise safely falls back to portable code). |
+//! | `simd`  | no      | Opt-in `unsafe` SIMD kernels: runtime-dispatched AVX2/BMI1/BMI2 on `x86_64` and baseline NEON on `aarch64` (works in `no_std`) for `shuffle`, `bitshuffle`, `zlib`, and `zstd`. |
 //!
 //! `blosclz`, `lz4`/`lz4hc` and both shuffle filters are always available. A buffer that needs
 //! a sub-codec whose feature is disabled fails with [`Unsupported::CodecDisabled`] when opened.
@@ -63,7 +63,14 @@ mod error;
 mod kani_proofs;
 pub mod lz4;
 pub mod shuffle;
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "x86_64", target_pointer_width = "64"),
+        all(target_arch = "aarch64", target_pointer_width = "64"),
+        kani
+    )
+))]
 pub(crate) mod simd_intrinsics;
 #[cfg(feature = "zlib")]
 pub mod zlib;

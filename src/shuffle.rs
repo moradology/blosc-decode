@@ -9,6 +9,11 @@ use crate::Error;
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
 pub(crate) mod simd;
+#[cfg(all(
+    feature = "simd",
+    any(all(target_arch = "aarch64", target_pointer_width = "64"), kani)
+))]
+pub(crate) mod simd_neon;
 
 /// Interleave two byte planes into `dst[..count * 2]`.
 pub(crate) fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
@@ -18,14 +23,38 @@ pub(crate) fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
         unsafe { simd::unshuffle_planes_2_avx2(p0, p1, dst) };
         return;
     }
-    let count = p0.len().min(p1.len()).min(dst.len() / 2);
-    for (i, out) in dst[..count * 2].chunks_exact_mut(2).enumerate() {
-        out[0] = p0[i];
-        out[1] = p1[i];
+    #[cfg(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    ))]
+    {
+        // SAFETY: NEON is baseline on `aarch64`.
+        unsafe { simd_neon::unshuffle_planes_2_neon(p0, p1, dst) };
+    }
+    #[cfg(not(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    )))]
+    {
+        let count = p0.len().min(p1.len()).min(dst.len() / 2);
+        for (i, out) in dst[..count * 2].chunks_exact_mut(2).enumerate() {
+            out[0] = p0[i];
+            out[1] = p1[i];
+        }
     }
 }
 
 /// Interleave two fixed-size byte tiles into a `u16` tile (LE byte order).
+#[cfg(not(all(
+    not(kani),
+    feature = "simd",
+    target_arch = "aarch64",
+    target_pointer_width = "64"
+)))]
 #[inline(always)]
 fn pair_u8_to_u16<const T: usize>(p0: &[u8; T], p1: &[u8; T], out: &mut [u16; T]) {
     for i in 0..T {
@@ -34,6 +63,12 @@ fn pair_u8_to_u16<const T: usize>(p0: &[u8; T], p1: &[u8; T], out: &mut [u16; T]
 }
 
 /// Interleave two fixed-size `u16` tiles into a `u32` tile (LE byte order).
+#[cfg(not(all(
+    not(kani),
+    feature = "simd",
+    target_arch = "aarch64",
+    target_pointer_width = "64"
+)))]
 #[inline(always)]
 fn pair_u16_to_u32<const T: usize>(lo: &[u16; T], hi: &[u16; T], out: &mut [u32; T]) {
     for i in 0..T {
@@ -42,6 +77,12 @@ fn pair_u16_to_u32<const T: usize>(lo: &[u16; T], hi: &[u16; T], out: &mut [u32;
 }
 
 /// Interleave two fixed-size `u32` tiles into a `u64` tile (LE byte order).
+#[cfg(not(all(
+    not(kani),
+    feature = "simd",
+    target_arch = "aarch64",
+    target_pointer_width = "64"
+)))]
 #[inline(always)]
 fn pair_u32_to_u64<const T: usize>(lo: &[u32; T], hi: &[u32; T], out: &mut [u64; T]) {
     for i in 0..T {
@@ -50,6 +91,12 @@ fn pair_u32_to_u64<const T: usize>(lo: &[u32; T], hi: &[u32; T], out: &mut [u64;
 }
 
 /// Interleave four fixed-size byte tiles into a `u32` tile.
+#[cfg(not(all(
+    not(kani),
+    feature = "simd",
+    target_arch = "aarch64",
+    target_pointer_width = "64"
+)))]
 #[inline(always)]
 fn pack_4_tile<const T: usize>(
     p0: &[u8; T],
@@ -66,6 +113,12 @@ fn pack_4_tile<const T: usize>(
 }
 
 /// Interleave eight fixed-size byte tiles into a `u64` tile.
+#[cfg(not(all(
+    not(kani),
+    feature = "simd",
+    target_arch = "aarch64",
+    target_pointer_width = "64"
+)))]
 #[inline(always)]
 fn pack_8_tile<const T: usize>(planes: [&[u8; T]; 8], out: &mut [u64; T]) {
     let mut lo = [0u32; T];
@@ -84,34 +137,52 @@ pub(crate) fn unshuffle_planes_4(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], dst
         unsafe { simd::unshuffle_planes_4_avx2(p0, p1, p2, p3, dst) };
         return;
     }
-    const T: usize = 64;
-    let count = p0
-        .len()
-        .min(p1.len())
-        .min(p2.len())
-        .min(p3.len())
-        .min(dst.len() / 4);
-    let c0 = p0[..count].as_chunks::<T>().0;
-    let c1 = p1[..count].as_chunks::<T>().0;
-    let c2 = p2[..count].as_chunks::<T>().0;
-    let c3 = p3[..count].as_chunks::<T>().0;
-    let (dst_tiles, dst_rem) = dst[..count * 4].as_chunks_mut::<{ T * 4 }>();
-    let mut words = [0u32; T];
-
-    for (idx, out_tile) in dst_tiles.iter_mut().enumerate() {
-        pack_4_tile(&c0[idx], &c1[idx], &c2[idx], &c3[idx], &mut words);
-        for (slot, &w) in out_tile.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
-            *slot = w.to_le_bytes();
-        }
+    #[cfg(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    ))]
+    {
+        // SAFETY: NEON is baseline on `aarch64`.
+        unsafe { simd_neon::unshuffle_planes_4_neon(p0, p1, p2, p3, dst) };
     }
+    #[cfg(not(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    )))]
+    {
+        const T: usize = 64;
+        let count = p0
+            .len()
+            .min(p1.len())
+            .min(p2.len())
+            .min(p3.len())
+            .min(dst.len() / 4);
+        let c0 = p0[..count].as_chunks::<T>().0;
+        let c1 = p1[..count].as_chunks::<T>().0;
+        let c2 = p2[..count].as_chunks::<T>().0;
+        let c3 = p3[..count].as_chunks::<T>().0;
+        let (dst_tiles, dst_rem) = dst[..count * 4].as_chunks_mut::<{ T * 4 }>();
+        let mut words = [0u32; T];
 
-    let done = dst_tiles.len() * T;
-    for (j, out) in dst_rem.chunks_exact_mut(4).enumerate() {
-        let i = done + j;
-        out[0] = p0[i];
-        out[1] = p1[i];
-        out[2] = p2[i];
-        out[3] = p3[i];
+        for (idx, out_tile) in dst_tiles.iter_mut().enumerate() {
+            pack_4_tile(&c0[idx], &c1[idx], &c2[idx], &c3[idx], &mut words);
+            for (slot, &w) in out_tile.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
+                *slot = w.to_le_bytes();
+            }
+        }
+
+        let done = dst_tiles.len() * T;
+        for (j, out) in dst_rem.chunks_exact_mut(4).enumerate() {
+            let i = done + j;
+            out[0] = p0[i];
+            out[1] = p1[i];
+            out[2] = p2[i];
+            out[3] = p3[i];
+        }
     }
 }
 
@@ -123,27 +194,46 @@ pub(crate) fn unshuffle_planes_8(planes: [&[u8]; 8], dst: &mut [u8]) {
         unsafe { simd::unshuffle_planes_8_avx2(planes, dst) };
         return;
     }
-    const T: usize = 64;
-    let count = planes
-        .iter()
-        .map(|p| p.len())
-        .fold(dst.len() / 8, usize::min);
-    let chunks: [&[[u8; T]]; 8] = core::array::from_fn(|b| planes[b][..count].as_chunks::<T>().0);
-    let (dst_tiles, dst_rem) = dst[..count * 8].as_chunks_mut::<{ T * 8 }>();
-    let mut words = [0u64; T];
-
-    for (idx, out_tile) in dst_tiles.iter_mut().enumerate() {
-        pack_8_tile(core::array::from_fn(|b| &chunks[b][idx]), &mut words);
-        for (slot, &w) in out_tile.as_chunks_mut::<8>().0.iter_mut().zip(words.iter()) {
-            *slot = w.to_le_bytes();
-        }
+    #[cfg(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    ))]
+    {
+        // SAFETY: NEON is baseline on `aarch64`.
+        unsafe { simd_neon::unshuffle_planes_8_neon(planes, dst) };
     }
+    #[cfg(not(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    )))]
+    {
+        const T: usize = 64;
+        let count = planes
+            .iter()
+            .map(|p| p.len())
+            .fold(dst.len() / 8, usize::min);
+        let chunks: [&[[u8; T]]; 8] =
+            core::array::from_fn(|b| planes[b][..count].as_chunks::<T>().0);
+        let (dst_tiles, dst_rem) = dst[..count * 8].as_chunks_mut::<{ T * 8 }>();
+        let mut words = [0u64; T];
 
-    let done = dst_tiles.len() * T;
-    for (j, out) in dst_rem.chunks_exact_mut(8).enumerate() {
-        let i = done + j;
-        for b in 0..8 {
-            out[b] = planes[b][i];
+        for (idx, out_tile) in dst_tiles.iter_mut().enumerate() {
+            pack_8_tile(core::array::from_fn(|b| &chunks[b][idx]), &mut words);
+            for (slot, &w) in out_tile.as_chunks_mut::<8>().0.iter_mut().zip(words.iter()) {
+                *slot = w.to_le_bytes();
+            }
+        }
+
+        let done = dst_tiles.len() * T;
+        for (j, out) in dst_rem.chunks_exact_mut(8).enumerate() {
+            let i = done + j;
+            for b in 0..8 {
+                out[b] = planes[b][i];
+            }
         }
     }
 }
@@ -156,34 +246,53 @@ pub(crate) fn unshuffle_planes_16(planes: [&[u8]; 16], dst: &mut [u8]) {
         unsafe { simd::unshuffle_planes_16_avx2(planes, dst) };
         return;
     }
-    const T: usize = 64;
-    let count = planes
-        .iter()
-        .map(|p| p.len())
-        .fold(dst.len() / 16, usize::min);
-    let chunks: [&[[u8; T]]; 16] = core::array::from_fn(|b| planes[b][..count].as_chunks::<T>().0);
-    let (dst_tiles, dst_rem) = dst[..count * 16].as_chunks_mut::<{ T * 16 }>();
-    let mut lo = [0u64; T];
-    let mut hi = [0u64; T];
-
-    for (idx, out_tile) in dst_tiles.iter_mut().enumerate() {
-        pack_8_tile(core::array::from_fn(|b| &chunks[b][idx]), &mut lo);
-        pack_8_tile(core::array::from_fn(|b| &chunks[b + 8][idx]), &mut hi);
-        for (slot, (&l, &h)) in out_tile
-            .as_chunks_mut::<16>()
-            .0
-            .iter_mut()
-            .zip(lo.iter().zip(hi.iter()))
-        {
-            *slot = (u128::from(l) | (u128::from(h) << 64)).to_le_bytes();
-        }
+    #[cfg(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    ))]
+    {
+        // SAFETY: NEON is baseline on `aarch64`.
+        unsafe { simd_neon::unshuffle_planes_16_neon(planes, dst) };
     }
+    #[cfg(not(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    )))]
+    {
+        const T: usize = 64;
+        let count = planes
+            .iter()
+            .map(|p| p.len())
+            .fold(dst.len() / 16, usize::min);
+        let chunks: [&[[u8; T]]; 16] =
+            core::array::from_fn(|b| planes[b][..count].as_chunks::<T>().0);
+        let (dst_tiles, dst_rem) = dst[..count * 16].as_chunks_mut::<{ T * 16 }>();
+        let mut lo = [0u64; T];
+        let mut hi = [0u64; T];
 
-    let done = dst_tiles.len() * T;
-    for (j, out) in dst_rem.chunks_exact_mut(16).enumerate() {
-        let i = done + j;
-        for b in 0..16 {
-            out[b] = planes[b][i];
+        for (idx, out_tile) in dst_tiles.iter_mut().enumerate() {
+            pack_8_tile(core::array::from_fn(|b| &chunks[b][idx]), &mut lo);
+            pack_8_tile(core::array::from_fn(|b| &chunks[b + 8][idx]), &mut hi);
+            for (slot, (&l, &h)) in out_tile
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .zip(lo.iter().zip(hi.iter()))
+            {
+                *slot = (u128::from(l) | (u128::from(h) << 64)).to_le_bytes();
+            }
+        }
+
+        let done = dst_tiles.len() * T;
+        for (j, out) in dst_rem.chunks_exact_mut(16).enumerate() {
+            let i = done + j;
+            for b in 0..16 {
+                out[b] = planes[b][i];
+            }
         }
     }
 }
@@ -464,6 +573,21 @@ pub(crate) fn unbitshuffle_tiled_planes<const N: usize>(
         unsafe { simd::unbitshuffle_tiled_planes_avx2::<N>(byte_planes, dst, n_groups) };
         return;
     }
+    #[cfg(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    ))]
+    if matches!(N, 2 | 4 | 8 | 16) {
+        assert!(byte_planes.iter().all(|p| n_groups <= p.len() / 8));
+        assert!(n_groups <= dst.len() / N / 8);
+        // SAFETY: NEON is baseline on `aarch64`, `N` is non-zero (`2 | 4 | 8 | 16`), and the
+        // assertions above guarantee each plane has `>= 8 * n_groups` bytes and
+        // `dst.len() >= n_groups * 8 * N` without overflow.
+        unsafe { simd_neon::unbitshuffle_tiled_planes_neon::<N>(byte_planes, dst, n_groups) };
+        return;
+    }
     let mut tile = [[0u8; 256]; N];
     let all_bit_planes: [[&[u8]; 8]; N] =
         core::array::from_fn(|k| bit_planes(byte_planes[k], n_groups));
@@ -711,17 +835,36 @@ fn transpose_bit_plane_batch32(planes: &[&[u8]; 8], byte_dst: &mut [u8]) {
         unsafe { simd::transpose_bit_plane_avx2(planes, byte_dst) };
         return;
     }
-    let plane_chunks: [&[[u8; 32]]; 8] = core::array::from_fn(|b| planes[b].as_chunks::<32>().0);
-    let (dst_tiles, dst_rem) = byte_dst.as_chunks_mut::<256>();
-
-    for (tile_idx, tile) in dst_tiles.iter_mut().enumerate() {
-        let rows: [&[u8; 32]; 8] = core::array::from_fn(|b| &plane_chunks[b][tile_idx]);
-        transpose_bit_rows32(rows, tile);
+    #[cfg(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    ))]
+    {
+        // SAFETY: NEON is baseline on `aarch64`.
+        unsafe { simd_neon::transpose_bit_plane_neon(planes, byte_dst) };
     }
+    #[cfg(not(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    )))]
+    {
+        let plane_chunks: [&[[u8; 32]]; 8] =
+            core::array::from_fn(|b| planes[b].as_chunks::<32>().0);
+        let (dst_tiles, dst_rem) = byte_dst.as_chunks_mut::<256>();
 
-    let done = dst_tiles.len() * 32;
-    for (i, group) in dst_rem.chunks_exact_mut(8).enumerate() {
-        group.copy_from_slice(&transpose_bit_group(planes, done + i));
+        for (tile_idx, tile) in dst_tiles.iter_mut().enumerate() {
+            let rows: [&[u8; 32]; 8] = core::array::from_fn(|b| &plane_chunks[b][tile_idx]);
+            transpose_bit_rows32(rows, tile);
+        }
+
+        let done = dst_tiles.len() * 32;
+        for (i, group) in dst_rem.chunks_exact_mut(8).enumerate() {
+            group.copy_from_slice(&transpose_bit_group(planes, done + i));
+        }
     }
 }
 

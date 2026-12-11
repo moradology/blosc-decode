@@ -24,6 +24,11 @@
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
 pub(crate) mod simd;
+#[cfg(all(
+    feature = "simd",
+    any(all(target_arch = "aarch64", target_pointer_width = "64"), kani)
+))]
+pub(crate) mod simd_neon;
 
 #[cfg(test)]
 mod tests;
@@ -201,6 +206,16 @@ pub fn adler32(data: &[u8]) -> u32 {
     if data.len() >= 64 && crate::has_avx2() {
         // SAFETY: `crate::has_avx2()` verified AVX2 support.
         return unsafe { simd::adler32_avx2(data) };
+    }
+    #[cfg(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    ))]
+    if data.len() >= 32 {
+        // SAFETY: NEON is baseline on `aarch64`.
+        return unsafe { simd_neon::adler32_neon(data) };
     }
     adler32_scalar(data)
 }
@@ -1335,9 +1350,21 @@ fn decode_huffman_block(
 
     let mut hit_eob = false;
 
-    #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "x86_64", target_pointer_width = "64"),
+            all(not(kani), target_arch = "aarch64", target_pointer_width = "64")
+        )
+    ))]
     let mut ran_simd = false;
-    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64")))]
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "x86_64", target_pointer_width = "64"),
+            all(not(kani), target_arch = "aarch64", target_pointer_width = "64")
+        )
+    )))]
     let ran_simd = false;
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
     if src.len() > 32 && dst.len() > FASTLOOP_OUT_MARGIN && simd::has_avx2_bmi2() {
@@ -1362,6 +1389,48 @@ fn decode_huffman_block(
             // and `litlen_table`/`offset_table` were built by `build_litlen_table`/`build_offset_table`.
             unsafe {
                 simd::decode_huffman_fastloop_avx2_bmi2::<false>(
+                    src,
+                    &mut in_pos,
+                    &mut bitbuf,
+                    &mut bits,
+                    dst,
+                    &mut out_pos,
+                    litlen_table,
+                    offset_table,
+                    window_size,
+                )?
+            }
+        };
+        ran_simd = true;
+    }
+    #[cfg(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    ))]
+    if src.len() > 32 && dst.len() > FASTLOOP_OUT_MARGIN {
+        hit_eob = if has_double {
+            // SAFETY: NEON is baseline on `aarch64`, and `litlen_table`/`offset_table` were
+            // built by `build_litlen_table`/`build_offset_table`.
+            unsafe {
+                simd_neon::decode_huffman_fastloop_neon::<true>(
+                    src,
+                    &mut in_pos,
+                    &mut bitbuf,
+                    &mut bits,
+                    dst,
+                    &mut out_pos,
+                    litlen_table,
+                    offset_table,
+                    window_size,
+                )?
+            }
+        } else {
+            // SAFETY: NEON is baseline on `aarch64`, and `litlen_table`/`offset_table` were
+            // built by `build_litlen_table`/`build_offset_table`.
+            unsafe {
+                simd_neon::decode_huffman_fastloop_neon::<false>(
                     src,
                     &mut in_pos,
                     &mut bitbuf,

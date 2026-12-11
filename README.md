@@ -1,10 +1,10 @@
 # `blosc-decode`
 
 [![CI](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml/badge.svg)](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml)
-[![Lean 4](https://img.shields.io/badge/Lean%204-87%20theorems%20(0%20sorry)-blueviolet)](proofs/lean/)
-[![Kani](https://img.shields.io/badge/Kani-21%20harnesses-brightgreen)](src/kani_proofs.rs)
+[![Lean 4](https://img.shields.io/badge/Lean%204-98%20theorems%20(0%20sorry)-blueviolet)](proofs/lean/)
+[![Kani](https://img.shields.io/badge/Kani-37%20harnesses-brightgreen)](src/kani_proofs.rs)
 
-Pure-Rust decoder for Blosc 1.x containers — the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs. Zero runtime dependencies, `#![forbid(unsafe_code)]` by default, `no_std + alloc` compatible, and builds for `wasm32-unknown-unknown`. An opt-in `simd` feature adds runtime-dispatched `x86_64` AVX2/BMI1/BMI2 kernels. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+Pure-Rust decoder for Blosc 1.x containers — the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs. Zero runtime dependencies, `#![forbid(unsafe_code)]` by default, `no_std + alloc` compatible, and builds for `wasm32-unknown-unknown`. An opt-in `simd` feature adds `x86_64` AVX2/BMI1/BMI2 and `aarch64` NEON kernels. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
 Not yet published to crates.io.
 
@@ -25,7 +25,7 @@ Not yet published to crates.io.
 | `std`   | yes     | Link `std`. Without it, the crate is `no_std + alloc`. |
 | `zlib`  | yes     | In-crate RFC 1950/1951 `zlib` decoder (works without `std`). |
 | `zstd`  | yes     | In-crate RFC 8878 `zstd` decoder (works without `std`). |
-| `simd`  | no      | Opt-in `unsafe` AVX2/BMI1/BMI2 kernels on 64-bit `x86_64` for `shuffle`, `bitshuffle`, `zlib` (Adler-32 and DEFLATE fastloop), and `zstd` (4-stream Huffman and sequence execution). Uses runtime CPU detection with `std`, or `-C target-feature=+avx2` without `std` (falling back to portable code otherwise). |
+| `simd`  | no      | Opt-in `unsafe` SIMD kernels on 64-bit `x86_64` (AVX2/BMI1/BMI2) and 64-bit `aarch64` (NEON) for `shuffle`, `bitshuffle`, `zlib` (Adler-32 and DEFLATE fastloop), and `zstd` (4-stream Huffman and sequence execution). On `x86_64`, uses runtime CPU detection with `std`, or `-C target-feature=+avx2` without `std` (falling back to portable code otherwise). On `aarch64`, NEON is baseline and works in `no_std`. |
 
 `blosclz`, `lz4`/`lz4hc`, and both shuffle filters are always built. A WASM build that only needs `lz4`/`blosclz` can use `default-features = false`. Buffers requiring a disabled sub-codec fail with `Error::Unsupported(Unsupported::CodecDisabled(_))`.
 
@@ -103,17 +103,17 @@ fn main() -> Result<(), zstd::Error> {
 
 ## Verification & trust boundaries
 
-By default (and with `--no-default-features`), the crate compiles with `#![forbid(unsafe_code)]`. All `unsafe` code lives behind `--features simd` on 64-bit `x86_64` (`src/shuffle/simd.rs`, `src/zlib/simd.rs`, `src/zstd/simd.rs`).
+By default (and with `--no-default-features`), the crate compiles with `#![forbid(unsafe_code)]`. All `unsafe` code lives behind `--features simd` on 64-bit `x86_64` (`src/shuffle/simd.rs`, `src/zlib/simd.rs`, `src/zstd/simd.rs`) and 64-bit `aarch64` (`src/shuffle/simd_neon.rs`, `src/zlib/simd_neon.rs`, `src/zstd/simd_neon.rs`).
 
 We use three complementary checks for the `simd` code, each with explicit limits:
 
 ### Kani ([`src/kani_proofs.rs`](src/kani_proofs.rs))
-- **How it runs:** 21 harnesses run in CI via `cargo kani --all-features`. Under `#[cfg(kani)]`, [`src/simd_intrinsics.rs`](src/simd_intrinsics.rs) replaces `core::arch::x86_64` intrinsics with exact-width memory and alignment shims (`read_unaligned`/`write_unaligned` on `[u8; 16]` and `[u8; 32]`, 16-byte-aligned `read::<__m128i>` for `_mm_load_si128`, and exact `_bzhi_u64` / `_mm_shuffle_epi8` / broadcast semantics). Non-Kani builds re-export `core::arch::x86_64::*` directly with no wrapper.
-- **What Kani proves:** absence of out-of-bounds pointer reads/writes, alignment violations, out-of-bounds slice indexing, panics, and integer overflow when symbolically executing the actual `unsafe` kernels across `shuffle::simd`, `zlib::simd`, and `zstd::simd` (plus 5 pure table/packing helpers) **within each harness's finite buffer sizes and loop unwind bounds**.
-- **What Kani does not prove:** inputs larger than the per-harness buffer/unwind bounds, RFC/byte-for-byte functional equivalence of decoded output, LLVM `x86_64` code generation, or CPU microarchitecture.
+- **How it runs:** 37 harnesses run in CI via `cargo kani --all-features` (5 table/packing helpers + 16 `x86_64` AVX2/BMI2 harnesses + 16 `aarch64` NEON harnesses). Under `#[cfg(kani)]`, [`src/simd_intrinsics.rs`](src/simd_intrinsics.rs) replaces `core::arch::x86_64` and `core::arch::aarch64` intrinsics with exact-width memory and alignment shims (`read_unaligned`/`write_unaligned` on `[u8; 8]`, `[u8; 16]`, and `[u8; 32]`, 16-byte-aligned `read::<__m128i>` for `_mm_load_si128`, and exact `_bzhi_u64` / `_mm_shuffle_epi8` / `vqtbl1q_u8` / broadcast semantics). Non-Kani builds re-export `core::arch::x86_64::*` and `core::arch::aarch64::*` directly with no wrapper.
+- **What Kani proves:** absence of out-of-bounds pointer reads/writes, alignment violations, out-of-bounds slice indexing, panics, and integer overflow when symbolically executing the actual `unsafe` kernels across `shuffle`, `zlib`, and `zstd` (both `x86_64` AVX2 and `aarch64` NEON) **within each harness's finite buffer sizes and loop unwind bounds**.
+- **What Kani does not prove:** inputs larger than the per-harness buffer/unwind bounds, RFC/byte-for-byte functional equivalence of decoded output, LLVM `x86_64`/`aarch64` code generation, or CPU microarchitecture.
 
 ### Lean 4 ([`proofs/lean/`](proofs/lean/))
-- **How it runs:** 87 theorems (`0 sorry`, zero external dependencies, axiom-audited in CI with `lake build && lake env lean check_axioms.lean`).
+- **How it runs:** 98 theorems (`0 sorry`, zero external dependencies, axiom-audited in CI with `lake build && lake env lean check_axioms.lean`).
 - **What Lean proves:** unbounded mathematical invariants for arbitrary input sizes beyond Kani's finite unwind bounds — wild-copy slack margins, FSE state-table bounds, Huffman bit-budget bounds, shuffle plane arithmetic, and modulo-64 bit-counter equivalence.
 - **What Lean does not prove:** **there is no mechanical extraction or refinement proof connecting the Lean model to the Rust source.** If the Rust implementation drifts from the modeled formulas, Lean alone will not detect it; Kani and differential testing cover the Rust code itself.
 

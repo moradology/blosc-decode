@@ -7,7 +7,7 @@ open Lean
     helpers and Lean-generated theorems such as equation lemmas. -/
 run_cmd
   let modules := #[`BloscProofs.Shuffle, `BloscProofs.Zlib,
-    `BloscProofs.ZstdFse, `BloscProofs.ZstdHufAndSeq]
+    `BloscProofs.ZstdFse, `BloscProofs.ZstdHufAndSeq, `BloscProofs.Neon]
   let env ← getEnv
   let indices ← modules.mapM fun m => do
     let some idx := env.getModuleIdx? m | throwError "Missing proof module {m}"

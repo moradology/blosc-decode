@@ -63,6 +63,11 @@ use alloc::vec::Vec;
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
 pub(crate) mod simd;
+#[cfg(all(
+    feature = "simd",
+    any(all(target_arch = "aarch64", target_pointer_width = "64"), kani)
+))]
+pub(crate) mod simd_neon;
 
 #[cfg(test)]
 mod tests;
@@ -1175,7 +1180,13 @@ fn decode_literals<'a>(
                 return Err(Error::Malformed);
             }
 
-            #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
+            #[cfg(all(
+                feature = "simd",
+                any(
+                    all(target_arch = "x86_64", target_pointer_width = "64"),
+                    all(not(kani), target_arch = "aarch64", target_pointer_width = "64")
+                )
+            ))]
             if !single_stream && regen_size >= 4096 {
                 ensure_huf_table2(scratch);
             }
@@ -1535,6 +1546,12 @@ fn huf_decode_tail(
 /// and can never fit a second symbol, so only `table[split..]` needs a second lookup.
 #[cfg(any(
     all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"),
+    all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    ),
     test
 ))]
 fn ensure_huf_table2(scratch: &mut ZstdScratch) {
@@ -1598,7 +1615,13 @@ fn ensure_huf_table2(scratch: &mut ZstdScratch) {
 /// Decode a 4-stream Huffman literals block into `dst`, interleaving all 4 independent
 /// `u64` bit-containers in one hot loop so the CPU overlaps all 4 table-lookup chains.
 #[cfg_attr(
-    not(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64")),
+    not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "x86_64", target_pointer_width = "64"),
+            all(not(kani), target_arch = "aarch64", target_pointer_width = "64")
+        )
+    )),
     allow(unused_variables)
 )]
 fn huf_decode_4streams(
@@ -1675,6 +1698,75 @@ fn huf_decode_4streams(
             // `3 * part <= dst.len()`, and `b0..b3` were initialized by `BackBitReader::new`.
             let n = unsafe {
                 simd::huf_decode_4streams_x1_avx2(
+                    in0,
+                    in1,
+                    in2,
+                    in3,
+                    &mut b0.ptr,
+                    &mut b0.container,
+                    &mut b0.bits_consumed,
+                    &mut b1.ptr,
+                    &mut b1.container,
+                    &mut b1.bits_consumed,
+                    &mut b2.ptr,
+                    &mut b2.container,
+                    &mut b2.bits_consumed,
+                    &mut b3.ptr,
+                    &mut b3.container,
+                    &mut b3.bits_consumed,
+                    dst,
+                    part,
+                    table,
+                )
+            };
+            [n, n, n, n]
+        };
+        let (d0, rest) = dst.split_at_mut(part);
+        let (d1, rest) = rest.split_at_mut(part);
+        let (d2, d3) = rest.split_at_mut(part);
+        huf_decode_tail(&mut b0, &mut d0[op0..], table)?;
+        huf_decode_tail(&mut b1, &mut d1[op1..], table)?;
+        huf_decode_tail(&mut b2, &mut d2[op2..], table)?;
+        huf_decode_tail(&mut b3, &mut d3[op3..], table)?;
+        return Ok(());
+    }
+    #[cfg(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    ))]
+    if fast_limit >= 5 {
+        let [op0, op1, op2, op3] = if let Some(x2) = table2.filter(|_| fast_limit >= 11) {
+            // SAFETY: `3 * part <= dst.len()`, `fast_limit >= 11`, and `b0..b3` were
+            // initialized by `BackBitReader::new`.
+            unsafe {
+                simd_neon::huf_decode_4streams_x2_neon(
+                    in0,
+                    in1,
+                    in2,
+                    in3,
+                    &mut b0.ptr,
+                    &mut b0.container,
+                    &mut b0.bits_consumed,
+                    &mut b1.ptr,
+                    &mut b1.container,
+                    &mut b1.bits_consumed,
+                    &mut b2.ptr,
+                    &mut b2.container,
+                    &mut b2.bits_consumed,
+                    &mut b3.ptr,
+                    &mut b3.container,
+                    &mut b3.bits_consumed,
+                    dst,
+                    part,
+                    x2,
+                )
+            }
+        } else {
+            // SAFETY: `3 * part <= dst.len()` and `b0..b3` were initialized by `BackBitReader::new`.
+            let n = unsafe {
+                simd_neon::huf_decode_4streams_x1_neon(
                     in0,
                     in1,
                     in2,
@@ -2464,6 +2556,57 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
         // and when `HAS_LIT_SLACK` is true `lits.len() >= limits.lits_len + 64`.
         unsafe {
             simd::execute_sequences_avx2::<HAS_LIT_SLACK, CHECK_WINDOW>(
+                bitstream,
+                num_seq - 1,
+                lits,
+                limits.lits_len,
+                dst,
+                limits.block_limit,
+                fast_limit,
+                limits.max_offset,
+                &t.ll.entries,
+                &t.of.entries,
+                &t.ml.entries,
+                &mut st,
+            )?;
+        }
+        seqs_left = num_seq - st.seq_idx;
+        br.ptr = st.br_ptr;
+        br.container = st.br_container;
+        br.bits_consumed = st.br_bits;
+        lit_pos = st.lit_pos;
+        out_pos = st.out_pos;
+        reps = [st.rep0, st.rep1, st.rep2];
+        ll_state = st.ll_state;
+        of_state = st.of_state;
+        ml_state = st.ml_state;
+    }
+    #[cfg(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "aarch64",
+        target_pointer_width = "64"
+    ))]
+    if seqs_left > 1 && br.ptr >= 8 && out_pos <= fast_limit {
+        let mut st = simd_neon::SeqFastState {
+            seq_idx: 0,
+            br_ptr: br.ptr,
+            br_container: br.container,
+            br_bits: br.bits_consumed,
+            lit_pos,
+            out_pos,
+            rep0: reps[0],
+            rep1: reps[1],
+            rep2: reps[2],
+            ll_state,
+            of_state,
+            ml_state,
+        };
+        // SAFETY: NEON is baseline on `aarch64`, `br.ptr` was initialized by `BackBitReader::new`,
+        // `fast_limit <= dst.len().saturating_sub(64)`, and when `HAS_LIT_SLACK` is true
+        // `lits.len() >= limits.lits_len + 64`.
+        unsafe {
+            simd_neon::execute_sequences_neon::<HAS_LIT_SLACK, CHECK_WINDOW>(
                 bitstream,
                 num_seq - 1,
                 lits,
