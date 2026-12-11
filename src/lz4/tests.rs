@@ -595,3 +595,33 @@ fn dirty_buffer_reuse_and_multi_block_slice_decoding() {
     assert_eq!(n3, 0);
     assert_eq!(&shared[..29], b"first-block!xyxyxyxyxyxy12345");
 }
+
+#[test]
+fn decompress_append_literal_heavy_and_match_blocks_match_decompress_into() {
+    // 1. Literal-only block > 4 KiB triggers the literal-heavy fast path.
+    let payload: Vec<u8> = (0..5000).map(|i| (i * 37 + 13) as u8).collect();
+    let compressed = lz4_flex::block::compress(&payload);
+    let mut out = b"prefix:".to_vec();
+    let written = decompress_append(&compressed, &mut out, payload.len()).unwrap();
+    assert_eq!(written, payload.len());
+    assert_eq!(&out[..7], b"prefix:");
+    assert_eq!(&out[7..], payload.as_slice());
+
+    // 2. Compressible block with back-references falls back to decompress_into.
+    let rep = b"abcdefgh".repeat(512);
+    let comp_rep = lz4_flex::block::compress(&rep);
+    let mut out2 = Vec::new();
+    let written2 = decompress_append(&comp_rep, &mut out2, rep.len()).unwrap();
+    assert_eq!(written2, rep.len());
+    assert_eq!(out2, rep);
+
+    // 3. Output too small and malformed errors restore `out` length.
+    let mut out3 = b"keep".to_vec();
+    assert_eq!(
+        decompress_append(&compressed, &mut out3, payload.len() - 1),
+        Err(Error::OutputTooSmall)
+    );
+    assert_eq!(out3, b"keep");
+    assert_eq!(decompress_append(&[], &mut out3, 64), Err(Error::Malformed));
+    assert_eq!(out3, b"keep");
+}

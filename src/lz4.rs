@@ -635,5 +635,157 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
     Ok(op)
 }
 
+/// One sequence of an LZ4 block: a literal run, then an optional match `(offset, length)`.
+/// The last sequence of a block has no match.
+struct Lz4Sequence<'a> {
+    literals: &'a [u8],
+    back_reference: Option<(usize, usize)>,
+    /// Encoded length of the sequence in `src`.
+    len: usize,
+}
+
+/// Parse the sequence at the start of `src`, the rest of an LZ4 block. Returns `None` when the
+/// input ends inside the sequence or right after its match.
+fn parse_lz4_sequence(src: &[u8]) -> Option<Lz4Sequence<'_>> {
+    let length = |nibble: u8, pos: &mut usize| {
+        let mut len = nibble as usize;
+        if nibble == 15 {
+            while src.get(*pos..*pos + 8) == Some(&[255; 8][..]) {
+                len = len.checked_add(8 * 255)?;
+                *pos += 8;
+            }
+            loop {
+                let byte = *src.get(*pos)?;
+                *pos += 1;
+                len = len.checked_add(byte as usize)?;
+                if byte != 255 {
+                    break;
+                }
+            }
+        }
+        Some(len)
+    };
+    let token = *src.first()?;
+    let mut pos = 1;
+    let literal_len = length(token >> 4, &mut pos)?;
+    let literals = src.get(pos..pos.checked_add(literal_len)?)?;
+    pos += literal_len;
+    let mut back_reference = None;
+    if pos < src.len() {
+        let offset = u16::from_le_bytes(*src[pos..].first_chunk::<2>()?) as usize;
+        pos += 2;
+        let match_len = MINMATCH.checked_add(length(token & 0x0F, &mut pos)?)?;
+        if pos == src.len() {
+            return None;
+        }
+        back_reference = Some((offset, match_len));
+    }
+    Some(Lz4Sequence {
+        literals,
+        back_reference,
+        len: pos,
+    })
+}
+
+/// Whether a well-formed LZ4 block has at most 32 sequences with a literal run under 1 KiB.
+/// Walks sequence headers only and stops at the 33rd such sequence.
+fn is_literal_heavy_lz4_block(mut src: &[u8]) -> bool {
+    let mut short_runs = 0u32;
+    while !src.is_empty() {
+        let Some(sequence) = parse_lz4_sequence(src) else {
+            return false;
+        };
+        short_runs += u32::from(sequence.literals.len() < 1024);
+        if short_runs > 32 {
+            return false;
+        }
+        src = &src[sequence.len..];
+    }
+    true
+}
+
+/// Decode `src` by appending its sequences to `out` without pre-zeroing `max_out` bytes.
+/// Returns `None` when the block is malformed, violates `LASTLITERALS`/`MFLIMIT` end-of-block
+/// rules, or exceeds `max_out` (caller truncates `out` and falls back to [`decompress_into`]).
+fn copy_lz4_sequences(
+    mut src: &[u8],
+    out: &mut alloc::vec::Vec<u8>,
+    max_out: usize,
+) -> Option<usize> {
+    let start = out.len();
+    let mut had_match = false;
+    while !src.is_empty() {
+        let sequence = parse_lz4_sequence(src)?;
+        let written = out.len() - start;
+        if sequence.literals.len() > max_out - written {
+            return None;
+        }
+        out.extend_from_slice(sequence.literals);
+        if let Some((offset, match_len)) = sequence.back_reference {
+            let written = out.len() - start;
+            if offset == 0
+                || offset > written
+                || max_out < LASTLITERALS
+                || match_len > max_out - LASTLITERALS - written
+            {
+                return None;
+            }
+            let from = out.len() - offset;
+            if offset >= match_len {
+                out.extend_from_within(from..from + match_len);
+            } else {
+                for index in from..from + match_len {
+                    out.push(out[index]);
+                }
+            }
+            had_match = true;
+        } else if had_match && sequence.literals.len() < LASTLITERALS {
+            return None;
+        }
+        src = &src[sequence.len..];
+    }
+    Some(out.len() - start)
+}
+
+/// Decode a raw LZ4 block, appending at most `max_out` bytes to `out` and returning the number of
+/// bytes appended.
+///
+/// For incompressible or literal-heavy blocks (`src.len() >= max_out - max_out / 10` with at most
+/// 32 short literal runs), sequences are appended directly without pre-zeroing a `max_out`-byte
+/// output slice. All other blocks cap pre-allocation to `max_out.min(src.len() * 255)` and decode
+/// via [`decompress_into`].
+///
+/// On error, `out` is truncated back to its original length.
+pub fn decompress_append(
+    src: &[u8],
+    out: &mut alloc::vec::Vec<u8>,
+    max_out: usize,
+) -> Result<usize, Error> {
+    if src.is_empty() {
+        return Err(Error::Malformed);
+    }
+    let start = out.len();
+    if src.len() >= max_out.saturating_sub(max_out / 10) && is_literal_heavy_lz4_block(src) {
+        if let Some(written) = copy_lz4_sequences(src, out, max_out) {
+            return Ok(written);
+        }
+        out.truncate(start);
+    }
+    let room = max_out.min(src.len().saturating_mul(255));
+    out.try_reserve_exact(room)
+        .map_err(|_| Error::OutputTooSmall)?;
+    out.resize(start + room, 0);
+    match decompress_into(src, &mut out[start..]) {
+        Ok(written) => {
+            out.truncate(start + written);
+            Ok(written)
+        }
+        Err(error) => {
+            out.truncate(start);
+            Err(error)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
