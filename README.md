@@ -123,13 +123,14 @@ We use three complementary checks for the `simd` code, each with explicit limits
 
 ## Known oracle disagreements
 
-Every intentional disagreement between `blosc-decode` and a C reference oracle is spec-invalid input where the C decoder is permissive and `blosc-decode` rejects:
+Every intentional disagreement between `blosc-decode` and a C reference oracle is a case where the C decoder is more permissive and `blosc-decode` rejects (never the reverse):
 
 | Case | Spec | `blosc-decode` | C oracle | Pinned by |
 |------|------|----------------|----------|-----------|
 | **LZ4 match offset `0`** | Invalid per LZ4 Block Format | `Err(lz4::Error::Malformed)` | C `LZ4_decompress_safe` (1.10.0) copies from the unwritten destination pointer `op` | `lz4::tests::malformed_zero_offset_fastloop_and_safe_path`, `tests/lz4_roundtrip_and_malformed.rs::zero_match_offset_is_rejected`, `fuzz/fuzz_targets/raw_lz4.rs` |
 | **zstd 4-stream Huffman unconsumed trailing bits** | Invalid per RFC 8878 §4.2.2 | `Err(zstd::Error::Malformed)` (agrees with `ruzstd`) | C `libzstd` 1.5.7 `HUF_decompress4X{1,2}_usingDTable_internal_fast` omits `BIT_endOfDStream` (fixed upstream on `facebook/zstd` `dev`) | `zstd::tests::rejects_huf_4stream_unconsumed_trailing_bits`, `fuzz/fuzz_targets/zstd_diff.rs` |
 | **zstd truncated FSE table (`previous0` rewind)** | Invalid per RFC 8878 §4.1.1 | `Err(zstd::Error::Malformed)` (agrees with `ruzstd`) | C `libzstd` 1.5.7 `FSE_readNCount_body` (`entropy_common.c:125`) masks `bitCount &= 31` when `ip == iend - 4`, rewinding 32 bits instead of rejecting | `fuzz/fuzz_targets/zstd_adversarial.rs`, `fuzz/fuzz_targets/zstd_diff.rs` |
+| **zstd single-segment `fcs > max_window`** | `window_size == fcs` (RFC 8878 §3.1.1.1.1.2) | `Err(zstd::Error::WindowTooLarge)` whenever `window_size > max_window` | C `ZSTD_decompressStream` skips `ZSTD_d_windowLogMax` on single-segment frames when `dst.len() >= fcs` (no streaming ring buffer allocated) | `zstd::tests::rejects_single_segment_fcs_exceeding_max_window`, `fuzz/fuzz_targets/zstd_adversarial.rs` |
 
 ## License
 

@@ -1436,3 +1436,28 @@ fn rejects_huf_4stream_unconsumed_trailing_bits() {
         "expected ruzstd to also reject unconsumed Huffman stream bits"
     );
 }
+
+#[test]
+fn rejects_single_segment_fcs_exceeding_max_window() {
+    // Single-segment frame declaring fcs = 18760 (0x4848 + 256) with max_window = 8192 (wlog = 13).
+    // RFC 8878 §3.1.1.1.1.2 defines window_size = fcs for single-segment frames; blosc-decode
+    // strictly enforces window_size <= max_window even when dst.len() >= fcs.
+    const FRAME: &[u8] = &[
+        40, 181, 47, 253, 96, 72, 72, 2, 128, 0, 183, 245, 0, 0, 8, 183, 9, 84, 0, 10, 46, 249, 54,
+        159, 72, 196, 245, 4, 57, 254, 87, 156, 127, 43, 255, 79, 90, 59, 86, 77, 156, 21, 9, 20,
+    ];
+    let mut dst = vec![0u8; 32768];
+    let mut scratch = ZstdScratch::new();
+    assert_eq!(
+        validate_frame_header(FRAME, 8192),
+        Err(Error::WindowTooLarge)
+    );
+    assert_eq!(
+        decompress_into(FRAME, &mut dst, 8192, &mut scratch),
+        Err(Error::WindowTooLarge)
+    );
+    assert_eq!(
+        decompress_frames_into(FRAME, &mut dst, 8192, &mut scratch),
+        Err(Error::WindowTooLarge)
+    );
+}
