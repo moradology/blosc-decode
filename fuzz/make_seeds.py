@@ -50,9 +50,16 @@ def main() -> int:
     prefix_dir = FUZZ / "corpus" / "frame_prefix"
     lz4_dir = FUZZ / "corpus" / "raw_lz4"
     zstd_dir = FUZZ / "corpus" / "zstd_diff"
-    prefix_dir.mkdir(parents=True, exist_ok=True)
-    lz4_dir.mkdir(parents=True, exist_ok=True)
-    zstd_dir.mkdir(parents=True, exist_ok=True)
+    for sub in (
+        "frame_prefix",
+        "raw_lz4",
+        "zstd_diff",
+        "zstd_structured",
+        "zstd_adversarial",
+        "zlib_diff",
+        "zlib_structured",
+    ):
+        (FUZZ / "corpus" / sub).mkdir(parents=True, exist_ok=True)
     n_lz4 = 0
     n_zstd = 0
     for path in frames:

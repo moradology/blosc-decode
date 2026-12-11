@@ -1,35 +1,35 @@
 # `blosc-decode`
 
 [![CI](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml/badge.svg)](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml)
-[![Lean 4 Proofs](https://img.shields.io/badge/Lean%204-87%20theorems%20(0%20sorry)-blueviolet)](proofs/lean/)
-[![Kani MIR Proofs](https://img.shields.io/badge/Kani-21%20harnesses-brightgreen)](src/kani_proofs.rs)
+[![Lean 4](https://img.shields.io/badge/Lean%204-87%20theorems%20(0%20sorry)-blueviolet)](proofs/lean/)
+[![Kani](https://img.shields.io/badge/Kani-21%20harnesses-brightgreen)](src/kani_proofs.rs)
 
-**Pure-Rust decoder for Blosc 1.x containers** (`#![forbid(unsafe_code)]` by default; optional `simd` feature for runtime-dispatched AVX2) (the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs). No C toolchain required; builds for `wasm32-unknown-unknown`. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+Pure-Rust decoder for Blosc 1.x containers — the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs. Zero runtime dependencies, `#![forbid(unsafe_code)]` by default, `no_std + alloc` compatible, and builds for `wasm32-unknown-unknown`. An opt-in `simd` feature adds runtime-dispatched `x86_64` AVX2/BMI1/BMI2 kernels. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
 Not yet published to crates.io.
 
 ## What it does
 
-- **Compressors:** `blosclz` (in-crate), `lz4` / `lz4hc` (vendored safe block decoder matching `lz4` 1.10.0 acceptance rules, except that it rejects the spec-invalid zero match offset that `LZ4_decompress_safe` decodes as zeros), `zlib` (in-crate 1-shot RFC 1950/1951 decoder), and `zstd` (in-crate 1-shot RFC 8878 decoder).
-- **Filters:** byte `shuffle` and `bitshuffle` (split and non-split blocks), also exposed directly in `shuffle::*`.
-- **Hostile-input bounds:** before allocating, checks the declared output size (default cap 128 MiB) and an upper-bound estimate of total working memory — output, one block of filter scratch, and sub-codec workspace such as the zstd window (default cap 256 MiB) — against `DecodeLimits`, and validates the whole block-offset/stream table. zstd frames may not declare a window larger than their stream needs.
-- **c-blosc version policy:** like c-blosc 1.x, non-empty buffers must carry format version 2 and compressed buffers sub-codec version 1; anything else is `Error::Unsupported`.
-- **Partial reads:** `Chunk` decodes individual blocks, and `Chunk::open_prefix` opens a chunk from a prefix of it, saying exactly how many bytes it needs (`PrefixOpen::NeedMore { min_len }`) when the prefix is too short.
-- **Standalone codecs:** `blosc_decode::zstd` (RFC 8878 frames, including concatenated and skippable frames) and `blosc_decode::zlib` (RFC 1950 streams) expose the in-crate decoders directly, with reusable allocation-free scratch workspaces, for formats such as Parquet, Zarr or TIFF that use these codecs without Blosc.
-- **Structured errors:** `Error`, `HeaderError` and `Unsupported` are `Copy`, allocation-free enums to match on; `lz4::Error` tells a malformed block from one that does not fit the output.
+- **Compressors:** `blosclz`, `lz4` / `lz4hc` (matching `lz4` 1.10.0 acceptance rules, except that spec-invalid zero match offsets are rejected rather than decoded as zeros), `zlib` (1-shot RFC 1950/1951), and `zstd` (1-shot RFC 8878). All codecs are implemented in-crate with no C dependencies.
+- **Filters:** byte `shuffle` and `bitshuffle` (split and non-split blocks), also exposed directly under `shuffle::*`.
+- **Bounded work on untrusted input:** before allocating, checks the declared output size (default 128 MiB) and an upper-bound estimate of total working memory — output, one block of filter scratch, and sub-codec workspace such as the zstd window (default 256 MiB) — against `DecodeLimits`, and validates the full block-offset table. zstd frames may not declare a window larger than their stream needs.
+- **c-blosc version policy:** like `c-blosc` 1.x, non-empty buffers must carry format version 2 and compressed buffers sub-codec version 1; anything else returns `Error::Unsupported`.
+- **Partial reads:** `Chunk` decodes individual blocks, and `Chunk::open_prefix` opens a chunk from a prefix, returning `PrefixOpen::NeedMore { min_len }` with the exact minimum byte count when the prefix is too short.
+- **Standalone codecs:** `blosc_decode::zstd` (RFC 8878, including concatenated and skippable frames) and `blosc_decode::zlib` (RFC 1950) expose the decoders directly with reusable scratch workspaces for formats such as Parquet, Zarr, or TIFF.
+- **Structured errors:** `Error`, `HeaderError`, and `Unsupported` are `Copy`, allocation-free enums; `lz4::Error` distinguishes a malformed block from an undersized output buffer.
 
 ## Cargo features
 
 | Feature | Default | Effect |
 |---------|---------|--------|
-| `std`   | yes     | Link `std`. Without it the crate is `no_std + alloc`. |
-| `zlib`  | yes     | `zlib` sub-codec (in-crate RFC 1950/1951 decoder; works without `std`). |
-| `zstd`  | yes     | `zstd` sub-codec (in-crate RFC 8878 decoder; works without `std`). |
-| `simd`  | no      | Runtime-dispatched AVX2 SIMD on `x86_64` for `shuffle`, `bitshuffle`, and `zlib` Adler-32 (opt-in `unsafe`). Without `std`, requires `-C target-feature=+avx2` at compile time (otherwise falls back to portable code). |
+| `std`   | yes     | Link `std`. Without it, the crate is `no_std + alloc`. |
+| `zlib`  | yes     | In-crate RFC 1950/1951 `zlib` decoder (works without `std`). |
+| `zstd`  | yes     | In-crate RFC 8878 `zstd` decoder (works without `std`). |
+| `simd`  | no      | Opt-in `unsafe` AVX2/BMI1/BMI2 kernels on 64-bit `x86_64` for `shuffle`, `bitshuffle`, `zlib` (Adler-32 and DEFLATE fastloop), and `zstd` (4-stream Huffman and sequence execution). Uses runtime CPU detection with `std`, or `-C target-feature=+avx2` without `std` (falling back to portable code otherwise). |
 
-`blosclz`, `lz4`/`lz4hc` and both shuffle filters are always built. A WASM build that only needs `lz4`/`blosclz` can use `default-features = false`. Buffers that need a disabled sub-codec fail with `Error::Unsupported(Unsupported::CodecDisabled(_))`.
+`blosclz`, `lz4`/`lz4hc`, and both shuffle filters are always built. A WASM build that only needs `lz4`/`blosclz` can use `default-features = false`. Buffers requiring a disabled sub-codec fail with `Error::Unsupported(Unsupported::CodecDisabled(_))`.
 
-MSRV: Rust 1.88. CI covers stable, 1.88, `ubuntu-24.04-arm`, `wasm32-unknown-unknown` and a bare-metal `no_std` target.
+MSRV: Rust 1.88. CI covers stable, 1.88, `ubuntu-24.04-arm`, `wasm32-unknown-unknown`, and `thumbv7em-none-eabihf` (`no_std + alloc`).
 
 ## Example
 
@@ -72,7 +72,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-## Standalone zstd and zlib
+## Standalone `zstd` and `zlib`
 
 With the default `zstd` feature:
 
@@ -93,23 +93,33 @@ fn main() -> Result<(), zstd::Error> {
 }
 ```
 
-`zstd::decompress_frames_into` accepts concatenated frames and skips skippable frames; `zlib::decompress_into` takes a `zlib::ZlibScratch` and `zlib::adler32` exposes the checksum. Both error types are `#[non_exhaustive]`, `Copy`, `Hash` and implement `core::error::Error`; `ZstdScratch::shrink_to` caps its retained memory like `Scratch::shrink_to`.
+`zstd::decompress_frames_into` accepts concatenated frames and skips skippable frames; `zlib::decompress_into` takes a `zlib::ZlibScratch` and `zlib::adler32` exposes the checksum. Both error types are `#[non_exhaustive]`, `Copy`, `Hash`, and implement `core::error::Error`. `ZstdScratch::shrink_to` caps retained memory like `Scratch::shrink_to`.
 
-## What this is not
+## Non-goals
 
-- **Decode-only, Blosc 1.x only.** No encoder, no Blosc2, no `snappy` sub-codec, and the reserved `BLOSC_DODELTA` flag is rejected with an error.
-- **Single-threaded decode only.** Enable the opt-in `simd` feature on `x86_64` for runtime-dispatched AVX2 `shuffle`, `bitshuffle`, and `zlib` Adler-32 kernels (matching or beating single-threaded `c-blosc` in portable builds; in `no_std` builds, compile with `-C target-feature=+avx2` to enable AVX2); if you need encoding, multi-threaded decoding, or Blosc2, wrap `c-blosc2`.
-- **No Zarr `scientific` filters** (`fixedscaleoffset`, `quantize`, `bitround`, etc.) — kept out to avoid pulling in Zarr metadata/dtype conventions.
+- **Decode-only, Blosc 1.x only.** No encoder, no Blosc2, no `snappy` sub-codec, and the reserved `BLOSC_DODELTA` flag is rejected.
+- **Single-threaded decode only.** If you need encoding, multi-threaded decoding, or Blosc2, use `c-blosc2`.
+- **No Zarr `scientific` filters** (`fixedscaleoffset`, `quantize`, `bitround`, etc.) — kept out to avoid coupling to Zarr metadata and dtype conventions.
 
-## Formal verification & testing scope
+## Verification & trust boundaries
 
-By default (`--no-default-features` or default features), the crate compiles with `#![forbid(unsafe_code)]`. Opting into `--features simd` enables `unsafe` x86_64 AVX2/BMI1/BMI2 kernels in `src/shuffle/simd.rs`, `src/zlib/simd.rs`, and `src/zstd/simd.rs` (64-bit x86_64 only).
+By default (and with `--no-default-features`), the crate compiles with `#![forbid(unsafe_code)]`. All `unsafe` code lives behind `--features simd` on 64-bit `x86_64` (`src/shuffle/simd.rs`, `src/zlib/simd.rs`, `src/zstd/simd.rs`).
 
-Verification is layered with explicit boundaries:
+We use three complementary checks for the `simd` code, each with explicit limits:
 
-- **Kani MIR model checking ([`src/kani_proofs.rs`](src/kani_proofs.rs)):** 21 harnesses run in CI via `cargo kani --all-features --output-format terse -j`. Under `#[cfg(kani)]`, [`src/simd_intrinsics.rs`](src/simd_intrinsics.rs) replaces x86_64 SIMD intrinsics with exact-width memory and alignment shims (`read_unaligned::<[u8; 32]>`, `write_unaligned::<[u8; 32]>`, `read_unaligned::<[u8; 16]>`, `write_unaligned::<[u8; 16]>`, 16-byte-aligned `read::<__m128i>`, and exact `_bzhi_u64` / `_mm_shuffle_epi8` / broadcast semantics), while non-Kani builds re-export `core::arch::x86_64::*` directly with zero wrapper overhead. Kani/CBMC symbolically executes every `unsafe` kernel across `shuffle::simd`, `zlib::simd`, and `zstd::simd` (plus pure table/packing helpers) and checks pointer bounds, alignment, slice indexing, and arithmetic overflow **within each harness's finite buffer sizes and loop unwind bounds**.
-- **Lean 4 proofs ([`proofs/lean/`](proofs/lean/)):** 87 machine-checked theorems (`0 sorry`, axiom-audited in CI) proving **unbounded** arithmetic invariants — wild-copy margins, FSE state-table bounds, Huffman bit-budget bounds, and modulo-64 bit-counter equivalence — for all input sizes, beyond Kani's finite unwind bounds.
-- **What Kani and Lean 4 do *not* prove:** Kani does not verify unbounded stream lengths beyond its per-harness buffer/unwind bounds, LLVM x86_64 machine-code generation, or CPU microarchitecture. Those layers are covered by differential unit/integration tests against `flate2`, `ruzstd`, and `lz4_flex`, plus continuous `libFuzzer` + AddressSanitizer fuzzing under `--features simd`.
+### Kani ([`src/kani_proofs.rs`](src/kani_proofs.rs))
+- **How it runs:** 21 harnesses run in CI via `cargo kani --all-features`. Under `#[cfg(kani)]`, [`src/simd_intrinsics.rs`](src/simd_intrinsics.rs) replaces `core::arch::x86_64` intrinsics with exact-width memory and alignment shims (`read_unaligned`/`write_unaligned` on `[u8; 16]` and `[u8; 32]`, 16-byte-aligned `read::<__m128i>` for `_mm_load_si128`, and exact `_bzhi_u64` / `_mm_shuffle_epi8` / broadcast semantics). Non-Kani builds re-export `core::arch::x86_64::*` directly with no wrapper.
+- **What Kani proves:** absence of out-of-bounds pointer reads/writes, alignment violations, out-of-bounds slice indexing, panics, and integer overflow when symbolically executing the actual `unsafe` kernels across `shuffle::simd`, `zlib::simd`, and `zstd::simd` (plus 5 pure table/packing helpers) **within each harness's finite buffer sizes and loop unwind bounds**.
+- **What Kani does not prove:** inputs larger than the per-harness buffer/unwind bounds, RFC/byte-for-byte functional equivalence of decoded output, LLVM `x86_64` code generation, or CPU microarchitecture.
+
+### Lean 4 ([`proofs/lean/`](proofs/lean/))
+- **How it runs:** 87 theorems (`0 sorry`, zero external dependencies, axiom-audited in CI with `lake build && lake env lean check_axioms.lean`).
+- **What Lean proves:** unbounded mathematical invariants for arbitrary input sizes beyond Kani's finite unwind bounds — wild-copy slack margins, FSE state-table bounds, Huffman bit-budget bounds, shuffle plane arithmetic, and modulo-64 bit-counter equivalence.
+- **What Lean does not prove:** **there is no mechanical extraction or refinement proof connecting the Lean model to the Rust source.** If the Rust implementation drifts from the modeled formulas, Lean alone will not detect it; Kani and differential testing cover the Rust code itself.
+
+### Differential testing & fuzzing ([`fuzz/`](fuzz/README.md))
+- Unit, integration, and oracle tests compare decoded output and rejection behavior against `c-blosc`, `libzstd`, `ruzstd`, `flate2`/`zlib`, and `lz4` 1.10.0.
+- Seven `libFuzzer` + AddressSanitizer targets run in CI (`fuzz-smoke`), including differential fuzzing against C `libzstd`, `ruzstd`, `zlib`, and `lz4` under `--features simd`.
 
 ## License
 
