@@ -1,13 +1,14 @@
-//! Internal SIMD intrinsic bridges for `x86_64` (AVX2/BMI2) and `aarch64` (NEON).
+//! Internal SIMD intrinsic bridges for `x86_64` (AVX2/BMI2), `aarch64` (NEON), and
+//! `wasm32` (`simd128`).
 //!
-//! In normal builds (`not(kani)`), this module re-exports `core::arch::x86_64::*` (on `x86_64`)
-//! and `core::arch::aarch64::*` (under `neon::*` on `aarch64`) with zero wrapper overhead and
-//! identical codegen.
+//! In normal builds (`not(kani)`), this module re-exports `core::arch::x86_64::*` (on `x86_64`),
+//! `core::arch::aarch64::*` (under `neon::*` on `aarch64`), and `core::arch::wasm32::*` (under
+//! `wasm128::*` on `wasm32` with `+simd128`) with zero wrapper overhead and identical codegen.
 //!
-//! Under Kani (`cfg(kani)`), it provides exact-width memory-access and alignment shims for both
-//! `x86_64` and `aarch64` NEON intrinsics so Kani/CBMC symbolically executes every real `unsafe`
-//! SIMD kernel and verifies every 16-byte/32-byte load, store, alignment requirement, and bit
-//! extraction.
+//! Under Kani (`cfg(kani)`), it provides exact-width memory-access and alignment shims for
+//! `x86_64`, `aarch64` NEON, and `wasm32` `simd128` intrinsics so Kani/CBMC symbolically executes
+//! every real `unsafe` SIMD kernel and verifies every 16-byte/32-byte load, store, alignment
+//! requirement, and bit extraction.
 
 #[cfg(all(not(kani), target_arch = "x86_64", target_pointer_width = "64"))]
 pub(crate) use core::arch::x86_64::*;
@@ -565,4 +566,190 @@ pub(crate) mod neon {
 
     #[cfg(kani)]
     pub(crate) use kani_neon_shims::*;
+}
+
+/// WebAssembly (`wasm32`) `simd128` intrinsic bridge (native `core::arch::wasm32::*` on
+/// `wasm32` with `+simd128`, exact-width CBMC memory & lane shims under `cfg(kani)`).
+#[cfg(any(all(target_arch = "wasm32", target_feature = "simd128"), kani))]
+pub(crate) mod wasm128 {
+    #[cfg(all(not(kani), target_arch = "wasm32", target_feature = "simd128"))]
+    pub(crate) use core::arch::wasm32::*;
+
+    #[cfg(kani)]
+    #[allow(
+        non_camel_case_types,
+        dead_code,
+        clippy::too_many_arguments,
+        clippy::missing_safety_doc
+    )]
+    mod kani_wasm128_shims {
+        /// 16-byte-aligned 128-bit `v128` register stand-in for Kani MIR verification.
+        #[derive(Copy, Clone)]
+        #[repr(align(16))]
+        pub(crate) struct v128(pub(crate) [u8; 16]);
+
+        // --------------------------------------------------------------------
+        // Memory-access shims (exact 16-byte width checked by CBMC)
+        // --------------------------------------------------------------------
+
+        /// Unaligned 16-byte WASM `v128.load`: CBMC checks all 16 bytes are readable in-bounds.
+        #[inline(always)]
+        pub(crate) unsafe fn v128_load(p: *const v128) -> v128 {
+            // SAFETY: Caller guarantees `p` is valid for 16 readable bytes.
+            v128(unsafe { core::ptr::read_unaligned(p.cast::<[u8; 16]>()) })
+        }
+
+        /// Unaligned 16-byte WASM `v128.store`: CBMC checks all 16 bytes are writable in-bounds.
+        #[inline(always)]
+        pub(crate) unsafe fn v128_store(p: *mut v128, a: v128) {
+            // SAFETY: Caller guarantees `p` is valid for 16 writable bytes.
+            unsafe { core::ptr::write_unaligned(p.cast::<[u8; 16]>(), a.0) };
+        }
+
+        // --------------------------------------------------------------------
+        // Exact loop-free splat, swizzle, and shuffle shims
+        // --------------------------------------------------------------------
+
+        /// Broadcast a byte across all 16 lanes (`i8x16.splat`).
+        #[inline(always)]
+        pub(crate) fn u8x16_splat(a: u8) -> v128 {
+            v128([a; 16])
+        }
+
+        /// Broadcast a `u32` across all 4 lanes (`i32x4.splat`).
+        #[inline(always)]
+        pub(crate) fn u32x4_splat(a: u32) -> v128 {
+            let b = a.to_le_bytes();
+            v128([
+                b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3], b[0], b[1],
+                b[2], b[3],
+            ])
+        }
+
+        #[inline(always)]
+        fn swizzle_lane(t: &[u8; 16], idx: u8) -> u8 {
+            if idx < 16 { t[idx as usize] } else { 0 }
+        }
+
+        /// Exact WASM `i8x16.swizzle`: for each lane `i`, returns `a[s[i]]` if `s[i] < 16` else `0`.
+        #[inline(always)]
+        pub(crate) fn u8x16_swizzle(a: v128, s: v128) -> v128 {
+            v128([
+                swizzle_lane(&a.0, s.0[0]),
+                swizzle_lane(&a.0, s.0[1]),
+                swizzle_lane(&a.0, s.0[2]),
+                swizzle_lane(&a.0, s.0[3]),
+                swizzle_lane(&a.0, s.0[4]),
+                swizzle_lane(&a.0, s.0[5]),
+                swizzle_lane(&a.0, s.0[6]),
+                swizzle_lane(&a.0, s.0[7]),
+                swizzle_lane(&a.0, s.0[8]),
+                swizzle_lane(&a.0, s.0[9]),
+                swizzle_lane(&a.0, s.0[10]),
+                swizzle_lane(&a.0, s.0[11]),
+                swizzle_lane(&a.0, s.0[12]),
+                swizzle_lane(&a.0, s.0[13]),
+                swizzle_lane(&a.0, s.0[14]),
+                swizzle_lane(&a.0, s.0[15]),
+            ])
+        }
+
+        #[inline(always)]
+        fn shuffle_lane<const L: usize>(a: &[u8; 16], b: &[u8; 16]) -> u8 {
+            if L < 16 { a[L] } else { b[L - 16] }
+        }
+
+        /// Exact 16-lane compile-time shuffle (`i8x16.shuffle`).
+        #[inline(always)]
+        pub(crate) fn u8x16_shuffle<
+            const L0: usize,
+            const L1: usize,
+            const L2: usize,
+            const L3: usize,
+            const L4: usize,
+            const L5: usize,
+            const L6: usize,
+            const L7: usize,
+            const L8: usize,
+            const L9: usize,
+            const L10: usize,
+            const L11: usize,
+            const L12: usize,
+            const L13: usize,
+            const L14: usize,
+            const L15: usize,
+        >(
+            a: v128,
+            b: v128,
+        ) -> v128 {
+            v128([
+                shuffle_lane::<L0>(&a.0, &b.0),
+                shuffle_lane::<L1>(&a.0, &b.0),
+                shuffle_lane::<L2>(&a.0, &b.0),
+                shuffle_lane::<L3>(&a.0, &b.0),
+                shuffle_lane::<L4>(&a.0, &b.0),
+                shuffle_lane::<L5>(&a.0, &b.0),
+                shuffle_lane::<L6>(&a.0, &b.0),
+                shuffle_lane::<L7>(&a.0, &b.0),
+                shuffle_lane::<L8>(&a.0, &b.0),
+                shuffle_lane::<L9>(&a.0, &b.0),
+                shuffle_lane::<L10>(&a.0, &b.0),
+                shuffle_lane::<L11>(&a.0, &b.0),
+                shuffle_lane::<L12>(&a.0, &b.0),
+                shuffle_lane::<L13>(&a.0, &b.0),
+                shuffle_lane::<L14>(&a.0, &b.0),
+                shuffle_lane::<L15>(&a.0, &b.0),
+            ])
+        }
+
+        // --------------------------------------------------------------------
+        // Pure lane-reordering and ALU stubs (lane values never participate
+        // in pointer arithmetic or control flow).
+        // --------------------------------------------------------------------
+
+        #[inline(always)]
+        pub(crate) fn v128_bitselect(v1: v128, _v2: v128, _c: v128) -> v128 {
+            v1
+        }
+        #[inline(always)]
+        pub(crate) fn u8x16_shr(a: v128, _amt: u32) -> v128 {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn u8x16_shl(a: v128, _amt: u32) -> v128 {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn u16x8_extadd_pairwise_u8x16(a: v128) -> v128 {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn u32x4_extadd_pairwise_u16x8(a: v128) -> v128 {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn u16x8_extend_low_u8x16(a: v128) -> v128 {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn u16x8_extend_high_u8x16(a: v128) -> v128 {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn i32x4_dot_i16x8(a: v128, _b: v128) -> v128 {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn u32x4_add(a: v128, _b: v128) -> v128 {
+            a
+        }
+        #[inline(always)]
+        pub(crate) fn u32x4_extract_lane<const LANE: usize>(a: v128) -> u32 {
+            let o = (LANE & 3) * 4;
+            u32::from_le_bytes([a.0[o], a.0[o + 1], a.0[o + 2], a.0[o + 3]])
+        }
+    }
+
+    #[cfg(kani)]
+    pub(crate) use kani_wasm128_shims::*;
 }

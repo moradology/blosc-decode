@@ -1614,3 +1614,560 @@ fn kani_zstd_huf_decode_4streams_x2_neon() {
     assert!(b2_ptr <= in2.len() - 8);
     assert!(b3_ptr <= in3.len() - 8);
 }
+
+// ============================================================================
+
+/// Executes real `shuffle::simd_wasm128::unshuffle_planes_2_wasm128` across 0, 1, and 2 full
+/// 16-element WASM `simd128` tiles plus scalar tails (`n_elems <= 36`, `n_elems % 16 <= 4`).
+#[cfg(feature = "simd")]
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_shuffle_unshuffle_planes_2_wasm128() {
+    let n_elems: usize = kani::any();
+    kani::assume(n_elems <= 36 && (n_elems % 16) <= 4);
+    let p0 = [0x11u8; 36];
+    let p1 = [0x22u8; 36];
+    let mut dst = [0u8; 36 * 2];
+    // SAFETY: Under `cfg(kani)`, `simd_intrinsics::neon` executes exact-width 16B memory shims.
+    unsafe {
+        crate::shuffle::simd_wasm128::unshuffle_planes_2_wasm128(
+            &p0[..n_elems],
+            &p1[..n_elems],
+            &mut dst[..n_elems * 2],
+        );
+    }
+}
+
+/// Executes real `shuffle::simd_wasm128::unshuffle_planes_4_wasm128` across 0, 1, and 2 full
+/// 16-element WASM `simd128` tiles plus scalar tails (`n_elems <= 36`, `n_elems % 16 <= 4`).
+#[cfg(feature = "simd")]
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_shuffle_unshuffle_planes_4_wasm128() {
+    let n_elems: usize = kani::any();
+    kani::assume(n_elems <= 36 && (n_elems % 16) <= 4);
+    let p0 = [0x11u8; 36];
+    let p1 = [0x22u8; 36];
+    let p2 = [0x33u8; 36];
+    let p3 = [0x44u8; 36];
+    let mut dst = [0u8; 36 * 4];
+    // SAFETY: Under `cfg(kani)`, `simd_intrinsics::neon` executes exact-width 16B memory shims.
+    unsafe {
+        crate::shuffle::simd_wasm128::unshuffle_planes_4_wasm128(
+            &p0[..n_elems],
+            &p1[..n_elems],
+            &p2[..n_elems],
+            &p3[..n_elems],
+            &mut dst[..n_elems * 4],
+        );
+    }
+}
+
+/// Executes real `shuffle::simd_wasm128::unshuffle_planes_8_wasm128` across 0 and 1 full 16-element
+/// WASM `simd128` tile plus scalar tails (`n_elems <= 20`, `n_elems % 16 <= 4`).
+#[cfg(feature = "simd")]
+#[kani::proof]
+#[kani::unwind(10)]
+fn kani_shuffle_unshuffle_planes_8_wasm128() {
+    let n_elems: usize = kani::any();
+    kani::assume(n_elems <= 20 && (n_elems % 16) <= 4);
+    let bufs = [[0x5Au8; 20]; 8];
+    let planes: [&[u8]; 8] = core::array::from_fn(|k| &bufs[k][..n_elems]);
+    let mut dst = [0u8; 20 * 8];
+    // SAFETY: Under `cfg(kani)`, `simd_intrinsics::neon` executes exact-width 16B memory shims.
+    unsafe {
+        crate::shuffle::simd_wasm128::unshuffle_planes_8_wasm128(planes, &mut dst[..n_elems * 8]);
+    }
+}
+
+/// Executes real `shuffle::simd_wasm128::unshuffle_planes_16_wasm128` on 1 full 16-element WASM `simd128` tile
+/// plus 2-element scalar tail (18 elements = 288 bytes), plus an empty (0-element) check.
+#[cfg(feature = "simd")]
+#[kani::proof]
+#[kani::unwind(18)]
+fn kani_shuffle_unshuffle_planes_16_wasm128() {
+    let bufs = [[0x5Au8; 18]; 16];
+    let mut dst = [0u8; 18 * 16];
+    let planes: [&[u8]; 16] = [
+        &bufs[0], &bufs[1], &bufs[2], &bufs[3], &bufs[4], &bufs[5], &bufs[6], &bufs[7], &bufs[8],
+        &bufs[9], &bufs[10], &bufs[11], &bufs[12], &bufs[13], &bufs[14], &bufs[15],
+    ];
+    // SAFETY: Under `cfg(kani)`, `simd_intrinsics::neon` executes exact-width 16B memory shims.
+    unsafe {
+        crate::shuffle::simd_wasm128::unshuffle_planes_16_wasm128(planes, &mut dst);
+    }
+    let empty: [&[u8]; 16] = [&[]; 16];
+    // SAFETY: Empty slices are trivially valid.
+    unsafe {
+        crate::shuffle::simd_wasm128::unshuffle_planes_16_wasm128(empty, &mut []);
+    }
+}
+
+/// Executes real `shuffle::simd_wasm128::transpose_bit_tile16_wasm128` with symbolic `n_groups` and `g_start`.
+#[cfg(feature = "simd")]
+#[kani::proof]
+#[kani::unwind(10)]
+fn kani_shuffle_transpose_bit_tile16_wasm128() {
+    let n_groups: usize = kani::any();
+    kani::assume((16..=20).contains(&n_groups));
+    let g_start: usize = kani::any();
+    kani::assume(g_start <= n_groups - 16);
+    let bufs = [[0xA5u8; 20]; 8];
+    let planes: [&[u8]; 8] = core::array::from_fn(|k| &bufs[k][..n_groups]);
+    let mut dst = [0u8; 128];
+    // SAFETY: `g_start + 16 <= n_groups == planes[b].len()` and `dst` is 128 bytes.
+    unsafe {
+        crate::shuffle::simd_wasm128::transpose_bit_tile16_wasm128(&planes, g_start, &mut dst);
+    }
+}
+
+/// Executes real `shuffle::simd_wasm128::transpose_bit_plane_wasm128` on 1 full 16-group WASM `simd128` tile
+/// plus 2-group scalar tail (18 groups = 144 bytes), plus an empty (0-group) check.
+#[cfg(feature = "simd")]
+#[kani::proof]
+#[kani::unwind(10)]
+fn kani_shuffle_transpose_bit_plane_wasm128() {
+    let bufs = [[0xA5u8; 18]; 8];
+    let mut dst = [0u8; 18 * 8];
+    let planes: [&[u8]; 8] = [
+        &bufs[0], &bufs[1], &bufs[2], &bufs[3], &bufs[4], &bufs[5], &bufs[6], &bufs[7],
+    ];
+    // SAFETY: Under `cfg(kani)`, `simd_intrinsics::neon` executes exact-width 16B memory shims.
+    unsafe {
+        crate::shuffle::simd_wasm128::transpose_bit_plane_wasm128(&planes, &mut dst);
+    }
+    let empty: [&[u8]; 8] = [&[]; 8];
+    // SAFETY: Empty slices are trivially valid.
+    unsafe {
+        crate::shuffle::simd_wasm128::transpose_bit_plane_wasm128(&empty, &mut []);
+    }
+}
+
+/// Executes real `shuffle::simd_wasm128::unbitshuffle_tiled_planes_wasm128::<2>` on 17 groups
+/// (1 full 16-group WASM `simd128` tile + 1-group scalar remainder) and 0 groups.
+#[cfg(feature = "simd")]
+#[kani::proof]
+#[kani::unwind(10)]
+fn kani_shuffle_unbitshuffle_tiled_planes_2_wasm128() {
+    let bufs2 = [[0x3Cu8; 17 * 8]; 2];
+    let mut dst2 = [0u8; 17 * 8 * 2];
+    // SAFETY: Each plane has `8 * 17` bytes and `dst2` has `17 * 8 * 2` bytes.
+    unsafe {
+        crate::shuffle::simd_wasm128::unbitshuffle_tiled_planes_wasm128::<2>(
+            [&bufs2[0], &bufs2[1]],
+            &mut dst2,
+            17,
+        );
+        crate::shuffle::simd_wasm128::unbitshuffle_tiled_planes_wasm128::<2>(
+            [&[], &[]],
+            &mut [],
+            0,
+        );
+    }
+}
+
+/// Executes real `shuffle::simd_wasm128::unbitshuffle_tiled_planes_wasm128::<4>` on 17 groups
+/// (1 full 16-group WASM `simd128` tile + 1-group scalar remainder).
+#[cfg(feature = "simd")]
+#[kani::proof]
+#[kani::unwind(10)]
+fn kani_shuffle_unbitshuffle_tiled_planes_4_wasm128() {
+    let bufs4 = [[0x3Cu8; 17 * 8]; 4];
+    let mut dst4 = [0u8; 17 * 8 * 4];
+    // SAFETY: Each plane has `8 * 17` bytes and `dst4` has `17 * 8 * 4` bytes.
+    unsafe {
+        crate::shuffle::simd_wasm128::unbitshuffle_tiled_planes_wasm128::<4>(
+            [&bufs4[0], &bufs4[1], &bufs4[2], &bufs4[3]],
+            &mut dst4,
+            17,
+        );
+    }
+}
+
+/// Executes real `zlib::simd_wasm128::adler32_wasm128` across `0..=100` bytes (`len % 16 <= 4`),
+/// covering the 32-byte 2x-unrolled WASM `simd128` pair loop, the 16-byte odd-block tail, and the
+/// `< 16`-byte scalar tail.
+#[cfg(all(feature = "zlib", feature = "simd"))]
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_zlib_adler32_wasm128() {
+    let len: usize = kani::any();
+    kani::assume(len <= 100 && (len % 16) <= 4);
+    let buf = [0x42u8; 100];
+    // SAFETY: Under `cfg(kani)`, `simd_intrinsics::neon` executes exact-width 16B/8B memory shims.
+    let _sum = unsafe { crate::zlib::simd_wasm128::adler32_wasm128(&buf[..len]) };
+}
+
+/// Executes real `zlib::simd_wasm128::copy_match_wasm128` across ALL match-copy branches (`dist == 1`,
+/// `2..16` with `step == 16` and `step < 16` via `vqtbl1q_u8`, and `>= 16`) and full DEFLATE
+/// match lengths (`3..=258`) at the exact `FASTLOOP_OUT_MARGIN` worst-case position.
+#[cfg(all(feature = "zlib", feature = "simd"))]
+#[kani::proof]
+#[kani::unwind(30)]
+fn kani_zlib_copy_match_wasm128() {
+    use crate::zlib::simd_wasm128::{FASTLOOP_OUT_MARGIN, copy_match_wasm128};
+
+    const DST_LEN: usize = FASTLOOP_OUT_MARGIN + 64;
+    let mut dst = [0x55u8; DST_LEN];
+
+    let out_pos: usize = kani::any();
+    kani::assume(out_pos >= 1 && out_pos <= DST_LEN - FASTLOOP_OUT_MARGIN + 6);
+
+    let dist: usize = kani::any();
+    kani::assume(dist >= 1 && dist <= out_pos);
+
+    let length: usize = kani::any();
+    kani::assume((3..=258).contains(&length));
+
+    // SAFETY: `1 <= dist <= out_pos`, `dst` is initialized, and `DST_LEN - out_pos >= FASTLOOP_OUT_MARGIN - 6`.
+    let end_ptr = unsafe { copy_match_wasm128(dst.as_mut_ptr().add(out_pos), dist, length) };
+    // SAFETY: `end_ptr` is within `dst`.
+    let end_pos = unsafe { end_ptr.offset_from(dst.as_ptr()) } as usize;
+    assert_eq!(end_pos, out_pos + length);
+    assert!(end_pos <= DST_LEN);
+}
+
+/// Executes real `zlib::simd_wasm128::decode_huffman_fastloop_wasm128::<true>` and `::<false>` on
+/// a symbolic input bitstream with valid Huffman tables exercising single/double literals, EOB,
+/// length+distance matches, subtable pointers, and WASM `simd128` match copies.
+#[cfg(all(feature = "zlib", feature = "simd"))]
+#[kani::proof]
+#[kani::unwind(8)]
+fn kani_zlib_decode_huffman_fastloop_wasm128() {
+    use crate::zlib::simd_wasm128::{FASTLOOP_OUT_MARGIN, decode_huffman_fastloop_wasm128};
+
+    let src: [u8; 36] = kani::any();
+    let mut dst = [0u8; FASTLOOP_OUT_MARGIN + 20];
+
+    let mut in_pos: usize = 0;
+    let mut bitbuf: u64 = 0;
+    let mut bits: u32 = 0;
+    let mut out_pos: usize = 4;
+
+    let use_double: bool = kani::any();
+    // SAFETY: Tables are valid, `in_pos <= src.len()`, `out_pos <= dst.len()`.
+    let res = unsafe {
+        if use_double {
+            decode_huffman_fastloop_wasm128::<true>(
+                &src,
+                &mut in_pos,
+                &mut bitbuf,
+                &mut bits,
+                &mut dst,
+                &mut out_pos,
+                &ZLIB_KANI_LL_TABLE,
+                &ZLIB_KANI_OFF_TABLE,
+                32768,
+            )
+        } else {
+            decode_huffman_fastloop_wasm128::<false>(
+                &src,
+                &mut in_pos,
+                &mut bitbuf,
+                &mut bits,
+                &mut dst,
+                &mut out_pos,
+                &ZLIB_KANI_LL_TABLE,
+                &ZLIB_KANI_OFF_TABLE,
+                32768,
+            )
+        }
+    };
+    if res.is_ok() {
+        assert!(in_pos <= src.len());
+        assert!(out_pos <= dst.len());
+        assert!(bits <= 63);
+    }
+}
+
+/// Executes real `zstd::simd_wasm128::copy_literals_long_wasm128` across `rem` in `1..=128` on
+/// exact `rem.div_ceil(32) * 32` buffers (proving exact 32-byte wild slack sufficiency).
+#[cfg(all(feature = "zstd", feature = "simd"))]
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_zstd_copy_literals_long_wasm128() {
+    let rem: usize = kani::any();
+    kani::assume((1..=128).contains(&rem));
+    let exact_cap = rem.div_ceil(32) * 32;
+    let src = [0x77u8; 128];
+    let mut dst = [0u8; 128];
+    // SAFETY: Both `&src[..exact_cap]` and `&mut dst[..exact_cap]` have `rem.div_ceil(32) * 32`
+    // non-overlapping bytes.
+    unsafe {
+        crate::zstd::simd_wasm128::copy_literals_long_wasm128(
+            src[..exact_cap].as_ptr(),
+            dst[..exact_cap].as_mut_ptr(),
+            rem,
+        );
+    }
+}
+
+/// Executes real `zstd::simd_wasm128::execute_sequences_wasm128::<true, false>` (`HAS_LIT_SLACK = true`)
+/// on symbolic bitstream bytes, initial states, and repcodes covering all literal and WASM `simd128` match
+/// branches (`offset == 1`, `2..16` step==16 and step<16, `>= 16`, and tail fallback).
+#[cfg(all(feature = "zstd", feature = "simd"))]
+#[kani::proof]
+#[kani::unwind(7)]
+fn kani_zstd_execute_sequences_wasm128_with_slack() {
+    use crate::zstd::LITERALS_SLACK;
+    use crate::zstd::simd_wasm128::{SeqFastState, execute_sequences_wasm128};
+
+    let bitstream: [u8; 16] = kani::any();
+    let lits_len: usize = 64;
+    let lits = [0x33u8; 64 + LITERALS_SLACK];
+    let mut dst = [0x11u8; 224];
+    let block_limit = dst.len();
+    let dst_fast_limit = block_limit - 64;
+
+    let ll_state: usize = kani::any();
+    let of_state: usize = kani::any();
+    let ml_state: usize = kani::any();
+    kani::assume(ll_state < 4 && of_state < 4 && ml_state < 4);
+
+    let br_bits: u32 = kani::any();
+    kani::assume(br_bits <= 7);
+
+    let mut state = SeqFastState {
+        seq_idx: 0,
+        br_ptr: 8,
+        br_container: u64::from_le_bytes(bitstream[8..16].try_into().unwrap()),
+        br_bits,
+        lit_pos: 0,
+        out_pos: 40,
+        rep0: 1,
+        rep1: 3,
+        rep2: 4,
+        ll_state,
+        of_state,
+        ml_state,
+    };
+
+    // SAFETY: All table, pointer, slack, and limit preconditions hold.
+    let res = unsafe {
+        execute_sequences_wasm128::<true, false>(
+            &bitstream,
+            1,
+            &lits,
+            lits_len,
+            &mut dst,
+            block_limit,
+            dst_fast_limit,
+            256,
+            &ZSTD_KANI_LL_TABLE,
+            &ZSTD_KANI_OF_TABLE,
+            &ZSTD_KANI_ML_TABLE,
+            &mut state,
+        )
+    };
+    if res.is_ok() {
+        assert!(state.lit_pos <= lits_len);
+        assert!(state.out_pos <= block_limit);
+    }
+}
+
+/// Executes real `zstd::simd_wasm128::execute_sequences_wasm128::<false, true>` (`HAS_LIT_SLACK = false`,
+/// `CHECK_WINDOW = true`) on symbolic bitstream bytes, exact-sized literals buffer (zero slack),
+/// and symbolic `max_offset`.
+#[cfg(all(feature = "zstd", feature = "simd"))]
+#[kani::proof]
+#[kani::unwind(7)]
+fn kani_zstd_execute_sequences_wasm128_no_slack_window() {
+    use crate::zstd::simd_wasm128::{SeqFastState, execute_sequences_wasm128};
+
+    let bitstream: [u8; 16] = kani::any();
+    let lits_len: usize = kani::any();
+    kani::assume(lits_len <= 64);
+    let lits_buf = [0x33u8; 64];
+    let lits = &lits_buf[..lits_len];
+
+    let mut dst = [0x11u8; 224];
+    let block_limit = dst.len();
+    let dst_fast_limit = block_limit - 64;
+    let max_offset: usize = kani::any();
+    kani::assume((1..=64).contains(&max_offset));
+
+    let ll_state: usize = kani::any();
+    let of_state: usize = kani::any();
+    let ml_state: usize = kani::any();
+    kani::assume(ll_state < 4 && of_state < 4 && ml_state < 4);
+
+    let br_bits: u32 = kani::any();
+    kani::assume(br_bits <= 7);
+
+    let mut state = SeqFastState {
+        seq_idx: 0,
+        br_ptr: 8,
+        br_container: u64::from_le_bytes(bitstream[8..16].try_into().unwrap()),
+        br_bits,
+        lit_pos: 0,
+        out_pos: 40,
+        rep0: 1,
+        rep1: 3,
+        rep2: 4,
+        ll_state,
+        of_state,
+        ml_state,
+    };
+
+    // SAFETY: All table, pointer, and limit preconditions hold (zero literal slack).
+    let res = unsafe {
+        execute_sequences_wasm128::<false, true>(
+            &bitstream,
+            1,
+            lits,
+            lits_len,
+            &mut dst,
+            block_limit,
+            dst_fast_limit,
+            max_offset,
+            &ZSTD_KANI_LL_TABLE,
+            &ZSTD_KANI_OF_TABLE,
+            &ZSTD_KANI_ML_TABLE,
+            &mut state,
+        )
+    };
+    if res.is_ok() {
+        assert!(state.lit_pos <= lits_len);
+        assert!(state.out_pos <= block_limit);
+    }
+}
+
+/// Executes real `zstd::simd_wasm128::huf_decode_4streams_x1_wasm128` on 4 input streams,
+/// symbolic initial bit offsets (`0..=8`), and symbolic `dst` length (`20..=40`).
+#[cfg(all(feature = "zstd", feature = "simd"))]
+#[kani::proof]
+#[kani::unwind(2)]
+fn kani_zstd_huf_decode_4streams_x1_wasm128() {
+    use crate::zstd::HUF_TABLE_SIZE;
+    use crate::zstd::simd_wasm128::huf_decode_4streams_x1_wasm128;
+
+    const T11: [u16; HUF_TABLE_SIZE] = [(0x42u16 << 8) | 11; HUF_TABLE_SIZE];
+    let table = &T11;
+
+    let in0 = [0xA5u8; 16];
+    let in1 = [0x5Au8; 16];
+    let in2 = [0x3Cu8; 16];
+    let in3 = [0xC3u8; 16];
+
+    let mut b0_ptr: usize = 8;
+    let mut b1_ptr: usize = 8;
+    let mut b2_ptr: usize = 8;
+    let mut b3_ptr: usize = 8;
+    let mut b0_c: u64 = 0;
+    let mut b1_c: u64 = 0;
+    let mut b2_c: u64 = 0;
+    let mut b3_c: u64 = 0;
+    let mut b0_bits: u32 = kani::any();
+    let mut b1_bits: u32 = kani::any();
+    let mut b2_bits: u32 = kani::any();
+    let mut b3_bits: u32 = kani::any();
+    kani::assume(b0_bits <= 8 && b1_bits <= 8 && b2_bits <= 8 && b3_bits <= 8);
+
+    let dst_len: usize = kani::any();
+    kani::assume((20..=40).contains(&dst_len));
+    let part = dst_len.div_ceil(4);
+    let mut dst_buf = [0u8; 40];
+
+    // SAFETY: Each `in_k.len() == 16 >= 8`, `b_k_ptr == 8 <= 16 - 8`, `b_k_bits <= 8`,
+    // `part == dst_len.div_ceil(4)`, `3 * part <= dst_len`, and all table entries have `nb_bits in 1..=11`.
+    let written = unsafe {
+        huf_decode_4streams_x1_wasm128(
+            &in0,
+            &in1,
+            &in2,
+            &in3,
+            &mut b0_ptr,
+            &mut b0_c,
+            &mut b0_bits,
+            &mut b1_ptr,
+            &mut b1_c,
+            &mut b1_bits,
+            &mut b2_ptr,
+            &mut b2_c,
+            &mut b2_bits,
+            &mut b3_ptr,
+            &mut b3_c,
+            &mut b3_bits,
+            &mut dst_buf[..dst_len],
+            part,
+            table,
+        )
+    };
+    assert!(written <= dst_len - 3 * part);
+    assert!(b0_ptr <= in0.len() - 8);
+    assert!(b1_ptr <= in1.len() - 8);
+    assert!(b2_ptr <= in2.len() - 8);
+    assert!(b3_ptr <= in3.len() - 8);
+}
+
+/// Executes real `zstd::simd_wasm128::huf_decode_4streams_x2_wasm128` on 4 input streams,
+/// symbolic initial bit offsets (`0..=8`), and symbolic `dst` length (`44..=64`).
+#[cfg(all(feature = "zstd", feature = "simd"))]
+#[kani::proof]
+#[kani::unwind(2)]
+fn kani_zstd_huf_decode_4streams_x2_wasm128() {
+    use crate::zstd::HUF_TABLE_SIZE;
+    use crate::zstd::simd_wasm128::huf_decode_4streams_x2_wasm128;
+
+    const T2_11: [u32; HUF_TABLE_SIZE] =
+        [(2u32 << 24) | (0x43u32 << 16) | (0x42u32 << 8) | 11; HUF_TABLE_SIZE];
+    let x2_table = &T2_11;
+
+    let in0 = [0xA5u8; 16];
+    let in1 = [0x5Au8; 16];
+    let in2 = [0x3Cu8; 16];
+    let in3 = [0xC3u8; 16];
+
+    let mut b0_ptr: usize = 8;
+    let mut b1_ptr: usize = 8;
+    let mut b2_ptr: usize = 8;
+    let mut b3_ptr: usize = 8;
+    let mut b0_c: u64 = 0;
+    let mut b1_c: u64 = 0;
+    let mut b2_c: u64 = 0;
+    let mut b3_c: u64 = 0;
+    let mut b0_bits: u32 = kani::any();
+    let mut b1_bits: u32 = kani::any();
+    let mut b2_bits: u32 = kani::any();
+    let mut b3_bits: u32 = kani::any();
+    kani::assume(b0_bits <= 8 && b1_bits <= 8 && b2_bits <= 8 && b3_bits <= 8);
+
+    let dst_len: usize = kani::any();
+    kani::assume((44..=64).contains(&dst_len));
+    let part = dst_len.div_ceil(4);
+    let mut dst_buf = [0u8; 64];
+
+    // SAFETY: Each `in_k.len() == 16 >= 8`, `b_k_ptr == 8 <= 16 - 8`, `b_k_bits <= 8`,
+    // `part == dst_len.div_ceil(4)`, `3 * part <= dst_len`, and all entries have `count in 1..=2`, `nb_bits in 1..=11`.
+    let written = unsafe {
+        huf_decode_4streams_x2_wasm128(
+            &in0,
+            &in1,
+            &in2,
+            &in3,
+            &mut b0_ptr,
+            &mut b0_c,
+            &mut b0_bits,
+            &mut b1_ptr,
+            &mut b1_c,
+            &mut b1_bits,
+            &mut b2_ptr,
+            &mut b2_c,
+            &mut b2_bits,
+            &mut b3_ptr,
+            &mut b3_c,
+            &mut b3_bits,
+            &mut dst_buf[..dst_len],
+            part,
+            x2_table,
+        )
+    };
+    assert!(written[0] <= part);
+    assert!(written[1] <= part);
+    assert!(written[2] <= part);
+    assert!(written[3] <= dst_len - 3 * part);
+    assert!(b0_ptr <= in0.len() - 8);
+    assert!(b1_ptr <= in1.len() - 8);
+    assert!(b2_ptr <= in2.len() - 8);
+    assert!(b3_ptr <= in3.len() - 8);
+}

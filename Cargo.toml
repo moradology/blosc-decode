@@ -24,16 +24,19 @@ include = [
     "/src/shuffle.rs",
     "/src/shuffle/simd.rs",
     "/src/shuffle/simd_neon.rs",
+    "/src/shuffle/simd_wasm128.rs",
     "/src/blosc/tests.rs",
     "/src/lz4/tests.rs",
     "/src/shuffle/tests.rs",
     "/src/zlib.rs",
     "/src/zlib/simd.rs",
     "/src/zlib/simd_neon.rs",
+    "/src/zlib/simd_wasm128.rs",
     "/src/zlib/tests.rs",
     "/src/zstd.rs",
     "/src/zstd/simd.rs",
     "/src/zstd/simd_neon.rs",
+    "/src/zstd/simd_wasm128.rs",
     "/src/zstd/tests.rs",
     "/src/kani_proofs.rs",
     "/src/simd_intrinsics.rs",
@@ -53,11 +56,12 @@ std = []
 zlib = []
 ## `zstd` sub-codec (in-crate RFC 8878 decoder; works without `std`).
 zstd = []
-## Enable opt-in `unsafe` SIMD kernels (AVX2/BMI1/BMI2 on `x86_64`, NEON on `aarch64`) for
-## shuffle, bitshuffle, zlib (Adler-32 + DEFLATE fastloop), and zstd (Huffman + sequences).
-## On `x86_64` with `std`, CPU features are detected at runtime; without `std` (`no_std`),
-## AVX2/BMI2 are used when enabled at compile time. On `aarch64`, NEON is baseline (works in `no_std`).
-## Off by default so the crate remains 100% `#![forbid(unsafe_code)]`.
+## Enable opt-in `unsafe` SIMD kernels (AVX2/BMI1/BMI2 on `x86_64`, NEON on `aarch64`,
+## `simd128` on `wasm32`) for shuffle, bitshuffle, zlib (Adler-32 + DEFLATE fastloop), and
+## zstd (Huffman + sequences). On `x86_64` with `std`, CPU features are detected at runtime;
+## without `std` (`no_std`), AVX2/BMI2 are used when enabled at compile time. On `aarch64`, NEON
+## is baseline; on `wasm32`, `simd128` is used when compiled with `-C target-feature=+simd128`
+## (both work in `no_std`). Off by default so the crate remains 100% `#![forbid(unsafe_code)]`.
 simd = []
 
 [dependencies]

@@ -29,6 +29,11 @@ pub(crate) mod simd;
     any(all(target_arch = "aarch64", target_pointer_width = "64"), kani)
 ))]
 pub(crate) mod simd_neon;
+#[cfg(all(
+    feature = "simd",
+    any(all(target_arch = "wasm32", target_feature = "simd128"), kani)
+))]
+pub(crate) mod simd_wasm128;
 
 #[cfg(test)]
 mod tests;
@@ -216,6 +221,16 @@ pub fn adler32(data: &[u8]) -> u32 {
     if data.len() >= 32 {
         // SAFETY: NEON is baseline on `aarch64`.
         return unsafe { simd_neon::adler32_neon(data) };
+    }
+    #[cfg(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "wasm32",
+        target_feature = "simd128"
+    ))]
+    if data.len() >= 32 {
+        // SAFETY: `simd128` is enabled at compile time on `wasm32`.
+        return unsafe { simd_wasm128::adler32_wasm128(data) };
     }
     adler32_scalar(data)
 }
@@ -1354,7 +1369,8 @@ fn decode_huffman_block(
         feature = "simd",
         any(
             all(target_arch = "x86_64", target_pointer_width = "64"),
-            all(not(kani), target_arch = "aarch64", target_pointer_width = "64")
+            all(not(kani), target_arch = "aarch64", target_pointer_width = "64"),
+            all(not(kani), target_arch = "wasm32", target_feature = "simd128")
         )
     ))]
     let mut ran_simd = false;
@@ -1362,7 +1378,8 @@ fn decode_huffman_block(
         feature = "simd",
         any(
             all(target_arch = "x86_64", target_pointer_width = "64"),
-            all(not(kani), target_arch = "aarch64", target_pointer_width = "64")
+            all(not(kani), target_arch = "aarch64", target_pointer_width = "64"),
+            all(not(kani), target_arch = "wasm32", target_feature = "simd128")
         )
     )))]
     let ran_simd = false;
@@ -1431,6 +1448,48 @@ fn decode_huffman_block(
             // built by `build_litlen_table`/`build_offset_table`.
             unsafe {
                 simd_neon::decode_huffman_fastloop_neon::<false>(
+                    src,
+                    &mut in_pos,
+                    &mut bitbuf,
+                    &mut bits,
+                    dst,
+                    &mut out_pos,
+                    litlen_table,
+                    offset_table,
+                    window_size,
+                )?
+            }
+        };
+        ran_simd = true;
+    }
+    #[cfg(all(
+        not(kani),
+        feature = "simd",
+        target_arch = "wasm32",
+        target_feature = "simd128"
+    ))]
+    if src.len() > 32 && dst.len() > FASTLOOP_OUT_MARGIN {
+        hit_eob = if has_double {
+            // SAFETY: `simd128` is enabled at compile time on `wasm32`, and
+            // `litlen_table`/`offset_table` were built by `build_litlen_table`/`build_offset_table`.
+            unsafe {
+                simd_wasm128::decode_huffman_fastloop_wasm128::<true>(
+                    src,
+                    &mut in_pos,
+                    &mut bitbuf,
+                    &mut bits,
+                    dst,
+                    &mut out_pos,
+                    litlen_table,
+                    offset_table,
+                    window_size,
+                )?
+            }
+        } else {
+            // SAFETY: `simd128` is enabled at compile time on `wasm32`, and
+            // `litlen_table`/`offset_table` were built by `build_litlen_table`/`build_offset_table`.
+            unsafe {
+                simd_wasm128::decode_huffman_fastloop_wasm128::<false>(
                     src,
                     &mut in_pos,
                     &mut bitbuf,
