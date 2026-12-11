@@ -342,7 +342,7 @@ fn standalone_zstd_steady_state_zero_allocs() {
     let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0xA0]; // single segment, 4-byte content size
     frame.extend_from_slice(&300_000u32.to_le_bytes());
     let mut raw = Vec::new();
-    for (i, byte) in [b'x', b'y', b'z'].into_iter().enumerate() {
+    for (i, byte) in (*b"xyz").into_iter().enumerate() {
         let block_header = u32::from(i == 2) | (2 << 1) | (5 << 3); // Compressed_Block, 5 B
         frame.extend_from_slice(&block_header.to_le_bytes()[..3]);
         let literals_header = (100_000u32 << 4) | (3 << 2) | 1; // RLE, 20-bit size
