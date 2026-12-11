@@ -217,6 +217,63 @@ theorem fse_next_lut_equiv (L t : Nat) (hL : L ≤ 9) (ht1 : 1 ≤ t) (ht2 : t <
   simp only [checkLutEntry, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hentry
   exact ⟨hentry.1.1, hentry.1.2, hentry.2⟩
 
+/-- The occurrence counter starts at symbol mass f and is incremented once
+    for each of its f slots, including the single slot of a -1 count. -/
+theorem fse_builder_counter (L f t : Nat) (hf : 1 ≤ f ∧ f ≤ 2^L)
+    (ht : f ≤ t ∧ t ≤ 2*f - 1) : 1 ≤ t ∧ t < 2 * 2^L := by omega
+
+/-- At occurrence i, both the compressed LUT and predefined direct builder
+    emit the same bounded transition. The 1023 mask preserves the counter. -/
+theorem fse_builder_entry (L f i : Nat) (hL : L ≤ 9)
+    (hf : 1 ≤ f ∧ f ≤ 2^L) (hi : i < f) :
+    let t := f + i
+    let index := t &&& 1023
+    index = t ∧ lutNbBits L index ≤ L ∧
+    lutNbBits L index = refNbBits L t ∧ lutBase L index = refBase L t ∧
+    lutBase L index + 2^(lutNbBits L index) - 1 < 2^L := by
+  intro t index
+  have ht := fse_builder_counter L f t hf ⟨by dsimp [t]; omega, by dsimp [t]; omega⟩
+  have hpow := Nat.pow_le_pow_right (by decide : 0 < 2) hL
+  have hmask : index = t := Nat.and_two_pow_sub_one_of_lt_two_pow (n := 10) (by omega)
+  rw [hmask]
+  obtain ⟨hn, hb, hend⟩ := fse_next_lut_equiv L t hL ht.1 ht.2
+  exact ⟨rfl, hn ▸ Nat.sub_le .., hn, hb, by simpa [Nat.shiftLeft_eq] using hend⟩
+
+/-- Split a builder's symbol layout at the current slot. Its initial mass is
+    its number of slots, and each earlier occurrence increments the counter.
+    This yields the entry invariant directly for any slot in the layout. -/
+theorem fse_symbol_slot (L sym : Nat) (before after : List Nat) (hL : L ≤ 9)
+    (hsize : (before ++ sym :: after).length = 2^L) :
+    let f := (before ++ sym :: after).count sym
+    let t := f + before.count sym
+    let index := t &&& 1023
+    1 ≤ t ∧ t < 2 * 2^L ∧ index = t ∧
+    lutNbBits L index ≤ L ∧
+    lutBase L index + 2^(lutNbBits L index) - 1 < 2^L ∧
+    refBase L t + 2^(refNbBits L t) - 1 < 2^L := by
+  intro f t index
+  have hf : f ≤ 2^L := hsize ▸ List.count_le_length
+  have hi : before.count sym < f := by simp [f]
+  have hmass : 1 ≤ f ∧ f ≤ 2^L := ⟨by omega, hf⟩
+  have ht := fse_builder_counter L f t hmass ⟨by dsimp [t]; omega, by dsimp [t]; omega⟩
+  obtain ⟨hidx, hbits, hn, hb, hbound⟩ := fse_builder_entry L f _ hL hmass hi
+  exact ⟨ht.1, ht.2, hidx, hbits, hbound, hn ▸ hb ▸ hbound⟩
+
+/-- The RLE table has log zero and emits (base, nbBits) = (0, 0).
+    Repeating any ready table reuses its existing entry invariant. -/
+theorem fse_rle_entry : 0 + 2^0 - 1 < 2^0 := by decide
+
+/-- For the three raw reads the active range fits the backing LL/OF/ML
+    arrays of capacities 512/256/512, respectively. RLE uses log zero. -/
+theorem seq_table_loads (llLog ofLog mlLog ll ofS ml : Nat)
+    (hll : llLog ≤ 9) (hof : ofLog ≤ 8) (hml : mlLog ≤ 9)
+    (sl : ll < 2^llLog) (so : ofS < 2^ofLog) (sm : ml < 2^mlLog) :
+    ll < 512 ∧ ofS < 256 ∧ ml < 512 := by
+  have := Nat.pow_le_pow_right (by decide : 0 < 2) hll
+  have := Nat.pow_le_pow_right (by decide : 0 < 2) hof
+  have := Nat.pow_le_pow_right (by decide : 0 < 2) hml
+  omega
+
 /-! ## 4. Sequence Bitstream Backward-Reload Bound -/
 
 /-- In `execute_sequences_avx2`, at every loop iteration:
@@ -229,5 +286,53 @@ theorem seq_bitstream_reload_bound
     let q := bits / 8
     q ≤ 8 ∧ q ≤ p ∧ p - q + 8 ≤ n ∧ bits % 8 ≤ 7 := by
   omega
+
+/-- Initial state reads follow at most eight end-marker bits in a full
+    initial word. This starts the induction at the first raw reload. -/
+theorem seq_initial_bits (pad ll ofS ml : Nat) (hp : pad ≤ 8)
+    (hl : ll ≤ 9) (ho : ofS ≤ 8) (hm : ml ≤ 9) : pad + ll + ofS + ml ≤ 64 := by omega
+
+/-- The short branch subtracts six widths from 64 - residual and sets
+    br_bits = 64 - p5. The equality proves none of the subtractions wrap. -/
+theorem seq_short_bits (bits oa ma la ln mn onb : Nat) (ha : oa + ma + la ≤ 31)
+    (hl : ln ≤ 9) (hm : mn ≤ 9) (ho : onb ≤ 8) :
+    let b := bits % 8
+    let p5 := 64 - b - oa - ma - la - ln - mn - onb
+    b + oa + ma + la + ln + mn + onb ≤ 64 ∧
+    64 - p5 = b + oa + ma + la + ln + mn + onb := by omega
+
+/-- Successful BackBitReader::reload, including the clipped subtraction
+    near the start of the slice. Its separate rejection guard is bits > 64. -/
+def generalReload (p bits : Nat) : Nat × Nat :=
+  if bits / 8 ≤ p then (p - bits / 8, bits % 8) else (0, bits - p * 8)
+
+/-- The helper reloads after OF extras, then after ML and LL extras.
+    Whenever the helper can feed a subsequent raw reload its final count
+    is at most 7+26. A clipped reload exhausts the cursor and the SIMD
+    while guard fails. On that exit the residual need not be below eight. -/
+theorem seq_long_bits (p bits oa ma la ln mn onb : Nat)
+    (hoa : oa ≤ 31) (hma : ma ≤ 16) (hla : la ≤ 16)
+    (hl : ln ≤ 9) (hm : mn ≤ 9) (ho : onb ≤ 8) :
+    let b₁ := bits % 8 + oa
+    let r₁ := generalReload p b₁
+    let b₂ := r₁.2 + ma + la
+    let r₂ := generalReload r₁.1 b₂
+    let finalBits := r₂.2 + ln + mn + onb
+    b₁ ≤ 38 ∧ (b₂ > 64 → r₁.1 = 0) ∧
+      (b₂ ≤ 64 → r₂.1 ≤ p ∧ (b₂ / 8 ≤ r₁.1 → finalBits ≤ 33) ∧
+        (r₂.1 = 0 ∨ finalBits ≤ 33) ∧ (8 ≤ r₂.1 → finalBits ≤ 64) ∧
+        (finalBits ≤ 8 * r₂.1 + 64 → finalBits ≤ 64)) := by
+  dsimp [generalReload]
+  split <;> split <;> simp_all <;> omega
+
+/-- A terminal long decode can return an overconsumed reader on malformed
+    input. Here the entry raw reload uses all eight preceding bytes. Both
+    checked helper reloads succeed; the final three unchecked reads add
+    26 bits. The resulting cursor cannot enter another raw SIMD reload. -/
+theorem seq_long_terminal_example :
+    let p := 8 - 64 / 8
+    let r₁ := generalReload p (64 % 8 + 31)
+    let r₂ := generalReload r₁.1 (r₁.2 + 16 + 16)
+    r₁.2 + 16 + 16 ≤ 64 ∧ r₂.1 = 0 ∧ r₂.2 + 9 + 9 + 8 = 89 := by decide
 
 end BloscProofs.ZstdFse

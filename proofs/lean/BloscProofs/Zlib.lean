@@ -64,7 +64,8 @@ theorem fastloop_four_literals
     c1 + c2 + c3 + c4 ≤ b0 ∧
     12 ≤ rem ∧ 11 ≤ rem ∧
     8 ≤ 18 ∧ 18 ≤ 33 ∧
-    56 ≤ refillBits rem ∧ refillBits rem ≤ 63 := by
+    56 ≤ refillBits rem ∧ refillBits rem ≤ 63 ∧ refillAdvance rem ≤ 6 ∧
+    b0 + 8 * refillAdvance rem = c1 + c2 + c3 + c4 + refillBits rem := by
   unfold refillBits refillAdvance
   omega
 
@@ -123,7 +124,7 @@ theorem fastloop_subtable_literal
 
 /-- Path 3: Direct length (`≤ 11 + 5 = 16` bits) + direct or subtable distance
     (`≤ 9 + 6 + 13 = 28` bits) following 0..=3 root literals.
-    Proves zero bit underflow (`c_len + c_dist ≤ b_lit`), final refill load
+    Proves zero bit underflow (`c_len + c_dist ≤ b_lit`), first post-match load
     ends at `adv_lit + 8 ≤ 13 ≤ 18 ≤ 33` (≥ 15 bytes slack), and post-refill
     bits are restored to `[56, 63]`. -/
 theorem fastloop_direct_length_match
@@ -143,7 +144,7 @@ theorem fastloop_direct_length_match
 /-- Path 4: Subtable length (`11 + ≤ 4 + ≤ 5 = ≤ 20` bits) + direct or subtable
     distance (`≤ 9 + 6 + 13 = 28` bits) following 0..=3 root literals.
     With the `if b < 48 { refill }` guard, `48 - 20 - 28 = 0` never underflows,
-    every 8-byte refill load ends at `≤ 18 ≤ 33` (≥ 15 bytes slack), and
+    the first post-match load ends at `≤ 18 ≤ 33`, and
     post-refill bits are restored to `[56, 63]`. -/
 theorem fastloop_subtable_length_match
     (b_lit adv_lit c_sub_len c_dist : Nat)
@@ -168,6 +169,149 @@ theorem fastloop_subtable_length_match
     omega
   · simp [h]
     omega
+
+/-- Bits consumed after the root table dispatch. A subtable entry has already
+    had its root width removed from the packed entry's shift count. -/
+inductive CodePath where
+  | direct (code : Nat)
+  | subtable (suffixBits : Nat)
+
+def CodePath.cost (p : CodePath) (root extra : Nat) : Nat :=
+  (match p with | .direct n => n | .subtable n => root + n) + extra
+
+def CodePath.valid (p : CodePath) (root : Nat) : Prop :=
+  match p with | .direct n => n ≤ root | .subtable n => n ≤ 15 - root
+
+def CodePath.guardAdvance (p : CodePath) (b : Nat) : Nat :=
+  match p with
+  | .direct _ => 0
+  | .subtable _ => if b < 48 then refillAdvance b else 0
+
+/-- One complete match iteration. The fourth root literal takes the separate
+    continue path in `fastloop_four_literals`. Here `used` is the sum of the
+    shifts of the preceding literal entries (each at most 11). Byte offsets are from
+    the loop head. Each load address uses the advance of its predecessor. -/
+theorem fastloop_match_refills
+    (b₀ lextra dextra : Nat) (literals : List Nat) (len dist : CodePath)
+    (hb : 56 ≤ b₀ ∧ b₀ ≤ 63) (hk : literals.length ≤ 3)
+    (hc : ∀ c ∈ literals, c ≤ 11)
+    (hl : len.valid 11) (hd : dist.valid 9) (hle : lextra ≤ 5) (hde : dextra ≤ 13) :
+    let used := literals.sum
+    let b := b₀ - used
+    let a₁ := if 2 ≤ literals.length then refillAdvance b else 0
+    let b₁ := b + 8 * a₁
+    let a₂ := len.guardAdvance b₁
+    let b₂ := b₁ + 8 * a₂
+    let cost := len.cost 11 lextra + dist.cost 9 dextra
+    let rem := b₂ - cost
+    let a₃ := if rem < 11 then refillAdvance rem else 0
+    let preload := rem + 8 * a₃
+    let finalOffset := a₁ + a₂ + a₃
+    used ≤ b₀ ∧ cost ≤ b₂ ∧
+      8 ≤ 18 ∧ a₁ + 8 ≤ 18 ∧ a₁ + a₂ + 8 ≤ 18 ∧ finalOffset + 8 ≤ 18 ∧
+      18 ≤ 33 ∧ 11 ≤ preload ∧ 56 ≤ refillBits preload ∧ refillBits preload ≤ 63 ∧
+      b₀ + 8 * (finalOffset + refillAdvance preload) = used + cost + refillBits preload := by
+  have hu : literals.sum ≤ 11 * literals.length := by
+    clear hk
+    induction literals with
+    | nil => decide
+    | cons c cs ih =>
+      have head := hc c (by simp)
+      have tail := ih (fun x hx => hc x (by simp [hx]))
+      simp only [List.sum_cons, List.length_cons]
+      omega
+  have hd' : dist.cost 9 dextra ≤ 28 := by
+    cases dist <;> simp [CodePath.valid, CodePath.cost] at * <;> omega
+  generalize dist.cost 9 dextra = distCost at hd' ⊢
+  cases len <;> simp only [CodePath.valid, CodePath.cost, CodePath.guardAdvance] at hl ⊢
+  all_goals unfold refillBits refillAdvance
+  all_goals split <;> (repeat' split) <;> omega
+
+/-- The two root masks and the low-bit extraction used by BZHI in both
+    subtables. The builder reserves a full power-of-two slice at each base. -/
+theorem fastloop_table_indices (w llBase llBits dBase dBits : Nat)
+    (hl : llBase + 2 ^ llBits ≤ 2560) (hd : dBase + 2 ^ dBits ≤ 768) :
+    (w &&& (2^11 - 1)) < 2560 ∧ (w &&& (2^9 - 1)) < 768 ∧
+    llBase + (w &&& (2^llBits - 1)) < 2560 ∧
+    dBase + (w &&& (2^dBits - 1)) < 768 := by
+  simp only [Nat.and_two_pow_sub_one_eq_mod]
+  have := Nat.mod_lt w (Nat.two_pow_pos llBits)
+  have := Nat.mod_lt w (Nat.two_pow_pos dBits)
+  omega
+
+/-- Successive unaligned stores begin at the sum of the preceding decoded
+    lengths, even when an entry represents just one literal. -/
+theorem fastloop_four_literal_stores (O dst a b c : Nat)
+    (ha : a ≤ 2) (hb : b ≤ 2) (hc : c ≤ 2) (hout : O + 355 ≤ dst) :
+    2 ≤ 8 ∧ a + 2 ≤ 8 ∧ a + b + 2 ≤ 8 ∧ a + b + c + 2 ≤ 8 ∧
+    8 ≤ 355 ∧ O + 8 ≤ dst := by omega
+
+/-- Both x86-64 decoders compare unsigned machine words after wrapping
+    subtraction. At distance zero the subtraction yields usize::MAX. -/
+theorem wrapping_distance_guard (dist limit : BitVec 64) :
+    dist - 1 < limit ↔ 1 ≤ dist.toNat ∧ dist.toNat ≤ limit.toNat := by
+  change (dist - 1).toNat < limit.toNat ↔ _
+  rw [BitVec.toNat_sub]
+  have := dist.isLt
+  have := limit.isLt
+  change (18446744073709551615 + dist.toNat) % 18446744073709551616 < limit.toNat ↔ _
+  omega
+
+/-- Offsets from the allocation base. The equality proves that `sub(dist)`
+    does not underflow. At each vector substep the source ends at or before
+    the current write cursor when the distance spans the vector width. -/
+theorem match_source_bounds (dist limit : BitVec 64) (H dst : Nat)
+    (hg : dist - 1 < limit) (hh : limit.toNat ≤ H) (hH : H + 16 ≤ dst) :
+    let d := dist.toNat
+    let src := H - d
+    src + d = H ∧ src < H ∧ src + 16 ≤ dst ∧
+    (∀ j width : Nat, width ≤ d → H + j ≤ dst →
+      src + j + width ≤ H + j ∧ src + j + width ≤ dst) ∧
+    (¬ (32 ≤ d) → d ≠ 1 → ¬ (16 ≤ d) →
+      2 ≤ d ∧ d < 16 ∧ 16 * d + 16 ≤ 16 * 16) := by
+  have := (wrapping_distance_guard dist limit).mp hg
+  dsimp only
+  refine ⟨by omega, by omega, by omega, ?_, ?_⟩
+  · intro j width hw hj
+    omega
+  · intro _ _ _
+    omega
+
+/-- The aligned 16-byte load uses one row of the 16-by-16 mask array. -/
+theorem small_dist_mask_load (base d : Nat) (halign : base % 16 = 0) (hd : d < 16) :
+    (base + 16*d) % 16 = 0 ∧ base + 16*d + 16 ≤ base + 256 := by omega
+
+/-- Both loads of an unrolled group (the second follows the first store).
+    The initial group starts at zero and every tail group starts at j < L.
+    Width is 32 for AVX2 and 16 for SSE2. The SSE2 single-step tail uses
+    the first inequality alone. -/
+theorem match_vector_reads (H d L j width dst : Nat)
+    (hd : d ≤ H) (hw : width ≤ d ∧ width ≤ 32)
+    (hj : j = 0 ∨ j < L) (hslack : H + L + 64 ≤ dst) :
+    let src := H - d + j
+    src + width ≤ H + j ∧ src + 2*width ≤ H + j + width ∧
+    src + width ≤ dst ∧ src + 2*width ≤ dst := by omega
+
+/-- Compose the zlib history/window test with the fastloop output guard.
+    The input width bound selects any executed 16- or 32-byte copy group. -/
+theorem fastloop_match_sources (dist window written : BitVec 64) (O L j width dst : Nat)
+    (hg : dist - 1 < min written window)
+    (hout : O + 355 ≤ dst) (hp : written.toNat ≤ O + 6) (hl : L ≤ 258)
+    (hj : j = 0 ∨ j < L) :
+    let H := written.toNat
+    let d := dist.toNat
+    let src := H - d
+    src + d = H ∧ src < H ∧ src + 16 ≤ dst ∧
+    (width ≤ d ∧ width ≤ 32 →
+      src + j + width ≤ H + j ∧ src + j + 2*width ≤ H + j + width ∧
+      src + j + width ≤ dst ∧ src + j + 2*width ≤ dst) ∧
+    (¬ (32 ≤ d) → d ≠ 1 → ¬ (16 ≤ d) →
+      2 ≤ d ∧ d < 16 ∧ 16*d + 16 ≤ 16*16) := by
+  have hlim : (min written window).toNat ≤ written.toNat := by
+    change (if written.toNat ≤ window.toNat then written else window).toNat ≤ written.toNat
+    split <;> omega
+  obtain ⟨hs, hp', hr, _, row⟩ := match_source_bounds dist _ _ dst hg hlim (by omega)
+  exact ⟨hs, hp', hr, fun hw => match_vector_reads _ _ _ _ _ _ (by omega) hw hj (by omega), row⟩
 
 /-! ## 3. Output Wild-Copy Bounds (`FASTLOOP_OUT_MARGIN = 354`) -/
 
@@ -249,8 +393,8 @@ theorem wildcopy_small_dist_bound
   all_goals simp [smallDistStep] at hstep_ne ⊢
   all_goals omega
 
-/-- Even without excluding `d ∈ {2, 4, 8}` (`s = 16`), the 16-byte tiled formula
-    satisfies `6 + s * ((L - 1) / s) + 16 ≤ 278 ≤ 355` (≥ 77 bytes slack). -/
+/-- The step=16 branch uses the 64-byte wild copy even for length three.
+    The other short distances use the stepped 16-byte stores. -/
 theorem wildcopy_small_dist_all_bound
     (O M dst_end d L : Nat)
     (hout : O + 355 ≤ dst_end)
@@ -258,12 +402,16 @@ theorem wildcopy_small_dist_all_bound
     (hd_lo : 2 ≤ d) (hd_hi : d < 16)
     (hL_lo : 3 ≤ L) (hL_hi : L ≤ 258) :
     let s := smallDistStep d
-    6 + s * ((L - 1) / s) + 16 ≤ 278 ∧
-    278 + 77 = 355 ∧
-    M + s * ((L - 1) / s) + 16 ≤ dst_end := by
-  rcases smallDistStep_cases d hd_lo hd_hi with
-    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
-    (simp [smallDistStep]; omega)
+    let bytes := if s = 16 then 64 * ((L + 63) / 64) else s * ((L - 1) / s) + 16
+    6 + bytes ≤ 326 ∧ M + bytes ≤ dst_end := by
+  dsimp only
+  split
+  · have h := wildcopy_64_bound O M dst_end L hout hlit hL_lo hL_hi
+    omega
+  · rename_i hstep
+    have h := wildcopy_small_dist_bound O M dst_end d L hout hlit hd_lo hd_hi hstep hL_lo hL_hi
+    dsimp only at h
+    omega
 
 /-! ## 4. Adler-32 AVX2 Chunk Bounds -/
 
@@ -307,5 +455,126 @@ theorem adler32_new_s2_u32_bound
 theorem adler32_lane_sum_u32_bound :
     172 * 255 * (32 * 33 / 2) = 23158080 ∧ 23158080 < 2 ^ 32 := by
   decide
+
+/-- One outer iteration preserves ptr+rem=len, makes progress, and validates
+    all four loads of each quad and each remaining single-block load. -/
+theorem adler_chunk_pointers (ptr rem len : Nat) (hinv : ptr + rem = len)
+    (hr : 32 ≤ rem) :
+    let blocks := min (rem / 32) maxBlocksPerChunk
+    let bytes := blocks * 32
+    1 ≤ blocks ∧ blocks ≤ 172 ∧ bytes ≤ rem ∧
+    (∀ i < blocks / 4, ∀ lane < 4, ptr + i*128 + lane*32 + 32 ≤ ptr + bytes) ∧
+    (∀ j, blocks / 4 * 4 ≤ j → j < blocks → ptr + j*32 + 32 ≤ ptr + bytes) ∧
+    ptr + bytes ≤ len ∧ ptr + bytes + (rem - bytes) = len ∧ rem - bytes < rem := by
+  dsimp [maxBlocksPerChunk]
+  refine ⟨by omega, by omega, by omega, ?_, ?_, by omega, by omega, by omega⟩
+  · intro i hi lane hlt
+    omega
+  · intro j _ hj
+    omega
+
+/-- At loop exit the nonempty scalar slice ends exactly at the allocation
+    end. An empty tail skips from_raw_parts. -/
+theorem adler_tail_slice (ptr rem len : Nat) (hinv : ptr + rem = len)
+    (hexit : ¬ 32 ≤ rem) (hn : 0 < rem) :
+    1 ≤ rem ∧ rem ≤ 31 ∧ ptr < len ∧ rem = len - ptr ∧
+    (∀ j < rem, ptr + j < len) := by
+  refine ⟨by omega, by omega, by omega, by omega, ?_⟩
+  intro j hj
+  omega
+
+/-- Running sum after n blocks. Applied twice, this accumulates the
+    pre-block sums used by v_s1_acc. -/
+def blockSum (sample : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | i + 1 => blockSum sample i + sample i
+
+/-- Four single updates equal the quad's two pair additions and SAD update. -/
+theorem adler_quad_acc (sample : Nat → Nat) (i : Nat) :
+    let s := blockSum sample
+    blockSum s (i+4) = blockSum s i + ((s i + s (i+1)) + (s (i+2) + s (i+3))) ∧
+    s (i+4) = s (i+3) + sample (i+3) := by
+  dsimp only
+  simp [blockSum, Nat.add_assoc]
+
+/-- Twice the prefix accumulator is bounded by cap*n*(n-1). Keeping
+    the diagonal term on the left avoids division and truncated subtraction. -/
+theorem adler_prefix_sums (sample : Nat → Nat) (cap n : Nat)
+    (h : ∀ i < n, sample i ≤ cap) :
+    blockSum sample n ≤ cap*n ∧
+    2 * blockSum (blockSum sample) n + cap*n ≤ cap*n*n := by
+  induction n with
+  | zero => simp [blockSum]
+  | succ n ih =>
+    have hp := ih (fun i hi => h i (by omega))
+    have hn := h n (by omega)
+    simp only [blockSum, Nat.mul_succ, Nat.add_mul]
+    omega
+
+/-- VPSADBW produces four sums of eight bytes. Its high 32-bit halves
+    (odd epi32 lanes) are zero. -/
+def sadLane (byte : Nat → Nat → Nat → UInt8) (lane i : Nat) : Nat :=
+  if lane % 2 = 0 then blockSum (fun j => (byte i (lane / 2) j).toNat) 8 else 0
+
+/-- Bounds for the actual four even lanes and four odd lanes of v_s1_acc,
+    including both u32 partial sums in hsum_epi32_u64. Nonnegative summands
+    also bound every intermediate pair addition. -/
+theorem adler_s1_acc_hsum (byte : Nat → Nat → Nat → UInt8) (n : Nat) (hn : n ≤ 172) :
+    let a := fun lane => blockSum (blockSum (sadLane byte lane)) n
+    (∀ lane, a lane ≤ 30000240) ∧
+    a 0 + a 4 + (a 2 + a 6) < 2^32 ∧ a 1 + a 5 + (a 3 + a 7) = 0 := by
+  intro a
+  have bounded (lane : Nat) : a lane ≤ 30000240 := by
+    have h := adler_prefix_sums (sadLane byte lane) 2040 n (by
+      intro i _
+      unfold sadLane
+      split
+      · exact (adler_prefix_sums _ 255 8 (fun j _ => by
+          have := (byte i (lane / 2) j).toBitVec.isLt
+          exact Nat.le_of_lt_succ this)).1
+      · omega)
+    -- The triangular expression increases up to n=172.
+    have hprod := Nat.mul_le_mul (Nat.mul_le_mul_left 2040 hn)
+      (show n - 1 ≤ 171 by omega)
+    cases n with
+    | zero => exact Nat.zero_le _
+    | succ k =>
+      simp only [Nat.succ_sub_one] at hprod
+      have hh := h.2
+      rw [Nat.mul_succ (2040 * (k + 1))] at hh
+      dsimp [a]
+      omega
+  have odd (lane : Nat) (hl : lane % 2 ≠ 0) : a lane = 0 := by
+    have h := adler_prefix_sums (sadLane byte lane) 0 n (by simp [sadLane, hl])
+    dsimp [a]
+    omega
+  exact ⟨bounded, by
+    have := bounded 0; have := bounded 4; have := bounded 2; have := bounded 6
+    omega, by simp [odd 1 (by decide), odd 5 (by decide), odd 3 (by decide), odd 7 (by decide)]⟩
+
+/-- The Rust reduction adds 32 times the sum of preceding block sums and
+    the per-block weighted sums (weights 32 through 1). Together they
+    satisfy the same triangular bound as the scalar byte recurrence. -/
+theorem adler_chunk_reduction (sad weighted : Nat → Nat) (blocks s1 s2 : Nat)
+    (hn : blocks ≤ 172) (hs1 : s1 < modAdler) (hs2 : s2 < modAdler)
+    (hb : ∀ i < blocks, sad i ≤ 32*255)
+    (hw : ∀ i < blocks, weighted i ≤ 528*255) :
+    let n := blocks * 32
+    let contribution := (blockSum (blockSum sad) blocks <<< 5) + blockSum weighted blocks
+    contribution ≤ 255 * (n * (n+1) / 2) ∧
+      s2 + s1*n + contribution ≤ 4223876400 ∧ 4223876400 < 2^32 := by
+  intro n contribution
+  have ha := (adler_prefix_sums _ _ _ hb).2
+  have hw' := (adler_prefix_sums _ _ _ hw).1
+  have hid : n * (n+1) = 1024 * (blocks * blocks) + 32 * blocks := by
+    simp [n, Nat.mul_add, Nat.mul_assoc, Nat.mul_comm, Nat.mul_left_comm]
+  have hc : contribution ≤ 255 * (n * (n+1) / 2) := by
+    dsimp [contribution]
+    rw [Nat.shiftLeft_eq, hid]
+    have heq : 32 * 255 * blocks * blocks = 8160 * (blocks * blocks) := Nat.mul_assoc ..
+    rw [heq] at ha
+    omega
+  have h := adler32_new_s2_u32_bound s1 s2 n hs1 hs2 (by dsimp [n, maxBlocksPerChunk]; omega)
+  exact ⟨hc, by omega, h.2⟩
 
 end BloscProofs.Zlib

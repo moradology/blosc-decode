@@ -1,3 +1,5 @@
+import BloscProofs.Zlib
+
 /-!
 # Zstandard 4-Stream Huffman (4X1 / 4X2) & Sequence Wild-Copy Invariants
 
@@ -78,6 +80,24 @@ theorem huf_batch_input_cursor_inductive
   have hb := huf_batch_input_cursor_bound p0 rem_p iters j hp8 hrem hiters hj
   omega
 
+/-- Normalization at entry can move the cursor back by at most one byte. -/
+theorem huf_initial_load (p bits n : Nat) (hlen : 8 ≤ n) (hp : p ≤ n - 8)
+    (hb : bits ≤ 8) :
+    let back := if 8 ≤ p then bits / 8 else 0
+    back ≤ p ∧ p - back + 8 ≤ n := by
+  split <;> omega
+
+/-- Every cursor from entry through exit stays below the initial load end.
+    Index zero covers the initial and exit loads of an empty batch. The
+    same invariant at exit supplies the upper bound for the next batch. -/
+theorem huf_cursor_load_end (p n : Nat) (d : Nat → Nat) (hp : p + 8 ≤ n) (j : Nat) :
+    cursorAfter p d j + 8 ≤ n := by
+  induction j with
+  | zero => exact hp
+  | succ i ih =>
+    simp only [cursorAfter]
+    omega
+
 /-- 4X1 output bound for arbitrary `j < iters`:
     with `o ≤ R - 5`, `R ≤ P`, and `iters ≤ (R - 5 - o) / 5 + 1`,
     every iteration `j < iters` writes 5 bytes ending at `o + 5 * j + 5 ≤ R ≤ P`. -/
@@ -155,10 +175,127 @@ theorem huf_sentinel_tzcnt_invariant
     tz5 / 8 ≤ 7 ∧ tz5 % 8 ≤ 7 := by
   omega
 
+/-- The actual machine-word lookup, valid before every step of either loop. -/
+theorem huf_word_index (c : BitVec 64) : (c >>> 53).toNat < 2048 :=
+  BitVec.toNat_ushiftRight_lt c 53 (by decide)
+
+/-- The set low bit survives the initial shift and all subsequent shifts
+    whose sum is s. Every lower bit is zero, so CTZ locates that very bit. -/
+theorem huf_word_sentinel (w : BitVec 64) (b s : Nat) (h : b + s ≤ 62) :
+    let c := ((w ||| 1#64) <<< b) <<< s
+    c.ctz.toNat = b + s ∧ (c >>> 53).toNat < 2048 := by
+  dsimp only
+  rw [← BitVec.shiftLeft_add]
+  let c := (w ||| 1#64) <<< (b + s)
+  change c.ctz.toNat = b + s ∧ _
+  have hbit : c.getLsbD (b + s) = true := by
+    simp [c, show b + s < 64 by omega]
+  have hnz : c ≠ 0 := by
+    intro hz
+    simp [hz] at hbit
+  refine ⟨Nat.le_antisymm ?_ ?_, huf_word_index c⟩
+  · apply Nat.le_of_not_gt
+    intro hlt
+    have := BitVec.getLsbD_false_of_lt_ctz hlt
+    simp [hbit] at this
+  · apply Nat.le_of_not_gt
+    intro hlt
+    have hfirst := BitVec.getLsbD_true_ctz_of_ne_zero hnz
+    simp [c, BitVec.getLsbD_shiftLeft, hlt] at hfirst
+
+/-- A packed Huffman entry contains the shift in its low byte. The x86
+    wrapping shift uses the low six bits. The symbol and length fields
+    above bit seven therefore do not change the shift. -/
+theorem huf_packed_shift (payload shift : Nat) (hs : shift ≤ 11) :
+    (payload * 256 + shift) % 64 = shift := by omega
+
+/-- Five successive shifts place the sentinel exactly where the reload's
+    trailing_zeros reads it; the resulting byte step and residual feed the
+    cursor and next word, respectively. -/
+theorem huf_five_word_steps (w : BitVec 64) (b s₁ s₂ s₃ s₄ s₅ : Nat)
+    (hb : b ≤ 7) (h₁ : s₁ ≤ 11) (h₂ : s₂ ≤ 11) (h₃ : s₃ ≤ 11)
+    (h₄ : s₄ ≤ 11) (h₅ : s₅ ≤ 11) :
+    let c := ((((((w ||| 1#64) <<< b) <<< s₁) <<< s₂) <<< s₃) <<< s₄) <<< s₅
+    c.ctz.toNat = b + s₁ + s₂ + s₃ + s₄ + s₅ ∧
+      c.ctz.toNat / 8 ≤ 7 ∧ c.ctz.toNat % 8 ≤ 7 := by
+  intro c
+  have h := (huf_word_sentinel w (b + s₁ + s₂ + s₃ + s₄) s₅ (by omega)).1
+  have heq : c.ctz.toNat = b + s₁ + s₂ + s₃ + s₄ + s₅ := by
+    simpa only [c, BitVec.shiftLeft_add] using h
+  omega
+
 /-! ## 4. Zstd Sequence Wild-Copy Slack Bounds -/
 
-/-- Unbounded Zstd sequence wild-copy bound for `d ≥ 32`, `d = 1`, and `step = 16`
-    (`d ∈ {2, 4, 8}`): for ANY `H`, ANY `M ≥ 3`, `E = H + M`, and `E + 64 ≤ block_limit`:
+/-- M is the match portion of E = O + L + M. Its positive lower bound
+    excludes the saturated-zero case of block_limit.saturating_sub(64). -/
+theorem zstd_fast_limit_slack (H M blockLimit : Nat) (hm : 3 ≤ M)
+    (hg : H + M ≤ blockLimit - 64) : H + M + 64 ≤ blockLimit := by omega
+
+/-- The padded path always transfers the first vector, even for L = 0.
+    For L > 32 the helper starts one vector later and copies ceil((L-32)/32)
+    more vectors. Bounds refer to the actual source and destination slices. -/
+theorem zstd_padded_literals (p O L M litsLen buf blockLimit : Nat)
+    (hsrc : p + L ≤ litsLen) (hpad : litsLen + 64 ≤ buf)
+    (hm : 3 ≤ M) (hg : O + L + M ≤ blockLimit - 64) :
+    p + 32 ≤ buf ∧ O + 32 ≤ blockLimit ∧
+    (32 < L →
+      let bytes := 32 * ((L - 32 + 31) / 32)
+      L ≤ 32 + bytes ∧ p + 32 + bytes ≤ buf ∧ O + 32 + bytes ≤ blockLimit) := by
+  have := zstd_fast_limit_slack (O + L) M blockLimit hm hg
+  dsimp only
+  omega
+
+/-- Each helper iteration starts at 32*j < rem. Its load/store ends
+    inside the rounded footprint, including the final partial vector. -/
+theorem zstd_literal_loop_step (j rem : Nat) (h : 32 * j < rem) :
+    32 * j + 32 ≤ 32 * ((rem + 31) / 32) ∧ 32 * ((rem + 31) / 32) ≤ rem + 31 := by
+  omega
+
+/-- With a raw literal slice Rust checks the 16-byte read, otherwise
+    selects rounded 32-byte copies when there is source slack or copies
+    exactly L bytes. A zero-length run may take the guarded 16-byte path. -/
+theorem zstd_raw_literals (p O L M litsLen buf blockLimit : Nat)
+    (hsrc : p + L ≤ litsLen) (hbuf : litsLen ≤ buf) (hm : 3 ≤ M)
+    (hg : O + L + M ≤ blockLimit - 64) :
+    let bytes := if L ≤ 16 ∧ p + 16 ≤ buf then 16
+      else if 0 < L then (if p + L + 32 ≤ buf then 32 * ((L + 31) / 32) else L)
+      else 0
+    L ≤ bytes ∧ p + bytes ≤ buf ∧ O + bytes ≤ blockLimit := by
+  have := zstd_fast_limit_slack (O + L) M blockLimit hm hg
+  dsimp only
+  split <;> (repeat' split) <;> omega
+
+/-- The window specialization takes min(H, window), and the other takes H.
+    A 32- or 16-byte read at offset j ends in the already written prefix
+    for that substep. The short shuffle reads 16 allocated bytes and indexes
+    an entire 16-byte row inside SMALL_DIST_SHUF. -/
+theorem zstd_match_sources (dist : BitVec 64) (H window M blockLimit : Nat) (checkWindow : Bool)
+    (hm : 3 ≤ M) (hg : H + M ≤ blockLimit - 64)
+    (guard : (dist - 1).toNat < (if checkWindow then min H window else H))
+    (hword : H < 2^64) :
+    let d := dist.toNat
+    let src := H - d
+    src + d = H ∧ src < H ∧ src + 16 ≤ blockLimit ∧
+    (∀ j width : Nat, j = 0 ∨ j < M → width ≤ d ∧ width ≤ 32 →
+      src + j + width ≤ H + j ∧ src + j + 2*width ≤ H + j + width ∧
+      src + j + width ≤ blockLimit ∧ src + j + 2*width ≤ blockLimit) ∧
+    (¬ (32 ≤ d) → ¬ (16 ≤ d) → d ≠ 1 →
+      2 ≤ d ∧ d < 16 ∧ 16 * d + 16 ≤ 16 * 16) := by
+  let limit := if checkWindow then min H window else H
+  have hlim : limit ≤ H := by dsimp [limit]; split <;> omega
+  have heq : (BitVec.ofNat 64 limit).toNat = limit :=
+    Nat.mod_eq_of_lt (by omega)
+  have hw : dist - 1 < BitVec.ofNat 64 limit := by
+    change (dist - 1).toNat < (BitVec.ofNat 64 limit).toNat
+    simpa only [heq] using guard
+  have hslack := zstd_fast_limit_slack H M blockLimit hm hg
+  obtain ⟨hs, hp, hr, _, hrow⟩ := BloscProofs.Zlib.match_source_bounds
+    dist (BitVec.ofNat 64 limit) H blockLimit hw (by omega) (by omega)
+  exact ⟨hs, hp, hr, fun j width hj hw =>
+    BloscProofs.Zlib.match_vector_reads H _ M j width blockLimit (by omega) hw hj hslack,
+    fun h₁ h₂ h₃ => hrow h₁ h₃ h₂⟩
+
+/-- Unbounded Zstd sequence wild-copy bound for `d ≥ 32` and `d = 1`: for ANY `H`, ANY `M ≥ 3`, `E = H + M`, and `E + 64 ≤ block_limit`:
     `H + 64 * ((M + 63) / 64) ≤ E + 63 < block_limit` (≥ 1 byte slack). -/
 theorem zstd_wildcopy_64_bound
     (H M block_limit : Nat)
@@ -197,5 +334,15 @@ theorem zstd_wildcopy_small_dist_bound
     H + s * ((M - 1) / s) + 16 < block_limit := by
   have hmul : s * ((M - 1) / s) ≤ M - 1 := Nat.mul_div_le (M - 1) s
   omega
+
+/-- In the step=16 shuffle branch the first 32-byte store is unconditional,
+    the second runs only for M > 32, then the loop writes 64 bytes per trip. -/
+theorem zstd_shuffle_step16_stores (H M limit : Nat) (hm : 3 ≤ M)
+    (hg : H + M ≤ limit - 64) :
+    let bytes := if M ≤ 32 then 32 else 64 * ((M + 63) / 64)
+    M ≤ bytes ∧ H + bytes ≤ limit := by
+  have := zstd_fast_limit_slack H M limit hm hg
+  dsimp only
+  split <;> omega
 
 end BloscProofs.ZstdHufAndSeq
