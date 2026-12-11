@@ -30,6 +30,7 @@ include = [
     "/src/zlib/simd.rs",
     "/src/zlib/tests.rs",
     "/src/zstd.rs",
+    "/src/zstd/simd.rs",
     "/src/zstd/tests.rs",
     "/tests/fixtures/",
 ]

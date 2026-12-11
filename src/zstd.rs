@@ -1,5 +1,6 @@
 //! Pure-Rust RFC 8878 Zstandard frame decoder: one-shot, allocation-free in steady state,
-//! `no_std + alloc`, and `#![forbid(unsafe_code)]`.
+//! `no_std + alloc`, and `#![forbid(unsafe_code)]` by default (with opt-in `simd`
+//! runtime-dispatched AVX2+BMI1+BMI2 acceleration on `x86_64`).
 //!
 //! This is the decoder behind Blosc's `zstd` sub-codec, exposed for formats that store
 //! plain Zstandard frames (Parquet, Zarr v3 `zstd`, Arrow IPC, TIFF, ...). Frames are
@@ -48,14 +49,20 @@
 //!
 //! # Implementation notes
 //!
-//! Literals use a 4-stream interleaved Huffman decoder with 11-bit single-symbol tables.
+//! Literals use a 4-stream interleaved Huffman decoder with 11-bit single-symbol tables
+//! (5 symbols per reload with sentinel-bit tracking; opt-in `simd` adds an AVX2+BMI1+BMI2
+//! fastloop on `x86_64`), and zero-sequence blocks decode directly into `dst`.
 //! Sequences are decoded and executed in one fused loop (no intermediate sequence buffer)
 //! that reads each sequence with a single 8-byte bitstream reload and copies literals and
-//! matches with 16-byte wild copies while it is far from the end of the block; everything
-//! near the end of the block or out of the ordinary takes an exactly bounds-checked path.
-//! Raw literals are read in place from the input, so they cost no copy and no allocation.
+//! matches with 16/32-byte wild copies (or AVX2+BMI2 with `feature = "simd"` on `x86_64`)
+//! while far from the end of the block; everything near the end of the block or out of the
+//! ordinary takes an exactly bounds-checked path. Raw literals are read in place from the
+//! input, so they cost no copy and no allocation.
 
 use alloc::vec::Vec;
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+mod simd;
 
 #[cfg(test)]
 mod tests;
@@ -903,6 +910,8 @@ enum LiteralsSource<'a> {
     Raw(&'a [u8], usize),
     /// RLE or Huffman literals decoded into `ZstdScratch::literals_buf[..len]`.
     Scratch(usize),
+    /// Zero-sequence block whose literals were decoded/copied directly into `dst[out_pos..]`.
+    Direct(usize),
 }
 
 fn decode_compressed_block(
@@ -917,15 +926,20 @@ fn decode_compressed_block(
     if block_src.is_empty() {
         return Err(Error::Malformed);
     }
-    let (lits, seq_offset) = decode_literals(block_src, block_max_size, scratch)?;
+    let (lits_src, seq_offset) =
+        decode_literals(block_src, block_max_size, &mut dst[out_pos..], scratch)?;
+    if let LiteralsSource::Direct(lit_len) = lits_src {
+        return Ok(out_pos + lit_len);
+    }
     let seq_src = &block_src[seq_offset..];
     let (num_seq, bitstream_offset) = parse_sequences_header(seq_src, &mut scratch.seq)?;
 
     if num_seq == 0 {
         // Literals only: copy them straight to the output.
-        let lits = match lits {
+        let lits = match lits_src {
             LiteralsSource::Raw(lits, len) => &lits[..len],
             LiteralsSource::Scratch(len) => &scratch.literals_buf[..len],
+            LiteralsSource::Direct(_) => unreachable!(),
         };
         let Some(out) = dst.get_mut(out_pos..out_pos + lits.len()) else {
             return Err(Error::OutputTooSmall);
@@ -934,34 +948,79 @@ fn decode_compressed_block(
         return Ok(out_pos + lits.len());
     }
 
-    // Raw literals are read in place: the fastloop's 16-byte wild literal copies over-read
-    // into the sequences section that follows them, and `lits_fast_end` sends any literal run
-    // ending less than 16 bytes before the end of the block to the exact path.
-    let (lits, lits_len) = match lits {
-        LiteralsSource::Raw(lits, len) => (lits, len),
-        LiteralsSource::Scratch(len) => (scratch.literals_buf.as_slice(), len),
-    };
-    let limits = SeqLimits {
-        lits_len,
-        lits_fast_end: lits.len().saturating_sub(15).min(lits_len + 1),
-        block_limit: out_pos.saturating_add(block_max_size).min(dst.len()),
-        max_offset: usize::try_from(window_size).unwrap_or(usize::MAX),
-    };
-    execute_sequences(
-        &seq_src[bitstream_offset..],
-        num_seq,
-        lits,
-        dst,
-        out_pos,
-        limits,
-        rep,
-        &scratch.seq,
-    )
+    let max_offset = usize::try_from(window_size).unwrap_or(usize::MAX);
+    let check_window = max_offset < dst.len();
+    let block_limit = out_pos.saturating_add(block_max_size).min(dst.len());
+
+    match lits_src {
+        LiteralsSource::Raw(lits, lits_len) => {
+            let limits = SeqLimits {
+                lits_len,
+                block_limit,
+                max_offset,
+            };
+            if check_window {
+                execute_sequences::<false, true>(
+                    &seq_src[bitstream_offset..],
+                    num_seq,
+                    lits,
+                    dst,
+                    out_pos,
+                    limits,
+                    rep,
+                    &scratch.seq,
+                )
+            } else {
+                execute_sequences::<false, false>(
+                    &seq_src[bitstream_offset..],
+                    num_seq,
+                    lits,
+                    dst,
+                    out_pos,
+                    limits,
+                    rep,
+                    &scratch.seq,
+                )
+            }
+        }
+        LiteralsSource::Scratch(lits_len) => {
+            let limits = SeqLimits {
+                lits_len,
+                block_limit,
+                max_offset,
+            };
+            if check_window {
+                execute_sequences::<true, true>(
+                    &seq_src[bitstream_offset..],
+                    num_seq,
+                    &scratch.literals_buf,
+                    dst,
+                    out_pos,
+                    limits,
+                    rep,
+                    &scratch.seq,
+                )
+            } else {
+                execute_sequences::<true, false>(
+                    &seq_src[bitstream_offset..],
+                    num_seq,
+                    &scratch.literals_buf,
+                    dst,
+                    out_pos,
+                    limits,
+                    rep,
+                    &scratch.seq,
+                )
+            }
+        }
+        LiteralsSource::Direct(_) => unreachable!(),
+    }
 }
 
 fn decode_literals<'a>(
     src: &'a [u8],
     block_max_size: usize,
+    dst_rem: &mut [u8],
     scratch: &mut ZstdScratch,
 ) -> Result<(LiteralsSource<'a>, usize), Error> {
     let b0 = src[0];
@@ -996,6 +1055,13 @@ fn decode_literals<'a>(
                 let end = hdr_len + regen_size;
                 if end > src.len() {
                     return Err(Error::Malformed);
+                }
+                if src.len() == end + 1 && src[end] == 0 {
+                    let Some(out_slice) = dst_rem.get_mut(..regen_size) else {
+                        return Err(Error::OutputTooSmall);
+                    };
+                    out_slice.copy_from_slice(&src[hdr_len..end]);
+                    return Ok((LiteralsSource::Direct(regen_size), end));
                 }
                 Ok((LiteralsSource::Raw(&src[hdr_len..], regen_size), end))
             } else {
@@ -1060,22 +1126,28 @@ fn decode_literals<'a>(
                 return Err(Error::Malformed);
             }
 
-            scratch.prepare_literals_buf(regen_size);
-            if single_stream {
-                huf_decode_1stream(
-                    comp_data,
-                    &mut scratch.literals_buf[..regen_size],
-                    &scratch.huf_table,
-                )?;
+            let is_zero_seq = src.len() == end + 1 && src[end] == 0;
+            let out_buf: &mut [u8] = if is_zero_seq {
+                let Some(out_slice) = dst_rem.get_mut(..regen_size) else {
+                    return Err(Error::OutputTooSmall);
+                };
+                out_slice
             } else {
-                huf_decode_4streams(
-                    comp_data,
-                    &mut scratch.literals_buf[..regen_size],
-                    &scratch.huf_table,
-                )?;
+                scratch.prepare_literals_buf(regen_size);
+                &mut scratch.literals_buf[..regen_size]
+            };
+
+            if single_stream {
+                huf_decode_1stream(comp_data, out_buf, &scratch.huf_table)?;
+            } else {
+                huf_decode_4streams(comp_data, out_buf, &scratch.huf_table)?;
             }
 
-            Ok((LiteralsSource::Scratch(regen_size), end))
+            if is_zero_seq {
+                Ok((LiteralsSource::Direct(regen_size), end))
+            } else {
+                Ok((LiteralsSource::Scratch(regen_size), end))
+            }
         }
         _ => unreachable!(),
     }
@@ -1431,111 +1503,150 @@ fn huf_decode_4streams(
         return Err(Error::Malformed);
     }
 
-    let (d0, rest) = dst.split_at_mut(part);
-    let (d1, rest) = rest.split_at_mut(part);
-    let (d2, d3) = rest.split_at_mut(part);
-
     let mut b0 = BackBitReader::new(in0)?;
     let mut b1 = BackBitReader::new(in1)?;
     let mut b2 = BackBitReader::new(in2)?;
     let mut b3 = BackBitReader::new(in3)?;
 
     let mut op = 0usize;
-    let fast_limit = d3.len();
+    let fast_limit = total - 3 * part;
 
-    // Hot 4-stream interleaved x 4-unrolled loop (16 output bytes per reload cycle).
-    while op + 4 <= fast_limit && b0.ptr >= 8 && b1.ptr >= 8 && b2.ptr >= 8 && b3.ptr >= 8 {
-        let mut c0 = b0.container << (b0.bits_consumed & 63);
-        let mut c1 = b1.container << (b1.bits_consumed & 63);
-        let mut c2 = b2.container << (b2.bits_consumed & 63);
-        let mut c3 = b3.container << (b3.bits_consumed & 63);
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if fast_limit >= 5 && simd::has_avx2_bmi2() {
+        // SAFETY: `simd::has_avx2_bmi2()` verified AVX2, BMI1, and BMI2 support,
+        // `3 * part <= dst.len()`, and `b0..b3` were initialized by `BackBitReader::new`.
+        op = unsafe {
+            simd::huf_decode_4streams_x1_avx2(
+                in0,
+                in1,
+                in2,
+                in3,
+                &mut b0.ptr,
+                &mut b0.container,
+                &mut b0.bits_consumed,
+                &mut b1.ptr,
+                &mut b1.container,
+                &mut b1.bits_consumed,
+                &mut b2.ptr,
+                &mut b2.container,
+                &mut b2.bits_consumed,
+                &mut b3.ptr,
+                &mut b3.container,
+                &mut b3.bits_consumed,
+                dst,
+                part,
+                table,
+            )
+        };
+        let (d0, rest) = dst.split_at_mut(part);
+        let (d1, rest) = rest.split_at_mut(part);
+        let (d2, d3) = rest.split_at_mut(part);
+        huf_decode_tail(&mut b0, &mut d0[op..], table)?;
+        huf_decode_tail(&mut b1, &mut d1[op..], table)?;
+        huf_decode_tail(&mut b2, &mut d2[op..], table)?;
+        huf_decode_tail(&mut b3, &mut d3[op..], table)?;
+        return Ok(());
+    }
 
-        // Symbol 0 across all 4 streams
-        let e00 = table[(c0 >> 53) as usize];
-        let e10 = table[(c1 >> 53) as usize];
-        let e20 = table[(c2 >> 53) as usize];
-        let e30 = table[(c3 >> 53) as usize];
-        let n00 = (e00 & 0xFF) as u32;
-        let n10 = (e10 & 0xFF) as u32;
-        let n20 = (e20 & 0xFF) as u32;
-        let n30 = (e30 & 0xFF) as u32;
-        c0 <<= n00;
-        c1 <<= n10;
-        c2 <<= n20;
-        c3 <<= n30;
+    let (d0, rest) = dst.split_at_mut(part);
+    let (d1, rest) = rest.split_at_mut(part);
+    let (d2, d3) = rest.split_at_mut(part);
 
-        // Symbol 1
-        let e01 = table[(c0 >> 53) as usize];
-        let e11 = table[(c1 >> 53) as usize];
-        let e21 = table[(c2 >> 53) as usize];
-        let e31 = table[(c3 >> 53) as usize];
-        let n01 = (e01 & 0xFF) as u32;
-        let n11 = (e11 & 0xFF) as u32;
-        let n21 = (e21 & 0xFF) as u32;
-        let n31 = (e31 & 0xFF) as u32;
-        c0 <<= n01;
-        c1 <<= n11;
-        c2 <<= n21;
-        c3 <<= n31;
-
-        // Symbol 2
-        let e02 = table[(c0 >> 53) as usize];
-        let e12 = table[(c1 >> 53) as usize];
-        let e22 = table[(c2 >> 53) as usize];
-        let e32 = table[(c3 >> 53) as usize];
-        let n02 = (e02 & 0xFF) as u32;
-        let n12 = (e12 & 0xFF) as u32;
-        let n22 = (e22 & 0xFF) as u32;
-        let n32 = (e32 & 0xFF) as u32;
-        c0 <<= n02;
-        c1 <<= n12;
-        c2 <<= n22;
-        c3 <<= n32;
-
-        // Symbol 3
-        let e03 = table[(c0 >> 53) as usize];
-        let e13 = table[(c1 >> 53) as usize];
-        let e23 = table[(c2 >> 53) as usize];
-        let e33 = table[(c3 >> 53) as usize];
-        let n03 = (e03 & 0xFF) as u32;
-        let n13 = (e13 & 0xFF) as u32;
-        let n23 = (e23 & 0xFF) as u32;
-        let n33 = (e33 & 0xFF) as u32;
-
-        d0[op..op + 4].copy_from_slice(&[
-            (e00 >> 8) as u8,
-            (e01 >> 8) as u8,
-            (e02 >> 8) as u8,
-            (e03 >> 8) as u8,
-        ]);
-        d1[op..op + 4].copy_from_slice(&[
-            (e10 >> 8) as u8,
-            (e11 >> 8) as u8,
-            (e12 >> 8) as u8,
-            (e13 >> 8) as u8,
-        ]);
-        d2[op..op + 4].copy_from_slice(&[
-            (e20 >> 8) as u8,
-            (e21 >> 8) as u8,
-            (e22 >> 8) as u8,
-            (e23 >> 8) as u8,
-        ]);
-        d3[op..op + 4].copy_from_slice(&[
-            (e30 >> 8) as u8,
-            (e31 >> 8) as u8,
-            (e32 >> 8) as u8,
-            (e33 >> 8) as u8,
-        ]);
-        op += 4;
-
-        b0.bits_consumed += n00 + n01 + n02 + n03;
-        b1.bits_consumed += n10 + n11 + n12 + n13;
-        b2.bits_consumed += n20 + n21 + n22 + n23;
-        b3.bits_consumed += n30 + n31 + n32 + n33;
+    // Normalize initial `bits_consumed` (`1..=8`) to `0..=7` so sentinel-bit containers
+    // can safely decode 5 symbols/stream (`7 + 5*11 = 62 < 64`, 20 bytes per reload).
+    if b0.ptr >= 8 {
         b0.reload_fast();
+    }
+    if b1.ptr >= 8 {
         b1.reload_fast();
+    }
+    if b2.ptr >= 8 {
         b2.reload_fast();
+    }
+    if b3.ptr >= 8 {
         b3.reload_fast();
+    }
+
+    if b0.bits_consumed <= 7
+        && b1.bits_consumed <= 7
+        && b2.bits_consumed <= 7
+        && b3.bits_consumed <= 7
+    {
+        let mut c0 = (b0.container | 1).wrapping_shl(b0.bits_consumed);
+        let mut c1 = (b1.container | 1).wrapping_shl(b1.bits_consumed);
+        let mut c2 = (b2.container | 1).wrapping_shl(b2.bits_consumed);
+        let mut c3 = (b3.container | 1).wrapping_shl(b3.bits_consumed);
+
+        macro_rules! safe_step_x1 {
+            ($c:ident) => {{
+                let e = table[($c >> 53) as usize];
+                $c = $c.wrapping_shl(u32::from(e));
+                (e >> 8) as u8
+            }};
+        }
+
+        // Hot 4-stream interleaved x 5-unrolled loop (20 output bytes per reload cycle).
+        while op + 5 <= fast_limit && b0.ptr >= 8 && b1.ptr >= 8 && b2.ptr >= 8 && b3.ptr >= 8 {
+            let s00 = safe_step_x1!(c0);
+            let s10 = safe_step_x1!(c1);
+            let s20 = safe_step_x1!(c2);
+            let s30 = safe_step_x1!(c3);
+
+            let s01 = safe_step_x1!(c0);
+            let s11 = safe_step_x1!(c1);
+            let s21 = safe_step_x1!(c2);
+            let s31 = safe_step_x1!(c3);
+
+            let s02 = safe_step_x1!(c0);
+            let s12 = safe_step_x1!(c1);
+            let s22 = safe_step_x1!(c2);
+            let s32 = safe_step_x1!(c3);
+
+            let s03 = safe_step_x1!(c0);
+            let s13 = safe_step_x1!(c1);
+            let s23 = safe_step_x1!(c2);
+            let s33 = safe_step_x1!(c3);
+
+            let s04 = safe_step_x1!(c0);
+            let s14 = safe_step_x1!(c1);
+            let s24 = safe_step_x1!(c2);
+            let s34 = safe_step_x1!(c3);
+
+            d0[op..op + 5].copy_from_slice(&[s00, s01, s02, s03, s04]);
+            d1[op..op + 5].copy_from_slice(&[s10, s11, s12, s13, s14]);
+            d2[op..op + 5].copy_from_slice(&[s20, s21, s22, s23, s24]);
+            d3[op..op + 5].copy_from_slice(&[s30, s31, s32, s33, s34]);
+            op += 5;
+
+            let tz0 = c0.trailing_zeros();
+            b0.ptr -= (tz0 >> 3) as usize;
+            let k0: [u8; 8] = b0.src[b0.ptr..b0.ptr + 8].try_into().unwrap();
+            b0.container = u64::from_le_bytes(k0);
+            c0 = (b0.container | 1).wrapping_shl(tz0 & 7);
+
+            let tz1 = c1.trailing_zeros();
+            b1.ptr -= (tz1 >> 3) as usize;
+            let k1: [u8; 8] = b1.src[b1.ptr..b1.ptr + 8].try_into().unwrap();
+            b1.container = u64::from_le_bytes(k1);
+            c1 = (b1.container | 1).wrapping_shl(tz1 & 7);
+
+            let tz2 = c2.trailing_zeros();
+            b2.ptr -= (tz2 >> 3) as usize;
+            let k2: [u8; 8] = b2.src[b2.ptr..b2.ptr + 8].try_into().unwrap();
+            b2.container = u64::from_le_bytes(k2);
+            c2 = (b2.container | 1).wrapping_shl(tz2 & 7);
+
+            let tz3 = c3.trailing_zeros();
+            b3.ptr -= (tz3 >> 3) as usize;
+            let k3: [u8; 8] = b3.src[b3.ptr..b3.ptr + 8].try_into().unwrap();
+            b3.container = u64::from_le_bytes(k3);
+            c3 = (b3.container | 1).wrapping_shl(tz3 & 7);
+        }
+
+        b0.bits_consumed = c0.trailing_zeros();
+        b1.bits_consumed = c1.trailing_zeros();
+        b2.bits_consumed = c2.trailing_zeros();
+        b3.bits_consumed = c3.trailing_zeros();
     }
 
     huf_decode_tail(&mut b0, &mut d0[op..], table)?;
@@ -1935,10 +2046,6 @@ fn parse_sequences_header(src: &[u8], tables: &mut SeqTables) -> Result<(usize, 
 struct SeqLimits {
     /// Number of valid literal bytes at the start of the literals slice.
     lits_len: usize,
-    /// Exclusive bound on the literal end position the fastloop accepts:
-    /// `min(lits_len + 1, lits.len() - 15)` (0 if `lits.len() < 16`), so its 16-byte wild
-    /// copies stay inside the literals slice.
-    lits_fast_end: usize,
     /// End of this block's output: `min(block start + Block_Maximum_Size, dst.len())`.
     block_limit: usize,
     /// Largest match offset the frame window allows.
@@ -1954,8 +2061,9 @@ struct Sequence {
 }
 
 /// Output bytes of headroom the fastloop requires past the end of a sequence. Its wild
-/// copies write at most 16 bytes past the end of a literal run or match.
-const FASTLOOP_OUT_SLACK: usize = 32;
+/// copies (including 64-byte unrolled AVX2 match loops) write at most 64 bytes past
+/// `seq_end`.
+const FASTLOOP_OUT_SLACK: usize = 64;
 
 /// The `n` (`0..=63`) most significant bits of `x`.
 #[inline(always)]
@@ -2109,7 +2217,7 @@ fn execute_sequence_exact(
 /// invalid sequences) goes through the exactly-checked [`execute_sequence_exact`].
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn execute_sequences(
+fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
     bitstream: &[u8],
     num_seq: usize,
     lits: &[u8],
@@ -2120,8 +2228,7 @@ fn execute_sequences(
     t: &SeqTables,
 ) -> Result<usize, Error> {
     debug_assert!(limits.lits_len <= lits.len());
-    debug_assert!(limits.lits_fast_end <= limits.lits_len + 1);
-    debug_assert!(limits.lits_fast_end == 0 || limits.lits_fast_end + 15 <= lits.len());
+    debug_assert!(!HAS_LIT_SLACK || lits.len() >= limits.lits_len + LITERALS_SLACK);
     let mut br = BackBitReader::new(bitstream)?;
     if br.bits_remaining() < isize::from(t.ll.log) + isize::from(t.of.log) + isize::from(t.ml.log) {
         return Err(Error::Malformed);
@@ -2135,10 +2242,57 @@ fn execute_sequences(
     let mut seqs_left = num_seq;
     let fast_limit = limits.block_limit.saturating_sub(FASTLOOP_OUT_SLACK);
 
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if seqs_left > 1 && br.ptr >= 8 && out_pos <= fast_limit && simd::has_avx2_bmi2() {
+        let mut st = simd::SeqFastState {
+            seq_idx: 0,
+            br_ptr: br.ptr,
+            br_container: br.container,
+            br_bits: br.bits_consumed,
+            lit_pos,
+            out_pos,
+            rep0: reps[0],
+            rep1: reps[1],
+            rep2: reps[2],
+            ll_state,
+            of_state,
+            ml_state,
+        };
+        // SAFETY: `simd::has_avx2_bmi2()` verified AVX2, BMI1, and BMI2 support, `br.ptr`
+        // was initialized by `BackBitReader::new`, `fast_limit <= dst.len().saturating_sub(64)`,
+        // and when `HAS_LIT_SLACK` is true `lits.len() >= limits.lits_len + 64`.
+        unsafe {
+            simd::execute_sequences_avx2::<HAS_LIT_SLACK, CHECK_WINDOW>(
+                bitstream,
+                num_seq - 1,
+                lits,
+                limits.lits_len,
+                dst,
+                limits.block_limit,
+                fast_limit,
+                limits.max_offset,
+                &t.ll.entries,
+                &t.of.entries,
+                &t.ml.entries,
+                &mut st,
+            )?;
+        }
+        seqs_left = num_seq - st.seq_idx;
+        br.ptr = st.br_ptr;
+        br.container = st.br_container;
+        br.bits_consumed = st.br_bits;
+        lit_pos = st.lit_pos;
+        out_pos = st.out_pos;
+        reps = [st.rep0, st.rep1, st.rep2];
+        ll_state = st.ll_state;
+        of_state = st.of_state;
+        ml_state = st.ml_state;
+    }
+
     // Every iteration but a block's last sequence reloads 8 bytes, so it needs `ptr >= 8`;
     // `bits_consumed <= 7` after the reload leaves 57 bits for at most 31 extra bits plus
     // 9 + 9 + 8 state bits.
-    while seqs_left > 1 && br.ptr >= 8 {
+    while seqs_left > 1 && br.ptr >= 8 && out_pos <= fast_limit {
         let ll_e = t.ll.entries[ll_state & ((1 << LL_MAX_LOG) - 1)];
         let of_e = t.of.entries[of_state & ((1 << OF_MAX_LOG) - 1)];
         let ml_e = t.ml.entries[ml_state & ((1 << ML_MAX_LOG) - 1)];
@@ -2199,9 +2353,14 @@ fn execute_sequences(
         let lit_end = lit_pos + lit_len;
         let match_start = out_pos + lit_len;
         let seq_end = match_start + match_len;
-        if lit_end >= limits.lits_fast_end
+        let max_lookback = if CHECK_WINDOW {
+            match_start.min(limits.max_offset)
+        } else {
+            match_start
+        };
+        if lit_end > limits.lits_len
             || seq_end > fast_limit
-            || offset.wrapping_sub(1) >= match_start.min(limits.max_offset)
+            || offset.wrapping_sub(1) >= max_lookback
         {
             let seq = Sequence {
                 lit_len,
@@ -2212,26 +2371,90 @@ fn execute_sequences(
             continue;
         }
 
-        // Literals: one 16-byte wild copy covers almost all runs.
-        dst[out_pos..out_pos + 16].copy_from_slice(&lits[lit_pos..lit_pos + 16]);
-        let mut i = 16;
-        while i < lit_len {
-            dst[out_pos + i..out_pos + i + 16]
-                .copy_from_slice(&lits[lit_pos + i..lit_pos + i + 16]);
-            i += 16;
+        // Literals: 16/32-byte wild copies when `HAS_LIT_SLACK`, else guarded 16B/exact copy.
+        if HAS_LIT_SLACK {
+            if lit_len <= 16 {
+                dst[out_pos..out_pos + 16].copy_from_slice(&lits[lit_pos..lit_pos + 16]);
+            } else {
+                let mut s = lit_pos;
+                let mut d = out_pos;
+                while d < match_start {
+                    dst[d..d + 32].copy_from_slice(&lits[s..s + 32]);
+                    s += 32;
+                    d += 32;
+                }
+            }
+        } else if lit_len <= 16 && lit_pos + 16 <= lits.len() {
+            dst[out_pos..out_pos + 16].copy_from_slice(&lits[lit_pos..lit_pos + 16]);
+        } else if lit_len > 0 {
+            dst[out_pos..match_start].copy_from_slice(&lits[lit_pos..lit_end]);
         }
         lit_pos = lit_end;
 
-        // Match: 16-byte chunks never overlap their source once `offset >= 16`.
-        if offset >= 16 {
-            let mut src = match_start - offset;
-            let mut op = match_start;
-            loop {
-                dst.copy_within(src..src + 16, op);
-                op += 16;
-                src += 16;
-                if op >= seq_end {
-                    break;
+        // Match: 32-byte/16-byte wild copies for non-overlapping offsets, specialized RLE/small
+        // patterns for power-of-two offsets, and general short-offset overlap copy otherwise.
+        if offset >= 32 {
+            let mut m = match_start - offset;
+            dst.copy_within(m..m + 32, match_start);
+            if match_len > 32 {
+                let mut d = match_start + 32;
+                m += 32;
+                while d < seq_end {
+                    dst.copy_within(m..m + 32, d);
+                    m += 32;
+                    d += 32;
+                }
+            }
+        } else if offset >= 16 {
+            let mut m = match_start - offset;
+            dst.copy_within(m..m + 16, match_start);
+            if match_len > 16 {
+                let mut d = match_start + 16;
+                m += 16;
+                while d < seq_end {
+                    dst.copy_within(m..m + 16, d);
+                    m += 16;
+                    d += 16;
+                }
+            }
+        } else if offset == 1 {
+            let fill = if lit_len > 0 {
+                lits[lit_end - 1]
+            } else {
+                dst[match_start - 1]
+            };
+            let p32 = [fill; 32];
+            dst[match_start..match_start + 32].copy_from_slice(&p32);
+            if match_len > 32 {
+                let mut d = match_start + 32;
+                while d < seq_end {
+                    dst[d..d + 32].copy_from_slice(&p32);
+                    d += 32;
+                }
+            }
+        } else if offset == 2 || offset == 4 || offset == 8 {
+            let m = match_start - offset;
+            let mut p16 = [0u8; 16];
+            if offset == 2 {
+                let (a, b) = (dst[m], dst[m + 1]);
+                p16 = [a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b];
+            } else if offset == 4 {
+                let src4 = [dst[m], dst[m + 1], dst[m + 2], dst[m + 3]];
+                p16[0..4].copy_from_slice(&src4);
+                p16[4..8].copy_from_slice(&src4);
+                p16[8..12].copy_from_slice(&src4);
+                p16[12..16].copy_from_slice(&src4);
+            } else {
+                let src8: [u8; 8] = dst[m..m + 8].try_into().unwrap();
+                p16[0..8].copy_from_slice(&src8);
+                p16[8..16].copy_from_slice(&src8);
+            }
+            dst[match_start..match_start + 16].copy_from_slice(&p16);
+            if match_len > 16 {
+                let mut d = match_start + 16;
+                while d < seq_end {
+                    dst[d..d + 16].copy_from_slice(&p16);
+                    d += 16;
                 }
             }
         } else {
