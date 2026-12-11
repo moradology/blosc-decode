@@ -1228,8 +1228,8 @@ fn kani_shuffle_unbitshuffle_tiled_planes_4_neon() {
 }
 
 /// Executes real `zlib::simd_neon::adler32_neon` across `0..=100` bytes (`len % 16 <= 4`),
-/// covering the 32-byte 2x-unrolled NEON pair loop, the 16-byte odd-block tail, and the
-/// `< 16`-byte scalar tail.
+/// covering the 16-byte partial first row, 32-byte column accumulation,
+/// weighted reduction, and scalar tail.
 #[cfg(all(feature = "zlib", feature = "simd"))]
 #[kani::proof]
 #[kani::unwind(6)]

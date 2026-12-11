@@ -239,6 +239,13 @@ mod kani_shims {
         b
     }
     #[inline(always)]
+    pub(crate) fn _mm256_permute4x64_epi64<const IMM8: i32>(a: __m256i) -> __m256i {
+        let (lanes, _) = a.0.as_chunks::<8>();
+        let lane = |shift: i32| lanes[((IMM8 >> shift) & 3) as usize];
+        // SAFETY: Four eight-byte lanes have exactly the layout of 32 bytes.
+        __m256i(unsafe { core::mem::transmute([lane(0), lane(2), lane(4), lane(6)]) })
+    }
+    #[inline(always)]
     pub(crate) fn _mm256_permute2x128_si256<const IMM8: i32>(a: __m256i, _b: __m256i) -> __m256i {
         a
     }
@@ -447,6 +454,72 @@ pub(crate) mod neon {
         }
 
         // --------------------------------------------------------------------
+        // Exact, loop-free widening arithmetic for the Adler-32 columns.
+        #[derive(Copy, Clone)]
+        #[repr(align(8))]
+        pub(crate) struct uint16x4_t([u16; 4]);
+
+        #[inline(always)]
+        pub(crate) unsafe fn vld1_u16(ptr: *const u16) -> uint16x4_t {
+            // SAFETY: Caller guarantees eight readable bytes.
+            uint16x4_t(unsafe { core::ptr::read_unaligned(ptr.cast::<[u16; 4]>()) })
+        }
+
+        impl uint16x8_t {
+            fn lanes(self) -> [u16; 8] {
+                // SAFETY: Both arrays occupy 16 bytes and all bit patterns are valid.
+                unsafe { core::mem::transmute(self.0) }
+            }
+
+            fn from_lanes(lanes: [u16; 8]) -> Self {
+                // SAFETY: Both arrays occupy 16 bytes and all bit patterns are valid.
+                Self(unsafe { core::mem::transmute(lanes) })
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) fn vdupq_n_u16(v: u16) -> uint16x8_t {
+            uint16x8_t::from_lanes([v; 8])
+        }
+
+        #[inline(always)]
+        pub(crate) fn vget_low_u16(v: uint16x8_t) -> uint16x4_t {
+            let [a, b, c, d, ..] = v.lanes();
+            uint16x4_t([a, b, c, d])
+        }
+
+        #[inline(always)]
+        pub(crate) fn vget_high_u16(v: uint16x8_t) -> uint16x4_t {
+            let [.., a, b, c, d] = v.lanes();
+            uint16x4_t([a, b, c, d])
+        }
+
+        #[inline(always)]
+        pub(crate) fn vaddw_u8(a: uint16x8_t, b: uint8x8_t) -> uint16x8_t {
+            let lanes = a.lanes();
+            let add = |i: usize| lanes[i].wrapping_add(u16::from(b.0[i]));
+            uint16x8_t::from_lanes([
+                add(0),
+                add(1),
+                add(2),
+                add(3),
+                add(4),
+                add(5),
+                add(6),
+                add(7),
+            ])
+        }
+
+        #[inline(always)]
+        pub(crate) fn vmlal_u16(a: uint32x4_t, b: uint16x4_t, c: uint16x4_t) -> uint32x4_t {
+            // SAFETY: Both arrays occupy 16 bytes and all bit patterns are valid.
+            let lanes: [u32; 4] = unsafe { core::mem::transmute(a.0) };
+            let mac = |i: usize| lanes[i].wrapping_add(u32::from(b.0[i]) * u32::from(c.0[i]));
+            // SAFETY: The four u32 lanes are exactly 16 initialized bytes.
+            uint32x4_t(unsafe { core::mem::transmute([mac(0), mac(1), mac(2), mac(3)]) })
+        }
+
+        // --------------------------------------------------------------------
         // Pure lane-reordering, reinterpret, and ALU stubs (lane values never
         // participate in pointer arithmetic or control flow).
         // --------------------------------------------------------------------
@@ -545,17 +618,6 @@ pub(crate) mod neon {
         }
         #[inline(always)]
         pub(crate) fn vaddq_u32(a: uint32x4_t, _b: uint32x4_t) -> uint32x4_t {
-            a
-        }
-        #[inline(always)]
-        pub(crate) fn vmull_u8(a: uint8x8_t, _b: uint8x8_t) -> uint16x8_t {
-            uint16x8_t([
-                a.0[0], 0, a.0[1], 0, a.0[2], 0, a.0[3], 0, a.0[4], 0, a.0[5], 0, a.0[6], 0,
-                a.0[7], 0,
-            ])
-        }
-        #[inline(always)]
-        pub(crate) fn vmlal_u8(a: uint16x8_t, _b: uint8x8_t, _c: uint8x8_t) -> uint16x8_t {
             a
         }
         #[inline(always)]

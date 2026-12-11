@@ -161,12 +161,6 @@ unsafe fn refill_ptr(in_ptr: &mut *const u8, bitbuf: &mut u64, bits: &mut u32) {
     *bits |= 56;
 }
 
-/// Keep the low `n & 63` bits of `x` (valid for all `0 <= n < 64`).
-#[inline(always)]
-fn mask_low_bits(x: u64, n: u32) -> u64 {
-    x & (1u64.wrapping_shl(n) - 1)
-}
-
 /// 16-byte-aligned WASM `i8x16.swizzle` shuffle masks to tile a `d`-byte pattern (`1 <= d < 16`) across 16 bytes.
 #[repr(C, align(16))]
 pub(crate) struct AlignedShuf(pub(crate) [[u8; 16]; 16]);
@@ -439,7 +433,8 @@ pub(crate) unsafe fn decode_huffman_fastloop_wasm128<const HAS_DOUBLE: bool>(
                     bitbuf >>= LITLEN_TABLEBITS;
                     bits = bits.wrapping_sub(LITLEN_TABLEBITS as u32);
                     let sub_start = ((entry >> 16) & 0x1FFF) as usize;
-                    let sub_idx = mask_low_bits(bitbuf, (entry >> 8) & 0xF) as usize;
+                    let sub_idx =
+                        bitbuf as usize & super::EXTRA_MASK[((entry >> 8) & 0xF) as usize];
                     // SAFETY: `build_litlen_table` ensures `sub_start + sub_idx < LITLEN_TABLE_SIZE`.
                     entry = unsafe { *ll_ptr.add(sub_start + sub_idx) };
 
@@ -487,13 +482,13 @@ pub(crate) unsafe fn decode_huffman_fastloop_wasm128<const HAS_DOUBLE: bool>(
             let mut oentry = unsafe { *off_ptr.add((bitbuf as usize) & OFFSET_TABLEMASK) };
 
             let length = (((entry >> 16) & 0x1FF) as usize)
-                + (mask_low_bits(saved_len, entry).wrapping_shr(entry >> 25) as usize);
+                + ((saved_len.wrapping_shr(entry >> 25) & u64::from((entry >> 8) & 0x1f)) as usize);
 
             if (oentry as i32) < 0 {
                 bitbuf >>= OFFSET_TABLEBITS;
                 bits = bits.wrapping_sub(OFFSET_TABLEBITS as u32);
                 let sub_start = ((oentry >> 16) & 0x7FFF) as usize;
-                let sub_idx = mask_low_bits(bitbuf, (oentry >> 8) & 0xF) as usize;
+                let sub_idx = bitbuf as usize & super::EXTRA_MASK[((oentry >> 8) & 0xF) as usize];
                 // SAFETY: `build_offset_table` ensures `sub_start + sub_idx < OFFSET_TABLE_SIZE`.
                 oentry = unsafe { *off_ptr.add(sub_start + sub_idx) };
             }
@@ -502,7 +497,8 @@ pub(crate) unsafe fn decode_huffman_fastloop_wasm128<const HAS_DOUBLE: bool>(
             bitbuf = bitbuf.wrapping_shr(oentry);
             bits = bits.wrapping_sub(oentry);
             let dist = ((oentry >> 16) as usize)
-                + (mask_low_bits(saved_dist, oentry).wrapping_shr((oentry >> 8) & 0xF) as usize);
+                + ((saved_dist.wrapping_shr((oentry >> 8) & 0xF) as usize)
+                    & super::EXTRA_MASK[((oentry >> 12) & 0xF) as usize]);
 
             // SAFETY: `out_ptr >= out_base`.
             let written = unsafe { out_ptr.offset_from(out_base) } as usize;
@@ -510,14 +506,17 @@ pub(crate) unsafe fn decode_huffman_fastloop_wasm128<const HAS_DOUBLE: bool>(
                 return Err(Error::Malformed);
             }
 
-            if (bits & 63) < LITLEN_TABLEBITS as u32 {
-                // SAFETY: At most 2 refills occurred so far (`in_ptr <= in_fast_limit + 14`, >= 18 bytes remain).
-                unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
+            // SAFETY: At most two prior refills advanced by <= 14 bytes, leaving
+            // >= 18 readable bytes. Both lookup indices are masked to 11 bits.
+            unsafe {
+                if (bits & 63) < LITLEN_TABLEBITS as u32 {
+                    refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits);
+                    entry = *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK);
+                } else {
+                    entry = *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK);
+                    refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits);
+                }
             }
-            // SAFETY: Masked index `< 2048 < LITLEN_TABLE_SIZE`.
-            entry = unsafe { *ll_ptr.add((bitbuf as usize) & LITLEN_TABLEMASK) };
-            // SAFETY: `in_ptr <= in_fast_limit + 21`, >= 11 bytes remain.
-            unsafe { refill_ptr(&mut in_ptr, &mut bitbuf, &mut bits) };
 
             // SAFETY: `1 <= dist <= written` and `out_ptr + 346 <= dst.len()`, `length <= 258`.
             out_ptr = unsafe { copy_match_wasm128(out_ptr, dist, length) };

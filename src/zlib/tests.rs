@@ -75,14 +75,14 @@ fn adler32_matches_scalar_and_known_vectors() {
     assert_eq!(adler32(b""), 1);
     assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
 
-    // Test lengths around SIMD (32, 64, 5120) and NMAX (5552) boundaries.
+    // Test lengths around SIMD (32, 64, 5120, 5504) and NMAX (5552) boundaries.
     let mut rng = Rng(0xDEAD_BEEF_CAFE_BABE);
     let max_len = 20_000;
     let data: Vec<u8> = (0..max_len).map(|_| rng.next_u8()).collect();
 
     for &len in &[
-        0, 1, 2, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 5119, 5120, 5121, 5551,
-        5552, 5553, 10240, 11104, 16384, 20000,
+        0, 1, 2, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 5119, 5120, 5121, 5503,
+        5504, 5505, 5520, 5551, 5552, 5553, 10240, 11104, 16384, 20000,
     ] {
         assert_eq!(
             adler32(&data[..len]),

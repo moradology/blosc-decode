@@ -1100,7 +1100,7 @@ impl<'a> Chunk<'a> {
 
     /// Upper-bound estimate of the peak memory a whole-buffer decode of this chunk allocates:
     /// the decoded output ([`Header::nbytes`]), one block of filter scratch (when a shuffle
-    /// filter is active or blocks are split) and the transient workspace of the sub-codec for
+    /// filter is active) and the transient workspace of the sub-codec for
     /// the largest stream.
     ///
     /// Decoding block by block with [`Self::decode_block_into`] needs the same amount minus
@@ -1436,12 +1436,31 @@ fn decode_compressed_block_streams(
         return Ok(streams.pos);
     }
 
-    // Decode into scratch whenever a filter follows or several streams could fail part-way.
-    let staged = filter != Filter::None || nstreams > 1;
-    if staged {
-        scratch.ensure_len(bsize)?;
+    // A split stream must produce at least 128 bytes. Check BloscLZ's initial
+    // literal runs before writing any planes: a lone run can produce at most 32.
+    // Other codec failures may still leave partial output, as documented.
+    if filter == Filter::None && nstreams > 1 && compressor == Compressor::BloscLz {
+        let mut probe = streams.clone();
+        while probe.remaining > 0 {
+            if let StreamSlice::Compressed(src) = probe.next_stream()? {
+                let end = 1 + blosclz_first_literal_len(src[0]);
+                if end >= src.len() {
+                    return Err(Error::Codec {
+                        compressor,
+                        block: j,
+                        reason: if end == src.len() {
+                            "decoded length mismatch"
+                        } else {
+                            "truncated blosclz literal run"
+                        },
+                    });
+                }
+            }
+        }
     }
-    let block_dst = if staged {
+
+    let block_dst = if filter != Filter::None {
+        scratch.ensure_len(bsize)?;
         &mut scratch.block_scratch[..bsize]
     } else {
         &mut *out
@@ -1468,7 +1487,6 @@ fn decode_compressed_block_streams(
     }
 
     match filter {
-        Filter::None if staged => out.copy_from_slice(&scratch.block_scratch[..bsize]),
         Filter::None => {}
         Filter::Shuffle => unshuffle_slice(&scratch.block_scratch[..bsize], out, typesize),
         // Reuses `block_scratch` as the transpose buffer: no second block-sized buffer.
@@ -1496,13 +1514,7 @@ fn block_extra_working_bytes(header: &Header) -> usize {
     match header.encoding {
         Encoding::Empty | Encoding::Stored => 0,
         Encoding::Compressed { compressor, filter } => {
-            let has_split_blocks =
-                header.nbytes >= header.blocksize && is_split_block(header, block);
-            let scratch = if filter != Filter::None || has_split_blocks {
-                block
-            } else {
-                0
-            };
+            let scratch = if filter != Filter::None { block } else { 0 };
             scratch.saturating_add(codec_workspace_bytes(compressor, block))
         }
     }
@@ -1756,6 +1768,11 @@ fn zstd_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Result<us
         .map_err(map_zstd_err)
 }
 
+/// The top three bits encode the format level, leaving a run of 1..=32 literals.
+fn blosclz_first_literal_len(ctrl: u8) -> usize {
+    usize::from(ctrl & 31) + 1
+}
+
 /// Pure-Rust bounds-checked BloscLZ decoder (Blosc1 format).
 /// Returns the number of bytes written, or a static reason string if the stream is malformed.
 fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Result<usize, &'static str> {
@@ -1766,9 +1783,7 @@ fn decompress_blosclz(src: &[u8], dst: &mut [u8]) -> Result<usize, &'static str>
         return Ok(0);
     }
 
-    // The top 3 bits of the very first byte in a BloscLZ/FastLZ stream carry the format
-    // level; masking with 31 yields the initial literal run count (1..=32 bytes).
-    let first_lit = (src[0] & 31) as usize + 1;
+    let first_lit = blosclz_first_literal_len(src[0]);
     if 1 + first_lit > src.len() {
         return Err("truncated blosclz literal run");
     }

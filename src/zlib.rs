@@ -605,6 +605,7 @@ fn build_litlen_table(lens: &[u8], table: &mut [u32; LITLEN_TABLE_SIZE]) -> Resu
     let mut total = 0usize;
     let mut max_len = 0usize;
     let mut min_lit_len = usize::MAX;
+    let mut lit_count = [0usize; 16];
 
     for (sym, &l) in lens.iter().enumerate() {
         if l > 15 {
@@ -617,8 +618,9 @@ fn build_litlen_table(lens: &[u8], table: &mut [u32; LITLEN_TABLE_SIZE]) -> Resu
             if lu > max_len {
                 max_len = lu;
             }
-            if sym < 256 && lu < min_lit_len {
-                min_lit_len = lu;
+            if sym < 256 {
+                min_lit_len = min_lit_len.min(lu);
+                lit_count[lu] += 1;
             }
         }
     }
@@ -669,13 +671,6 @@ fn build_litlen_table(lens: &[u8], table: &mut [u32; LITLEN_TABLE_SIZE]) -> Resu
     // Only pack 2-symbol double-literals when they cover a meaningful fraction (>= 12.5%) of the
     // root table probability mass; otherwise skip the cross-product and run the 1-byte literal fastpath.
     let do_double = if min_lit_len.saturating_mul(2) <= LITLEN_TABLEBITS {
-        let mut lit_count = [0usize; LITLEN_TABLEBITS + 1];
-        for &l in lens.iter().take(256) {
-            let lu = l as usize;
-            if lu != 0 && lu <= LITLEN_TABLEBITS {
-                lit_count[lu] += 1;
-            }
-        }
         let max_l = LITLEN_TABLEBITS - min_lit_len;
         let mut double_slots = 0usize;
         for l1 in min_lit_len..=max_l {
@@ -831,7 +826,16 @@ fn refill_slow(src: &[u8], in_pos: &mut usize, bitbuf: &mut u64, bits: &mut u32)
     }
 }
 
-/// Read `n` bits (`1..=16`) using slow refill, failing on truncated input.
+#[inline(always)]
+fn refill_header(src: &[u8], in_pos: &mut usize, bitbuf: &mut u64, bits: &mut u32) {
+    if src.len() - *in_pos >= 8 {
+        refill_fast(src, in_pos, bitbuf, bits);
+    } else {
+        refill_slow(src, in_pos, bitbuf, bits);
+    }
+}
+
+/// Read `n` bits (`1..=16`), failing on truncated input.
 #[inline(always)]
 fn read_bits(
     src: &[u8],
@@ -841,7 +845,7 @@ fn read_bits(
     n: u32,
 ) -> Result<u32, Error> {
     if *bits < n {
-        refill_slow(src, in_pos, bitbuf, bits);
+        refill_header(src, in_pos, bitbuf, bits);
         if *bits < n {
             return Err(Error::Malformed);
         }
@@ -1085,7 +1089,7 @@ fn inflate_raw(
                 let mut i = 0usize;
                 while i < total_lens {
                     if bits < 7 {
-                        refill_slow(deflate_src, &mut in_pos, &mut bitbuf, &mut bits);
+                        refill_header(deflate_src, &mut in_pos, &mut bitbuf, &mut bits);
                     }
                     let entry = scratch.precode_table[(bitbuf as usize) & (PRECODE_TABLE_SIZE - 1)];
                     let cw_len = entry & 0xFF;
@@ -1749,9 +1753,11 @@ fn decode_huffman_fastloop_safe<const HAS_DOUBLE: bool>(
             // Preload next `litlen_table` entry before refilling so load overlaps refill + copy.
             if bits < LITLEN_TABLEBITS as u32 {
                 refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
+                entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+            } else {
+                entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
+                refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
             }
-            entry = litlen_table[(bitbuf as usize) & LITLEN_TABLEMASK];
-            refill_fast(src, &mut in_pos, &mut bitbuf, &mut bits);
 
             copy_match_deflate_fast(dst, out_pos, dist, length);
             out_pos += length;

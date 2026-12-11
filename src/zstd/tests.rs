@@ -1300,6 +1300,27 @@ fn adversarial_boundaries_small_raw_literals_and_4x2_huffman() {
     }
 }
 
+#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+#[test]
+fn wasm_four_stream_literals_prepare_double_symbol_table() {
+    // Four 1024-symbol streams at the 4X2 threshold. Explicit weights 1, 1
+    // imply weight 2 for symbol 2, whose one-bit code is 1.
+    let mut scratch = ZstdScratch::new();
+    let mut out = [0; 4096];
+    let comp_size = 2 + 6 + 4 * 129;
+    let header = 2u32 | (2 << 2) | (4096 << 4) | (comp_size << 18);
+    let mut block = header.to_le_bytes().to_vec();
+    block.extend_from_slice(&[129, 0x11, 129, 0, 129, 0, 129, 0]);
+    for _ in 0..4 {
+        block.extend_from_slice(&[0xff; 128]);
+        block.push(1); // End marker.
+    }
+    block.push(0); // No sequences.
+    super::decode_literals(&block, out.len(), &mut out, &mut scratch).unwrap();
+    assert!(scratch.huf_table2_ready && scratch.huf_x2_good);
+    assert_eq!(out, [2; 4096]);
+}
+
 #[test]
 fn direct_4x2_huffman_table_and_fastloop() {
     // Fast Miri-friendly test exercising `ensure_huf_table2` + `huf_decode_4streams` (both

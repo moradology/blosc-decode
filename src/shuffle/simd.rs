@@ -105,13 +105,14 @@ pub(crate) unsafe fn unshuffle_planes_4_avx2(
     }
 }
 
-/// Core 32-element AVX2 8-plane interleave returning 8 contiguous `__m256i` vectors (256 bytes).
+/// Interleave within each 128-bit lane. Vector k holds elements 2k and 2k+1
+/// in the low lane and their counterparts 16 elements later in the high lane.
 ///
 /// # Safety
 /// Caller must ensure AVX2 is supported and each pointer in `ptrs` is valid for 32 bytes at `off`.
 #[inline]
 #[cfg_attr(not(kani), target_feature(enable = "avx2"))]
-unsafe fn interleave_8x32_avx2(ptrs: [*const u8; 8], off: usize) -> [__m256i; 8] {
+unsafe fn interleave_8x32_lanes_avx2(ptrs: [*const u8; 8], off: usize) -> [__m256i; 8] {
     // SAFETY: Caller guarantees each `ptrs[b].add(off)` is readable for 32 bytes.
     unsafe {
         let v0 = _mm256_loadu_si256(ptrs[0].add(off).cast::<__m256i>());
@@ -153,17 +154,29 @@ unsafe fn interleave_8x32_avx2(ptrs: [*const u8; 8], off: usize) -> [__m256i; 8]
         let e6 = _mm256_unpacklo_epi32(c3, d3);
         let e7 = _mm256_unpackhi_epi32(c3, d3);
 
-        [
-            _mm256_permute2x128_si256::<0x20>(e0, e1),
-            _mm256_permute2x128_si256::<0x20>(e2, e3),
-            _mm256_permute2x128_si256::<0x20>(e4, e5),
-            _mm256_permute2x128_si256::<0x20>(e6, e7),
-            _mm256_permute2x128_si256::<0x31>(e0, e1),
-            _mm256_permute2x128_si256::<0x31>(e2, e3),
-            _mm256_permute2x128_si256::<0x31>(e4, e5),
-            _mm256_permute2x128_si256::<0x31>(e6, e7),
-        ]
+        [e0, e1, e2, e3, e4, e5, e6, e7]
     }
+}
+
+/// Core 32-element AVX2 8-plane interleave returning 8 contiguous `__m256i` vectors (256 bytes).
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported and each pointer in `ptrs` is valid for 32 bytes at `off`.
+#[inline]
+#[cfg_attr(not(kani), target_feature(enable = "avx2"))]
+unsafe fn interleave_8x32_avx2(ptrs: [*const u8; 8], off: usize) -> [__m256i; 8] {
+    // SAFETY: The caller guarantees 32 readable bytes per plane at `off`.
+    let [e0, e1, e2, e3, e4, e5, e6, e7] = unsafe { interleave_8x32_lanes_avx2(ptrs, off) };
+    [
+        _mm256_permute2x128_si256::<0x20>(e0, e1),
+        _mm256_permute2x128_si256::<0x20>(e2, e3),
+        _mm256_permute2x128_si256::<0x20>(e4, e5),
+        _mm256_permute2x128_si256::<0x20>(e6, e7),
+        _mm256_permute2x128_si256::<0x31>(e0, e1),
+        _mm256_permute2x128_si256::<0x31>(e2, e3),
+        _mm256_permute2x128_si256::<0x31>(e4, e5),
+        _mm256_permute2x128_si256::<0x31>(e6, e7),
+    ]
 }
 
 /// AVX2 8-byte unshuffle: interleaves 8 byte planes into `dst[..count * 8]`.
@@ -220,16 +233,20 @@ pub(crate) unsafe fn unshuffle_planes_16_avx2(planes: [&[u8]; 16], dst: &mut [u8
         let off = i * 32;
         // SAFETY: `off + 32 <= count <= planes[b].len()` and `off * 16 + 512 <= count * 16 <= dst.len()`.
         unsafe {
-            let lo = interleave_8x32_avx2(ptrs_lo, off);
-            let hi = interleave_8x32_avx2(ptrs_hi, off);
+            let lo = interleave_8x32_lanes_avx2(ptrs_lo, off);
+            let hi = interleave_8x32_lanes_avx2(ptrs_hi, off);
             let d = dst_ptr.add(off * 16);
             for k in 0..8 {
-                let u0 = _mm256_unpacklo_epi64(lo[k], hi[k]);
-                let u1 = _mm256_unpackhi_epi64(lo[k], hi[k]);
-                let out0 = _mm256_permute2x128_si256::<0x20>(u0, u1);
-                let out1 = _mm256_permute2x128_si256::<0x31>(u0, u1);
-                _mm256_storeu_si256(d.add(k * 64).cast::<__m256i>(), out0);
-                _mm256_storeu_si256(d.add(k * 64 + 32).cast::<__m256i>(), out1);
+                // Swap the middle qwords [0, 1, 2, 3] -> [0, 2, 1, 3] so the
+                // unpacks produce consecutive elements. Doing the equivalent
+                // permute2x128 after unpack makes LLVM emit four cross-lane
+                // shuffles and two blends per pair instead of two shuffles.
+                let a = _mm256_permute4x64_epi64::<0xd8>(lo[k]);
+                let b = _mm256_permute4x64_epi64::<0xd8>(hi[k]);
+                let out0 = _mm256_unpacklo_epi64(a, b);
+                let out1 = _mm256_unpackhi_epi64(a, b);
+                _mm256_storeu_si256(d.add(k * 32).cast::<__m256i>(), out0);
+                _mm256_storeu_si256(d.add(k * 32 + 256).cast::<__m256i>(), out1);
             }
         }
     }
