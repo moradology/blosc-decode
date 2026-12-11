@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use crate::Error;
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
-mod simd;
+pub(crate) mod simd;
 
 /// Interleave two byte planes into `dst[..count * 2]`.
 pub(crate) fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {

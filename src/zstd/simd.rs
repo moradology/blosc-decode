@@ -2,7 +2,7 @@
 //! sequence fastloops for Zstandard (`feature = "simd"`).
 
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
-use core::arch::x86_64::*;
+use crate::simd_intrinsics::*;
 
 use super::{
     BackBitReader, Error, HUF_TABLE_SIZE, LL_MAX_LOG, ML_MAX_LOG, OF_MAX_LOG, SeqFseEntry,
@@ -92,9 +92,9 @@ static SMALL_DIST_STEP: [u8; 16] = [0, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11
 /// - `part == dst.len().div_ceil(4)` and `3 * part <= dst.len()` (which implies
 ///   `dst.len() - 3 * part <= part`).
 /// - Every entry in `table` must encode a valid bit count in `1..=11` in its low byte.
-#[target_feature(enable = "bmi1,bmi2")]
+#[cfg_attr(not(kani), target_feature(enable = "bmi1,bmi2"))]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn huf_decode_4streams_x1_avx2(
+pub(crate) unsafe fn huf_decode_4streams_x1_avx2(
     in0: &[u8],
     in1: &[u8],
     in2: &[u8],
@@ -314,9 +314,9 @@ pub(super) unsafe fn huf_decode_4streams_x1_avx2(
 /// - `part == dst.len().div_ceil(4)` and `3 * part <= dst.len()` (which implies
 ///   `dst.len() - 3 * part <= part`).
 /// - Every entry in `x2_table` must have `nb_bits` in `1..=11` and `count` in `1..=2`.
-#[target_feature(enable = "bmi1,bmi2")]
+#[cfg_attr(not(kani), target_feature(enable = "bmi1,bmi2"))]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn huf_decode_4streams_x2_avx2(
+pub(crate) unsafe fn huf_decode_4streams_x2_avx2(
     in0: &[u8],
     in1: &[u8],
     in2: &[u8],
@@ -529,19 +529,19 @@ pub(super) unsafe fn huf_decode_4streams_x2_avx2(
 }
 
 /// Mutable state passed into and updated by [`execute_sequences_avx2`].
-pub(super) struct SeqFastState {
-    pub(super) seq_idx: usize,
-    pub(super) br_ptr: usize,
-    pub(super) br_container: u64,
-    pub(super) br_bits: u32,
-    pub(super) lit_pos: usize,
-    pub(super) out_pos: usize,
-    pub(super) rep0: usize,
-    pub(super) rep1: usize,
-    pub(super) rep2: usize,
-    pub(super) ll_state: usize,
-    pub(super) of_state: usize,
-    pub(super) ml_state: usize,
+pub(crate) struct SeqFastState {
+    pub(crate) seq_idx: usize,
+    pub(crate) br_ptr: usize,
+    pub(crate) br_container: u64,
+    pub(crate) br_bits: u32,
+    pub(crate) lit_pos: usize,
+    pub(crate) out_pos: usize,
+    pub(crate) rep0: usize,
+    pub(crate) rep1: usize,
+    pub(crate) rep2: usize,
+    pub(crate) ll_state: usize,
+    pub(crate) of_state: usize,
+    pub(crate) ml_state: usize,
 }
 
 /// Cold out-of-line helper for copying long literal runs (`rem > 0`) when at least 32 bytes
@@ -556,8 +556,8 @@ pub(super) struct SeqFastState {
 /// `rem.div_ceil(32) * 32` valid non-overlapping bytes.
 #[cold]
 #[inline(never)]
-#[target_feature(enable = "avx2")]
-unsafe fn copy_literals_long_avx2(mut s: *const u8, mut d: *mut u8, rem: usize) {
+#[cfg_attr(not(kani), target_feature(enable = "avx2"))]
+pub(crate) unsafe fn copy_literals_long_avx2(mut s: *const u8, mut d: *mut u8, rem: usize) {
     // SAFETY: Caller guarantees non-overlapping 32-byte wild slack on both `s` and `d`.
     unsafe {
         let d_end = d.add(rem);
@@ -587,9 +587,9 @@ unsafe fn copy_literals_long_avx2(mut s: *const u8, mut d: *mut u8, rem: usize) 
 ///   `lits.len() >= lits_len + 64`.
 /// - `state.out_pos <= block_limit <= dst.len()` and
 ///   `dst_fast_limit <= block_limit.saturating_sub(64)`.
-#[target_feature(enable = "avx2,bmi1,bmi2")]
+#[cfg_attr(not(kani), target_feature(enable = "avx2,bmi1,bmi2"))]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
+pub(crate) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
     bitstream: &[u8],
     last_seq: usize,
     lits: &[u8],

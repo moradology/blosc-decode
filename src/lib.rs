@@ -63,6 +63,8 @@ mod error;
 mod kani_proofs;
 pub mod lz4;
 pub mod shuffle;
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
+pub(crate) mod simd_intrinsics;
 #[cfg(feature = "zlib")]
 pub mod zlib;
 #[cfg(feature = "zstd")]

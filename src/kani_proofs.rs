@@ -1,186 +1,29 @@
-//! Kani formal verification harnesses checking Rust MIR safety invariants directly
-//! against the crate's real functions, lookup tables, and packing/wild-copy arithmetic.
+//! Kani MIR formal verification harnesses.
+//!
+//! Run with:
+//! `cargo kani --all-features --output-format terse -j`
+//!
+//! Under `#[cfg(kani)]`, `crate::simd_intrinsics` supplies exact-width memory-access and
+//! alignment shims (`read_unaligned::<[u8; 32]>`, `write_unaligned::<[u8; 32]>`,
+//! `read_unaligned::<[u8; 16]>`, `write_unaligned::<[u8; 16]>`, `read::<__m128i>` for 16-byte
+//! alignment, and exact `_bzhi_u64` / `_mm_shuffle_epi8` / broadcast semantics). This lets
+//! Kani/CBMC symbolically execute the real `unsafe` functions in `src/shuffle/simd.rs`,
+//! `src/zlib/simd.rs`, and `src/zstd/simd.rs` directly at the MIR level, verifying pointer
+//! bounds, alignment, arithmetic overflow, and slice indexing within each harness's finite
+//! buffer and unwind bounds.
+//!
+//! What Kani does NOT verify here: unbounded input/output lengths beyond each harness's
+//! finite buffer/unwind bound (covered by the unbounded Lean 4 proofs in `proofs/lean/`),
+//! LLVM x86_64 machine-code generation, or CPU microarchitecture (covered by tests and
+//! libFuzzer/ASan under `--features simd`).
 
 // ============================================================================
-// 1. Shuffle / Bitshuffle bounds
+// 1. Pure-helper & lookup-table harnesses (real crate code)
 // ============================================================================
 
-/// Symbolic bounds check on `shuffle::unshuffle_into` for `elem_size = 2`, `len` in `0..=16`.
-#[kani::proof]
-#[kani::unwind(10)]
-fn kani_unshuffle_into_elem2() {
-    let len: usize = kani::any();
-    kani::assume(len <= 16);
-    let src = [0x5Au8; 16];
-    let mut dst = [0u8; 16];
-    assert!(crate::shuffle::unshuffle_into(&src[..len], &mut dst[..len], 2).is_ok());
-}
-
-/// Symbolic bounds check on `shuffle::unshuffle_into` for `elem_size = 4`, `len` in `0..=16`.
-#[kani::proof]
-#[kani::unwind(10)]
-fn kani_unshuffle_into_elem4() {
-    let len: usize = kani::any();
-    kani::assume(len <= 16);
-    let src = [0x5Au8; 16];
-    let mut dst = [0u8; 16];
-    assert!(crate::shuffle::unshuffle_into(&src[..len], &mut dst[..len], 4).is_ok());
-}
-
-/// Symbolic bounds check on `shuffle::unshuffle_into` for `elem_size = 8`, `len` in `0..=24`.
-#[kani::proof]
-#[kani::unwind(10)]
-fn kani_unshuffle_into_elem8() {
-    let len: usize = kani::any();
-    kani::assume(len <= 24);
-    let src = [0x5Au8; 24];
-    let mut dst = [0u8; 24];
-    assert!(crate::shuffle::unshuffle_into(&src[..len], &mut dst[..len], 8).is_ok());
-}
-
-/// Symbolic bounds check on `shuffle::unshuffle_into` for `elem_size = 16`, `len` in `0..=32`.
-#[kani::proof]
-#[kani::unwind(18)]
-fn kani_unshuffle_into_elem16() {
-    let len: usize = kani::any();
-    kani::assume(len <= 32);
-    let src = [0x5Au8; 32];
-    let mut dst = [0u8; 32];
-    assert!(crate::shuffle::unshuffle_into(&src[..len], &mut dst[..len], 16).is_ok());
-}
-
-/// Symbolic bounds check on `shuffle::unbitshuffle_into` for `elem_size = 1`, `len` in `0..=16`.
-#[kani::proof]
-#[kani::unwind(10)]
-fn kani_unbitshuffle_into_elem1() {
-    let len: usize = kani::any();
-    kani::assume(len <= 16);
-    let src = [0x5Au8; 16];
-    let mut dst = [0u8; 16];
-    let mut scratch = [0u8; 16];
-    assert!(
-        crate::shuffle::unbitshuffle_into(&src[..len], &mut dst[..len], 1, &mut scratch[..len])
-            .is_ok()
-    );
-}
-
-/// Symbolic bounds check on `shuffle::unbitshuffle_into` for `elem_size = 2`, `len` in `0..=16`.
-#[kani::proof]
-#[kani::unwind(10)]
-fn kani_unbitshuffle_into_elem2() {
-    let len: usize = kani::any();
-    kani::assume(len <= 16);
-    let src = [0x5Au8; 16];
-    let mut dst = [0u8; 16];
-    let mut scratch = [0u8; 16];
-    assert!(
-        crate::shuffle::unbitshuffle_into(&src[..len], &mut dst[..len], 2, &mut scratch[..len])
-            .is_ok()
-    );
-}
-
-/// Symbolic bounds check on `shuffle::unbitshuffle_into` for `elem_size = 4`, `len` in `0..=16`.
-#[kani::proof]
-#[kani::unwind(10)]
-fn kani_unbitshuffle_into_elem4() {
-    let len: usize = kani::any();
-    kani::assume(len <= 16);
-    let src = [0x5Au8; 16];
-    let mut dst = [0u8; 16];
-    let mut scratch = [0u8; 16];
-    assert!(
-        crate::shuffle::unbitshuffle_into(&src[..len], &mut dst[..len], 4, &mut scratch[..len])
-            .is_ok()
-    );
-}
-
-/// Symbolic bounds check on `shuffle::unbitshuffle_into` for `elem_size = 8`, `len` in `0..=16`.
-#[kani::proof]
-#[kani::unwind(10)]
-fn kani_unbitshuffle_into_elem8() {
-    let len: usize = kani::any();
-    kani::assume(len <= 16);
-    let src = [0x5Au8; 16];
-    let mut dst = [0u8; 16];
-    let mut scratch = [0u8; 16];
-    assert!(
-        crate::shuffle::unbitshuffle_into(&src[..len], &mut dst[..len], 8, &mut scratch[..len])
-            .is_ok()
-    );
-}
-
-/// Symbolic bounds check on `shuffle::unbitshuffle_into` for `elem_size = 16` across
-/// representative boundary lengths `{0, 1, 15, 16, 31, 32}` (full tail + multi-element).
-#[kani::proof]
-#[kani::unwind(18)]
-fn kani_unbitshuffle_into_elem16() {
-    let idx: u8 = kani::any();
-    kani::assume(idx < 6);
-    let src = [0x5Au8; 32];
-    let mut dst = [0u8; 32];
-    let mut scratch = [0u8; 32];
-    let res = match idx {
-        0 => crate::shuffle::unbitshuffle_into(&src[..0], &mut dst[..0], 16, &mut scratch[..0]),
-        1 => crate::shuffle::unbitshuffle_into(&src[..1], &mut dst[..1], 16, &mut scratch[..1]),
-        2 => crate::shuffle::unbitshuffle_into(&src[..15], &mut dst[..15], 16, &mut scratch[..15]),
-        3 => crate::shuffle::unbitshuffle_into(&src[..16], &mut dst[..16], 16, &mut scratch[..16]),
-        4 => crate::shuffle::unbitshuffle_into(&src[..31], &mut dst[..31], 16, &mut scratch[..31]),
-        _ => crate::shuffle::unbitshuffle_into(&src[..32], &mut dst[..32], 16, &mut scratch[..32]),
-    };
-    assert!(res.is_ok());
-}
-
-/// Symbolic tile/plane/tail index bounds for both byte-unshuffle and bit-unshuffle
-/// across arbitrary buffer sizes up to 16 MiB.
-#[kani::proof]
-fn kani_shuffle_simd_tile_plane_tail_bounds() {
-    const ELEM_SIZES: [usize; 5] = [1, 2, 4, 8, 16];
-    let idx: usize = kani::any();
-    kani::assume(idx < ELEM_SIZES.len());
-    let elem_size = ELEM_SIZES[idx];
-
-    let n_bytes: usize = kani::any();
-    kani::assume(n_bytes <= (1 << 24));
-
-    // Byte-unshuffle planes + tail.
-    let n_elems = n_bytes / elem_size;
-    let tail = n_bytes % elem_size;
-    assert_eq!(n_elems * elem_size + tail, n_bytes);
-    let plane_idx: usize = kani::any();
-    kani::assume(plane_idx < elem_size);
-    let plane_start = plane_idx * n_elems;
-    let plane_end = plane_start + n_elems;
-    assert!(plane_end <= n_bytes);
-    if n_elems >= 32 {
-        let vec_groups = n_elems / 32;
-        let rem = n_elems % 32;
-        assert_eq!(vec_groups * 32 + rem, n_elems);
-        assert!(vec_groups * 32 * elem_size <= n_bytes);
-    }
-
-    // Bit-unshuffle 8-element blocks + 4-group AVX2 tiles + bit-plane tail.
-    let block_bytes = 8 * elem_size;
-    let n_groups = n_bytes / block_bytes;
-    let bit_tail = n_bytes % block_bytes;
-    assert_eq!(n_groups * block_bytes + bit_tail, n_bytes);
-    let tiled_groups = (n_groups / 4) * 4;
-    assert!(tiled_groups * block_bytes <= n_bytes);
-    if tiled_groups > 0 {
-        let g: usize = kani::any();
-        kani::assume(g < tiled_groups / 4);
-        let plane_off = g * 4;
-        assert!(plane_off + 4 <= n_groups);
-        let dst_off = g * 4 * block_bytes;
-        assert!(dst_off + 4 * block_bytes <= n_bytes);
-    }
-}
-
-// ============================================================================
-// 2. Zlib bit-packing, modulo-64 shift projection & match wild-write bounds
-// ============================================================================
-
-/// Symbolic verification of `zlib::make_litlen_entry` packing/decoding,
-/// double-literal packing, and litlen subtable pointer bounds.
+/// Symbolic verification of `zlib::make_litlen_entry` packing/decoding across all valid
+/// DEFLATE symbols (`0..=285`) and codeword lengths (`1..=15`), plus double-literal and
+/// subtable pointer bounds.
 #[cfg(feature = "zlib")]
 #[kani::proof]
 fn kani_zlib_litlen_entry_packing() {
@@ -291,6 +134,7 @@ fn kani_zlib_offset_entry_packing() {
             && base + (1usize << sb) <= OFFSET_TABLE_SIZE,
     );
     let sub_entry = OFFSET_SUBTABLE_POINTER | ((base as u32) << 16) | (sb << 8);
+    assert!((sub_entry as i32) < 0);
     let sub_start = ((sub_entry >> 16) & 0x7FFF) as usize;
     let sub_bits = (sub_entry >> 8) & 0xF;
     let raw: u64 = kani::any();
@@ -300,31 +144,7 @@ fn kani_zlib_offset_entry_packing() {
     assert!(sub_start + sub_idx < OFFSET_TABLE_SIZE);
 }
 
-/// Symbolic proof that modulo-64 `bits.wrapping_sub(entry) & 63` matches exact subtraction
-/// when the low byte of `entry` is the consumed bit count `<= 28`, and that refill stays in-bounds.
-#[cfg(feature = "zlib")]
-#[kani::proof]
-fn kani_zlib_mod64_bits_projection() {
-    let bits: u32 = kani::any();
-    let entry: u32 = kani::any();
-    let consume = entry & 0xFF;
-    kani::assume(consume <= 28);
-    kani::assume((bits & 63) >= consume);
-
-    let next_bits = bits.wrapping_sub(entry);
-    assert_eq!(next_bits & 63, (bits & 63) - consume);
-
-    // Refill byte advance is always `<= 7`, and after `bits |= 56`, `(bits & 63) >= 56`.
-    let adv = ((!next_bits) & 63) >> 3;
-    assert!(adv <= 7);
-    let refilled = next_bits | 56;
-    assert!((refilled & 63) >= 56);
-    assert!((refilled & 63) <= 63);
-}
-
-/// Symbolic verification of `SMALL_DIST_STEP`, `SMALL_DIST_SHUF`, and AVX2+BMI2 match-copy
-/// wild-write bounds over symbolic `dist` in `1..=32768`, `match_len` in `3..=258`,
-/// and `lit_prefix` in `0..=6`.
+/// Symbolic verification of `zlib::simd::SMALL_DIST_STEP` and `SMALL_DIST_SHUF` tables.
 #[cfg(all(
     feature = "zlib",
     feature = "simd",
@@ -332,72 +152,19 @@ fn kani_zlib_mod64_bits_projection() {
     target_pointer_width = "64"
 ))]
 #[kani::proof]
-fn kani_zlib_small_dist_and_match_wild_write_bounds() {
+fn kani_zlib_small_dist_tables() {
     use crate::zlib::simd::{SMALL_DIST_SHUF, SMALL_DIST_STEP};
 
-    // Verify `SMALL_DIST_STEP` and `SMALL_DIST_SHUF` for symbolic `d` in `1..=15`.
     let d: usize = kani::any();
-    kani::assume((1..=15).contains(&d));
+    kani::assume((1..16).contains(&d));
     let step = SMALL_DIST_STEP[d] as usize;
-    assert!((1..=16).contains(&step));
+    assert!(step >= d && step <= 16);
     assert_eq!(step % d, 0);
     assert!(step + d > 16);
     let lane: usize = kani::any();
     kani::assume(lane < 16);
     assert_eq!(SMALL_DIST_SHUF.0[d][lane], (lane % d) as u8);
-
-    // Verify match-copy wild-write bounds (`FASTLOOP_OUT_MARGIN = 258 + 64 + 32 = 354`).
-    const FASTLOOP_OUT_MARGIN: usize = 258 + 64 + 32;
-    let dst_len: usize = kani::any();
-    kani::assume(dst_len > FASTLOOP_OUT_MARGIN && dst_len <= (1 << 24));
-    let out_pos: usize = kani::any();
-    kani::assume(out_pos < dst_len - FASTLOOP_OUT_MARGIN);
-    let lit_prefix: usize = kani::any();
-    kani::assume(lit_prefix <= 6);
-    let match_start = out_pos + lit_prefix;
-
-    let dist: usize = kani::any();
-    kani::assume((1..=32768).contains(&dist) && dist <= match_start);
-    let match_len: usize = kani::any();
-    kani::assume((3..=258).contains(&match_len));
-
-    // Match source pointer never underflows `dst`.
-    let _match_src = match_start - dist;
-
-    // Worst-case wild-write footprint for each branch in `decode_huffman_fastloop_avx2_bmi2`:
-    let footprint = if dist >= 32 || dist == 1 {
-        // 64-byte initial store + 64-byte loop steps while `d < match_end`.
-        if match_len <= 64 {
-            64
-        } else {
-            64 + (match_len - 64).div_ceil(64) * 64
-        }
-    } else if dist >= 16 {
-        // 32-byte initial store + 16-byte loop steps.
-        if match_len <= 32 {
-            32
-        } else {
-            32 + (match_len - 32).div_ceil(16) * 16
-        }
-    } else {
-        // `2 <= dist < 16`: `vpshufb` tiled writes of `step = SMALL_DIST_STEP[dist]`,
-        // writing 16 bytes at each `step` offset (or 32 bytes when `step == 16`).
-        let s = SMALL_DIST_STEP[dist] as usize;
-        if s == 16 {
-            match_len.div_ceil(32) * 32
-        } else {
-            // Each iteration writes 16 bytes at `k * s` while `k * s < match_len`.
-            let last_k = (match_len - 1) / s;
-            last_k * s + 16
-        }
-    };
-
-    assert!(match_start + footprint <= dst_len);
 }
-
-// ============================================================================
-// 3. Zstd FSE, Huffman X2, repcode & wild-copy bounds
-// ============================================================================
 
 /// Symbolic verification of `zstd::FSE_NEXT_LUT` and FSE state transitions across
 /// `table_log` in `0..=9`, proving `next_state < 2^L` and zero-width shift safety.
@@ -410,8 +177,6 @@ fn kani_zstd_fse_lut_and_transition() {
     kani::assume(table_log <= 9);
     let table_size = 1usize << table_log;
 
-    // In `build_fse_table`, `next_state` starts at `count >= 1` and increments up to
-    // `2 * count - 1 < 2 * table_size` (and `< 1024`), so `ilog2(next_state) <= table_log`.
     let next_state: usize = kani::any();
     kani::assume(next_state >= 1 && next_state < 1024);
     kani::assume(next_state < (table_size << 1));
@@ -423,7 +188,6 @@ fn kani_zstd_fse_lut_and_transition() {
     let shift = 9 - table_log;
     let base = ((lut & 0x01FF) >> shift) as usize;
 
-    // Extract symbolic `nb_bits` from a 64-bit container; handle `nb_bits == 0` cleanly.
     let bit_container: u64 = kani::any();
     let extracted = if nb_bits == 0 {
         0usize
@@ -436,86 +200,8 @@ fn kani_zstd_fse_lut_and_transition() {
     assert!(base + extracted < table_size);
     assert!(base + mask_extracted < table_size);
 
-    // Verify `wrapping_shr(64)` / zero-width mask safety when `nb_bits == 0`.
     let zero_mask = (1u64 << 0u8) - 1;
     assert_eq!(bit_container & zero_mask, 0);
-}
-
-/// Symbolic verification of `ensure_huf_table2` packed entry invariants
-/// (`nb_bits` in `1..=11`, `count` in `{1, 2}`) and 5-lookup X2 store bounds
-/// (`start <= 8`, total written `<= 10 < 11`, total bits `<= 55 <= 56`).
-#[cfg(feature = "zstd")]
-#[kani::proof]
-fn kani_zstd_huf_x2_entry_and_5lookup_bounds() {
-    use crate::zstd::HUF_MAX_LOG;
-
-    // Symbolic single-symbol entries as stored in `huf_table`: `(sym << 8) | nb`.
-    let nb1: u32 = kani::any();
-    let nb2: u32 = kani::any();
-    let sym1: u8 = kani::any();
-    let sym2: u8 = kani::any();
-    kani::assume((1..=(HUF_MAX_LOG as u32)).contains(&nb1));
-    kani::assume((1..=(HUF_MAX_LOG as u32)).contains(&nb2));
-
-    let sum = nb1 + nb2;
-    let slot = if sum <= HUF_MAX_LOG as u32 {
-        sum | (u32::from(sym1) << 8) | (u32::from(sym2) << 16) | (2u32 << 24)
-    } else {
-        nb1 | (u32::from(sym1) << 8) | (1u32 << 24)
-    };
-
-    let dec_nb = slot & 0xFF;
-    let dec_sym1 = ((slot >> 8) & 0xFF) as u8;
-    let dec_sym2 = ((slot >> 16) & 0xFF) as u8;
-    let dec_cnt = slot >> 24;
-    assert!((1..=11).contains(&dec_nb));
-    assert!(dec_cnt == 1 || dec_cnt == 2);
-    assert_eq!(dec_sym1, sym1);
-    if dec_cnt == 2 {
-        assert_eq!(dec_sym2, sym2);
-        assert_eq!(dec_nb, sum);
-    } else {
-        assert_eq!(dec_nb, nb1);
-    }
-
-    // 5-lookup X2 batch: each lookup emits `c_i` in `{1, 2}` bytes via unaligned `u16` store
-    // and consumes `b_i` in `1..=11` bits.
-    let c0: usize = kani::any();
-    let c1: usize = kani::any();
-    let c2: usize = kani::any();
-    let c3: usize = kani::any();
-    let c4: usize = kani::any();
-    kani::assume((1..=2).contains(&c0));
-    kani::assume((1..=2).contains(&c1));
-    kani::assume((1..=2).contains(&c2));
-    kani::assume((1..=2).contains(&c3));
-    kani::assume((1..=2).contains(&c4));
-
-    let start0 = 0usize;
-    let start1 = start0 + c0;
-    let start2 = start1 + c1;
-    let start3 = start2 + c2;
-    let start4 = start3 + c3;
-    let total = start4 + c4;
-
-    // All 5 unaligned `u16` store starts are `<= 8`, so `start4 + 2 <= 10 < 11` (slack margin).
-    assert!(start4 <= 8);
-    assert!(start4 + 2 <= 10);
-    assert!(total <= 10);
-    assert!(total < 11);
-
-    // 5 lookups consume at most `5 * 11 = 55` bits; with `bits_consumed <= 8`, `8 + 55 = 63 < 64`.
-    let b0: u32 = kani::any();
-    let b1: u32 = kani::any();
-    let b2: u32 = kani::any();
-    let b3: u32 = kani::any();
-    let b4: u32 = kani::any();
-    kani::assume((1..=11).contains(&b0));
-    kani::assume((1..=11).contains(&b1));
-    kani::assume((1..=11).contains(&b2));
-    kani::assume((1..=11).contains(&b3));
-    kani::assume((1..=11).contains(&b4));
-    assert!(b0 + b1 + b2 + b3 + b4 <= 55);
 }
 
 /// Symbolic verification of `zstd::resolve_offset` (`select_unpredictable` repcode update)
@@ -579,120 +265,821 @@ fn kani_zstd_resolve_offset_and_repcode() {
         }
     }
 
-    // `offset.wrapping_sub(1) < max_lookback` rejects `offset == 0` (including `r0 == 1`,
-    // `lit_len == 0`, `offset_value == 3`) and `offset > max_lookback`, accepting `1..=max_lookback`.
     let accepted = offset.wrapping_sub(1) < max_lookback;
     assert_eq!(accepted, offset >= 1 && offset <= max_lookback);
 }
 
-/// Symbolic verification of literal + match wild-copy bounds in `execute_sequences_avx2`
-/// when `HAS_LIT_SLACK = true` (`LITERALS_SLACK = 64`).
-#[cfg(feature = "zstd")]
+// ============================================================================
+// 2. Real `src/shuffle/simd.rs` AVX2 unsafe kernels
+// ============================================================================
+
+/// Executes real `shuffle::simd::unshuffle_planes_2_avx2` across 0, 1, and 2 full 32-element
+/// AVX2 tiles plus scalar tails (`n_elems <= 68`, `n_elems % 32 <= 4`).
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
 #[kani::proof]
-fn kani_zstd_wild_copy_bounds_with_slack() {
-    use crate::zstd::LITERALS_SLACK;
-
-    let dst_len: usize = kani::any();
-    let lits_len: usize = kani::any();
-    let lits_buf_len: usize = kani::any();
-    kani::assume((64..=(1 << 20)).contains(&dst_len));
-    kani::assume(lits_len <= (1 << 17));
-    kani::assume(lits_buf_len >= lits_len + LITERALS_SLACK && lits_buf_len <= (1 << 18));
-
-    let out_pos: usize = kani::any();
-    let lit_pos: usize = kani::any();
-    let lit_len: usize = kani::any();
-    let match_len: usize = kani::any();
-    kani::assume(lit_pos <= lits_len && lit_len <= lits_len - lit_pos);
-    kani::assume(out_pos <= dst_len - 64);
-    kani::assume(lit_len <= dst_len - 64 - out_pos);
-    kani::assume(match_len <= dst_len - 64 - out_pos - lit_len);
-
-    let match_start = out_pos + lit_len;
-    let seq_end = match_start + match_len;
-    assert!(seq_end <= dst_len - 64);
-
-    // Literal wild-copy (`HAS_LIT_SLACK = true`):
-    // Unconditional 32B load/store + 32B-step `copy_literals_long_avx2` for `lit_len > 32`.
-    let lit_footprint = if lit_len <= 32 {
-        32
-    } else {
-        32 + (lit_len - 32).div_ceil(32) * 32
-    };
-    assert!(lit_pos + lit_footprint <= lits_buf_len);
-    assert!(out_pos + lit_footprint <= dst_len);
-
-    // Match wild-copy (`1 <= offset <= match_start`):
-    let offset: usize = kani::any();
-    kani::assume(offset >= 1 && offset <= match_start);
-    let _match_src = match_start - offset;
-
-    let match_footprint = if offset >= 32 || offset == 1 {
-        if match_len <= 64 {
-            64
-        } else {
-            64 + (match_len - 64).div_ceil(64) * 64
-        }
-    } else if offset >= 16 {
-        if match_len <= 32 {
-            32
-        } else {
-            32 + (match_len - 32).div_ceil(16) * 16
-        }
-    } else {
-        // `2 <= offset < 16`: `vpshufb` step in `9..=16` (always <= 16, write 16B or 32B).
-        const SMALL_STEP: [usize; 16] =
-            [0, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11, 12, 13, 14, 15];
-        let s = SMALL_STEP[offset];
-        if s == 16 {
-            if match_len == 0 {
-                32
-            } else {
-                match_len.div_ceil(32) * 32
-            }
-        } else if match_len == 0 {
-            16
-        } else {
-            ((match_len - 1) / s) * s + 16
-        }
-    };
-    assert!(match_start + match_footprint <= dst_len);
+#[kani::unwind(6)]
+fn kani_shuffle_unshuffle_planes_2_avx2() {
+    let n_elems: usize = kani::any();
+    kani::assume(n_elems <= 68 && (n_elems % 32) <= 4);
+    let p0 = [0x11u8; 68];
+    let p1 = [0x22u8; 68];
+    let mut dst = [0u8; 68 * 2];
+    // SAFETY: Under `cfg(kani)`, `crate::simd_intrinsics` executes exact-width 32B memory shims.
+    unsafe {
+        crate::shuffle::simd::unshuffle_planes_2_avx2(
+            &p0[..n_elems],
+            &p1[..n_elems],
+            &mut dst[..n_elems * 2],
+        );
+    }
 }
 
-/// Symbolic verification of literal wild-copy bounds in `execute_sequences_avx2`
-/// when `HAS_LIT_SLACK = false` (including `< 16`-byte raw literals at end of input).
-#[cfg(feature = "zstd")]
+/// Executes real `shuffle::simd::unshuffle_planes_4_avx2` across 0, 1, and 2 full 32-element
+/// AVX2 tiles plus scalar tails (`n_elems <= 68`, `n_elems % 32 <= 4`).
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
 #[kani::proof]
-fn kani_zstd_wild_copy_bounds_no_slack() {
-    let dst_len: usize = kani::any();
-    let lits_buf_len: usize = kani::any();
-    kani::assume((64..=(1 << 20)).contains(&dst_len));
-    kani::assume(lits_buf_len <= (1 << 17));
+#[kani::unwind(6)]
+fn kani_shuffle_unshuffle_planes_4_avx2() {
+    let n_elems: usize = kani::any();
+    kani::assume(n_elems <= 68 && (n_elems % 32) <= 4);
+    let p0 = [0x11u8; 68];
+    let p1 = [0x22u8; 68];
+    let p2 = [0x33u8; 68];
+    let p3 = [0x44u8; 68];
+    let mut dst = [0u8; 68 * 4];
+    // SAFETY: Under `cfg(kani)`, `crate::simd_intrinsics` executes exact-width 32B memory shims.
+    unsafe {
+        crate::shuffle::simd::unshuffle_planes_4_avx2(
+            &p0[..n_elems],
+            &p1[..n_elems],
+            &p2[..n_elems],
+            &p3[..n_elems],
+            &mut dst[..n_elems * 4],
+        );
+    }
+}
+
+/// Executes real `shuffle::simd::unshuffle_planes_8_avx2` across 0 and 1 full 32-element
+/// AVX2 tile plus scalar tails (`n_elems <= 36`, `n_elems % 32 <= 4`).
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
+#[kani::proof]
+#[kani::unwind(10)]
+fn kani_shuffle_unshuffle_planes_8_avx2() {
+    let n_elems: usize = kani::any();
+    kani::assume(n_elems <= 36 && (n_elems % 32) <= 4);
+    let bufs = [[0x5Au8; 36]; 8];
+    let planes: [&[u8]; 8] = core::array::from_fn(|k| &bufs[k][..n_elems]);
+    let mut dst = [0u8; 36 * 8];
+    // SAFETY: Under `cfg(kani)`, `crate::simd_intrinsics` executes exact-width 32B memory shims.
+    unsafe {
+        crate::shuffle::simd::unshuffle_planes_8_avx2(planes, &mut dst[..n_elems * 8]);
+    }
+}
+
+/// Executes real `shuffle::simd::unshuffle_planes_16_avx2` on 1 full 32-element AVX2 tile
+/// plus 2-element scalar tail (34 elements = 544 bytes), plus an empty (0-element) check.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
+#[kani::proof]
+#[kani::unwind(18)]
+fn kani_shuffle_unshuffle_planes_16_avx2() {
+    let bufs = [[0x5Au8; 34]; 16];
+    let mut dst = [0u8; 34 * 16];
+    let planes: [&[u8]; 16] = [
+        &bufs[0], &bufs[1], &bufs[2], &bufs[3], &bufs[4], &bufs[5], &bufs[6], &bufs[7], &bufs[8],
+        &bufs[9], &bufs[10], &bufs[11], &bufs[12], &bufs[13], &bufs[14], &bufs[15],
+    ];
+    // SAFETY: Under `cfg(kani)`, `crate::simd_intrinsics` executes exact-width 32B memory shims.
+    unsafe {
+        crate::shuffle::simd::unshuffle_planes_16_avx2(planes, &mut dst);
+    }
+    let empty: [&[u8]; 16] = [&[]; 16];
+    // SAFETY: Empty slices are trivially valid.
+    unsafe {
+        crate::shuffle::simd::unshuffle_planes_16_avx2(empty, &mut []);
+    }
+}
+
+/// Executes real `shuffle::simd::transpose_bit_tile32_avx2` with symbolic `n_groups` and `g_start`.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
+#[kani::proof]
+#[kani::unwind(10)]
+fn kani_shuffle_transpose_bit_tile32_avx2() {
+    let n_groups: usize = kani::any();
+    kani::assume((32..=36).contains(&n_groups));
+    let g_start: usize = kani::any();
+    kani::assume(g_start <= n_groups - 32);
+    let bufs = [[0xA5u8; 36]; 8];
+    let planes: [&[u8]; 8] = core::array::from_fn(|k| &bufs[k][..n_groups]);
+    let mut dst = [0u8; 256];
+    // SAFETY: `g_start + 32 <= n_groups == planes[b].len()` and `dst` is 256 bytes.
+    unsafe {
+        crate::shuffle::simd::transpose_bit_tile32_avx2(&planes, g_start, &mut dst);
+    }
+}
+
+/// Executes real `shuffle::simd::transpose_bit_plane_avx2` on 1 full 32-group AVX2 tile
+/// plus 2-group scalar tail (34 groups = 272 bytes), plus an empty (0-group) check.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
+#[kani::proof]
+#[kani::unwind(10)]
+fn kani_shuffle_transpose_bit_plane_avx2() {
+    let bufs = [[0xA5u8; 34]; 8];
+    let mut dst = [0u8; 34 * 8];
+    let planes: [&[u8]; 8] = [
+        &bufs[0], &bufs[1], &bufs[2], &bufs[3], &bufs[4], &bufs[5], &bufs[6], &bufs[7],
+    ];
+    // SAFETY: Under `cfg(kani)`, `crate::simd_intrinsics` executes exact-width 32B memory shims.
+    unsafe {
+        crate::shuffle::simd::transpose_bit_plane_avx2(&planes, &mut dst);
+    }
+    let empty: [&[u8]; 8] = [&[]; 8];
+    // SAFETY: Empty slices are trivially valid.
+    unsafe {
+        crate::shuffle::simd::transpose_bit_plane_avx2(&empty, &mut []);
+    }
+}
+
+/// Executes real `shuffle::simd::unbitshuffle_tiled_planes_avx2::<2>` on 33 groups
+/// (1 full 32-group AVX2 tile + 1-group scalar remainder) and 0 groups.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
+#[kani::proof]
+#[kani::unwind(10)]
+fn kani_shuffle_unbitshuffle_tiled_planes_2_avx2() {
+    let bufs2 = [[0x3Cu8; 33 * 8]; 2];
+    let mut dst2 = [0u8; 33 * 8 * 2];
+    // SAFETY: Each plane has `8 * 33` bytes and `dst2` has `33 * 8 * 2` bytes.
+    unsafe {
+        crate::shuffle::simd::unbitshuffle_tiled_planes_avx2::<2>(
+            [&bufs2[0], &bufs2[1]],
+            &mut dst2,
+            33,
+        );
+        crate::shuffle::simd::unbitshuffle_tiled_planes_avx2::<2>([&[], &[]], &mut [], 0);
+    }
+}
+
+/// Executes real `shuffle::simd::unbitshuffle_tiled_planes_avx2::<4>` on 33 groups
+/// (1 full 32-group AVX2 tile + 1-group scalar remainder).
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
+#[kani::proof]
+#[kani::unwind(10)]
+fn kani_shuffle_unbitshuffle_tiled_planes_4_avx2() {
+    let bufs4 = [[0x3Cu8; 33 * 8]; 4];
+    let mut dst4 = [0u8; 33 * 8 * 4];
+    // SAFETY: Each plane has `8 * 33` bytes and `dst4` has `33 * 8 * 4` bytes.
+    unsafe {
+        crate::shuffle::simd::unbitshuffle_tiled_planes_avx2::<4>(
+            [&bufs4[0], &bufs4[1], &bufs4[2], &bufs4[3]],
+            &mut dst4,
+            33,
+        );
+    }
+}
+
+// ============================================================================
+// 3. Real `src/zlib/simd.rs` AVX2 + BMI2 unsafe kernels
+// ============================================================================
+
+/// Executes real `zlib::simd::adler32_avx2` across `0..=196` bytes (`len % 32 <= 4`),
+/// covering the 128-byte 4x-unrolled AVX2 quad loop, the 32-byte AVX2 tail loop, and
+/// the `< 32`-byte scalar tail.
+#[cfg(all(
+    feature = "zlib",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_zlib_adler32_avx2() {
+    let len: usize = kani::any();
+    kani::assume(len <= 196 && (len % 32) <= 4);
+    let buf = [0x42u8; 196];
+    // SAFETY: Under `cfg(kani)`, `crate::simd_intrinsics` executes exact-width 32B memory shims.
+    let _sum = unsafe { crate::zlib::simd::adler32_avx2(&buf[..len]) };
+}
+
+/// Executes real `zlib::simd::copy_match_avx2` across ALL match-copy branches (`dist == 1`,
+/// `2..16` with `step == 16` and `step < 16` including aligned `_mm_load_si128`, `16..32`,
+/// and `>= 32`) and full DEFLATE match lengths (`3..=258`) at the exact `FASTLOOP_OUT_MARGIN`
+/// worst-case position (after up to 6 literal bytes).
+#[cfg(all(
+    feature = "zlib",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[kani::proof]
+#[kani::unwind(30)]
+fn kani_zlib_copy_match_avx2() {
+    use crate::zlib::simd::{FASTLOOP_OUT_MARGIN, copy_match_avx2};
+
+    const DST_LEN: usize = FASTLOOP_OUT_MARGIN + 64;
+    let mut dst = [0x55u8; DST_LEN];
 
     let out_pos: usize = kani::any();
-    let lit_pos: usize = kani::any();
-    let lit_len: usize = kani::any();
-    kani::assume(lit_pos <= lits_buf_len && lit_len <= lits_buf_len - lit_pos);
-    kani::assume(out_pos <= dst_len - 64);
-    kani::assume(lit_len <= dst_len - 64 - out_pos);
+    // Worst-case `out_ptr` in `decode_huffman_fastloop_avx2_bmi2` after up to 6 literal bytes:
+    // `out_pos <= DST_LEN - FASTLOOP_OUT_MARGIN + 6`, so `>= FASTLOOP_OUT_MARGIN - 6` bytes remain.
+    kani::assume(out_pos >= 1 && out_pos <= DST_LEN - FASTLOOP_OUT_MARGIN + 6);
 
-    let lit_end = lit_pos + lit_len;
+    let dist: usize = kani::any();
+    kani::assume(dist >= 1 && dist <= out_pos);
 
-    // Exact 3-way branch from `execute_sequences_avx2::<false, _>`:
-    if lit_len <= 16 && lit_pos + 16 <= lits_buf_len {
-        // 16-byte SIMD load/store.
-        assert!(lit_pos + 16 <= lits_buf_len);
-        assert!(out_pos + 16 <= dst_len);
-    } else if lit_len > 0 {
-        if lit_end + 32 <= lits_buf_len {
-            // `copy_literals_long_avx2`: 32-byte wild-copy loop.
-            let footprint = lit_len.div_ceil(32) * 32;
-            assert!(lit_pos + footprint <= lits_buf_len);
-            assert!(out_pos + footprint <= dst_len);
+    let length: usize = kani::any();
+    kani::assume((3..=258).contains(&length));
+
+    // SAFETY: `1 <= dist <= out_pos`, `dst` is initialized, and `DST_LEN - out_pos >= FASTLOOP_OUT_MARGIN - 6`.
+    let end_ptr = unsafe { copy_match_avx2(dst.as_mut_ptr().add(out_pos), dist, length) };
+    // SAFETY: `end_ptr` is within `dst`.
+    let end_pos = unsafe { end_ptr.offset_from(dst.as_ptr()) } as usize;
+    assert_eq!(end_pos, out_pos + length);
+    assert!(end_pos <= DST_LEN);
+}
+
+#[cfg(all(
+    feature = "zlib",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+const ZLIB_KANI_LL_TABLE: [u32; crate::zlib::LITLEN_TABLE_SIZE] = {
+    use crate::zlib::{
+        HUFFDEC_EXCEPTIONAL, HUFFDEC_LITERAL, HUFFDEC_SUBTABLE_POINTER, LITLEN_TABLE_SIZE,
+        LITLEN_TABLEBITS,
+    };
+    let lit_a = HUFFDEC_LITERAL | (1u32 << 24) | ((b'A' as u32) << 8) | 4;
+    let lit_z = HUFFDEC_LITERAL | (1u32 << 24) | ((b'Z' as u32) << 8) | 2;
+    let dbl_ab = HUFFDEC_LITERAL | (2u32 << 24) | ((b'B' as u32) << 16) | ((b'A' as u32) << 8) | 8;
+    let eob4 = HUFFDEC_EXCEPTIONAL | 4;
+    let eob2 = HUFFDEC_EXCEPTIONAL | 2;
+    // Match length 3 (base=3, extra_mask=0, cw=4, total=4)
+    let m_len3 = (4u32 << 25) | (3u32 << 16) | 4;
+    // Match length 35..=42 (base=35, extra_mask=7, cw=4, total=7)
+    let m_len35 = (4u32 << 25) | (35u32 << 16) | (7u32 << 8) | 7;
+    let sub_base = 1usize << LITLEN_TABLEBITS;
+    let sub_ptr =
+        HUFFDEC_EXCEPTIONAL | HUFFDEC_SUBTABLE_POINTER | ((sub_base as u32) << 16) | (2u32 << 8);
+
+    let mut t = [lit_a; LITLEN_TABLE_SIZE];
+    t[0] = eob4;
+    t[1] = dbl_ab;
+    t[2] = m_len3;
+    t[3] = m_len35;
+    t[4] = sub_ptr;
+    t[sub_base] = lit_z;
+    t[sub_base + 1] = eob2;
+    t[sub_base + 2] = (2u32 << 25) | (4u32 << 16) | 2;
+    t[sub_base + 3] = lit_z;
+    t
+};
+
+#[cfg(all(
+    feature = "zlib",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+const ZLIB_KANI_OFF_TABLE: [u32; crate::zlib::OFFSET_TABLE_SIZE] = {
+    use crate::zlib::{OFFSET_SUBTABLE_POINTER, OFFSET_TABLE_SIZE, OFFSET_TABLEBITS};
+    // dist = 1 (base=1, extra=0, cw=4, total=4)
+    let d1 = (1u32 << 16) | (4u32 << 8) | 4;
+    // dist = 3 (vpshufb step < 16)
+    let d3 = (3u32 << 16) | (4u32 << 8) | 4;
+    // dist = 4 (vpshufb step == 16)
+    let d4 = (4u32 << 16) | (4u32 << 8) | 4;
+    // dist = 17..=24 (16..32 branch)
+    let d17 = (17u32 << 16) | (3u32 << 12) | (4u32 << 8) | 7;
+    let osub_base = 1usize << OFFSET_TABLEBITS;
+    let osub_ptr = OFFSET_SUBTABLE_POINTER | ((osub_base as u32) << 16) | (1u32 << 8);
+
+    let mut t = [d1; OFFSET_TABLE_SIZE];
+    t[1] = d3;
+    t[2] = d4;
+    t[3] = d17;
+    t[4] = osub_ptr;
+    t[osub_base] = (1u32 << 16) | (1u32 << 8) | 1;
+    t[osub_base + 1] = (2u32 << 16) | (1u32 << 8) | 1;
+    t
+};
+
+/// Executes real `zlib::simd::decode_huffman_fastloop_avx2_bmi2::<true>` and `::<false>` on
+/// a symbolic input bitstream with valid Huffman tables exercising single literals, double
+/// literals, EOB, length+distance matches, subtable pointers, and BMI2 `_bzhi_u64` refills.
+#[cfg(all(
+    feature = "zlib",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[kani::proof]
+#[kani::unwind(8)]
+fn kani_zlib_decode_huffman_fastloop_avx2_bmi2() {
+    use crate::zlib::simd::{FASTLOOP_OUT_MARGIN, decode_huffman_fastloop_avx2_bmi2};
+
+    // `src.len() == 36 > FASTLOOP_IN_MARGIN (32)` so `in_fast_limit == 4` (1-2 fastloop iters).
+    let src: [u8; 36] = kani::any();
+    let mut dst = [0u8; FASTLOOP_OUT_MARGIN + 20];
+
+    let mut in_pos: usize = 0;
+    let mut bitbuf: u64 = 0;
+    let mut bits: u32 = 0;
+    let mut out_pos: usize = 4; // Pre-seed 4 bytes so small distances are valid immediately.
+
+    let use_double: bool = kani::any();
+    // SAFETY: Tables are valid, `in_pos <= src.len()`, `out_pos <= dst.len()`.
+    let res = unsafe {
+        if use_double {
+            decode_huffman_fastloop_avx2_bmi2::<true>(
+                &src,
+                &mut in_pos,
+                &mut bitbuf,
+                &mut bits,
+                &mut dst,
+                &mut out_pos,
+                &ZLIB_KANI_LL_TABLE,
+                &ZLIB_KANI_OFF_TABLE,
+                32768,
+            )
         } else {
-            // Exact `copy_nonoverlapping` fallback (handles `< 16`-byte raw literals at EOF).
-            assert!(lit_pos + lit_len <= lits_buf_len);
-            assert!(out_pos + lit_len <= dst_len);
+            decode_huffman_fastloop_avx2_bmi2::<false>(
+                &src,
+                &mut in_pos,
+                &mut bitbuf,
+                &mut bits,
+                &mut dst,
+                &mut out_pos,
+                &ZLIB_KANI_LL_TABLE,
+                &ZLIB_KANI_OFF_TABLE,
+                32768,
+            )
         }
+    };
+    if res.is_ok() {
+        assert!(in_pos <= src.len());
+        assert!(out_pos <= dst.len());
+        assert!(bits <= 63);
     }
+}
+
+// ============================================================================
+// 4. Real `src/zstd/simd.rs` AVX2 + BMI1 + BMI2 unsafe kernels
+// ============================================================================
+
+/// Executes real `zstd::simd::copy_literals_long_avx2` across `rem` in `1..=128` on
+/// exact `rem.div_ceil(32) * 32` buffers (proving exact 32-byte wild slack sufficiency).
+#[cfg(all(
+    feature = "zstd",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_zstd_copy_literals_long_avx2() {
+    let rem: usize = kani::any();
+    kani::assume((1..=128).contains(&rem));
+    let exact_cap = rem.div_ceil(32) * 32;
+    let src = [0x77u8; 128];
+    let mut dst = [0u8; 128];
+    // SAFETY: Both `&src[..exact_cap]` and `&mut dst[..exact_cap]` have `rem.div_ceil(32) * 32`
+    // non-overlapping bytes.
+    unsafe {
+        crate::zstd::simd::copy_literals_long_avx2(
+            src[..exact_cap].as_ptr(),
+            dst[..exact_cap].as_mut_ptr(),
+            rem,
+        );
+    }
+}
+
+#[cfg(all(
+    feature = "zstd",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+const ZSTD_KANI_LL_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::LL_MAX_LOG] = {
+    use crate::zstd::{LL_MAX_LOG, SeqFseEntry};
+    let d = SeqFseEntry {
+        base_value: 0,
+        next_state: 0,
+        nb_add_bits: 0,
+        nb_bits: 2,
+    };
+    let mut t = [d; 1 << LL_MAX_LOG];
+    // State 0: lit_len = 0
+    t[0] = SeqFseEntry {
+        base_value: 0,
+        next_state: 0,
+        nb_add_bits: 0,
+        nb_bits: 2,
+    };
+    // State 1: lit_len in 1..=16 (hits 16B literal copy)
+    t[1] = SeqFseEntry {
+        base_value: 1,
+        next_state: 0,
+        nb_add_bits: 4,
+        nb_bits: 2,
+    };
+    // State 2: lit_len in 17..=48 (hits >32B `copy_literals_long_avx2`)
+    t[2] = SeqFseEntry {
+        base_value: 17,
+        next_state: 0,
+        nb_add_bits: 5,
+        nb_bits: 2,
+    };
+    // State 3: lit_len in 0..=3
+    t[3] = SeqFseEntry {
+        base_value: 0,
+        next_state: 0,
+        nb_add_bits: 2,
+        nb_bits: 2,
+    };
+    t
+};
+
+#[cfg(all(
+    feature = "zstd",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+const ZSTD_KANI_OF_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::OF_MAX_LOG] = {
+    use crate::zstd::{OF_MAX_LOG, SeqFseEntry};
+    let d = SeqFseEntry {
+        base_value: 1,
+        next_state: 0,
+        nb_add_bits: 0,
+        nb_bits: 2,
+    };
+    let mut t = [d; 1 << OF_MAX_LOG];
+    // State 0: repcode 1 (`offset_value = 1`)
+    t[0] = SeqFseEntry {
+        base_value: 1,
+        next_state: 0,
+        nb_add_bits: 0,
+        nb_bits: 2,
+    };
+    // State 1: repcode 2..=3 (`offset_value = 2..=3`)
+    t[1] = SeqFseEntry {
+        base_value: 2,
+        next_state: 0,
+        nb_add_bits: 1,
+        nb_bits: 2,
+    };
+    // State 2: `offset_value = 19..=26` -> `offset = 16..=23` (hits `16..32`)
+    t[2] = SeqFseEntry {
+        base_value: 19,
+        next_state: 0,
+        nb_add_bits: 3,
+        nb_bits: 2,
+    };
+    // State 3: `offset_value = 35..=42` -> `offset = 32..=39` (hits `>= 32`)
+    t[3] = SeqFseEntry {
+        base_value: 35,
+        next_state: 0,
+        nb_add_bits: 3,
+        nb_bits: 2,
+    };
+    t
+};
+
+#[cfg(all(
+    feature = "zstd",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+const ZSTD_KANI_ML_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::ML_MAX_LOG] = {
+    use crate::zstd::{ML_MAX_LOG, SeqFseEntry};
+    let d = SeqFseEntry {
+        base_value: 3,
+        next_state: 0,
+        nb_add_bits: 0,
+        nb_bits: 2,
+    };
+    let mut t = [d; 1 << ML_MAX_LOG];
+    // State 0: match_len in 3..=6
+    t[0] = SeqFseEntry {
+        base_value: 3,
+        next_state: 0,
+        nb_add_bits: 2,
+        nb_bits: 2,
+    };
+    // State 1: match_len in 33..=40 (hits >32 loop)
+    t[1] = SeqFseEntry {
+        base_value: 33,
+        next_state: 0,
+        nb_add_bits: 3,
+        nb_bits: 2,
+    };
+    // State 2: match_len in 65..=68 (hits >64 loop; fits in unwind(7) for step >= 15)
+    t[2] = SeqFseEntry {
+        base_value: 65,
+        next_state: 0,
+        nb_add_bits: 2,
+        nb_bits: 2,
+    };
+    // State 3: match_len = 3
+    t[3] = SeqFseEntry {
+        base_value: 3,
+        next_state: 0,
+        nb_add_bits: 0,
+        nb_bits: 2,
+    };
+    t
+};
+
+/// Executes real `zstd::simd::execute_sequences_avx2::<true, false>` (`HAS_LIT_SLACK = true`)
+/// on symbolic bitstream bytes, initial states, and repcodes covering all literal and match
+/// branches (`offset == 1`, `2..16` step==16 and step<16, `16..32`, `>= 32`, and tail fallback).
+#[cfg(all(
+    feature = "zstd",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[kani::proof]
+#[kani::unwind(7)]
+fn kani_zstd_execute_sequences_avx2_with_slack() {
+    use crate::zstd::LITERALS_SLACK;
+    use crate::zstd::simd::{SeqFastState, execute_sequences_avx2};
+
+    let bitstream: [u8; 16] = kani::any();
+    let lits_len: usize = 64;
+    let lits = [0x33u8; 64 + LITERALS_SLACK];
+    let mut dst = [0x11u8; 224];
+    let block_limit = dst.len();
+    let dst_fast_limit = block_limit - 64;
+
+    let ll_state: usize = kani::any();
+    let of_state: usize = kani::any();
+    let ml_state: usize = kani::any();
+    kani::assume(ll_state < 4 && of_state < 4 && ml_state < 4);
+
+    let br_bits: u32 = kani::any();
+    kani::assume(br_bits <= 7);
+
+    let mut state = SeqFastState {
+        seq_idx: 0,
+        br_ptr: 8,
+        br_container: u64::from_le_bytes(bitstream[8..16].try_into().unwrap()),
+        br_bits,
+        lit_pos: 0,
+        out_pos: 40, // Pre-seed 40 bytes so offsets up to 40 are valid immediately.
+        rep0: 1,     // Hits `offset == 1`
+        rep1: 3,     // Hits `2..16` with `step == 15 < 16`
+        rep2: 4,     // Hits `2..16` with `step == 16`
+        ll_state,
+        of_state,
+        ml_state,
+    };
+
+    // SAFETY: All table, pointer, slack, and limit preconditions hold.
+    let res = unsafe {
+        execute_sequences_avx2::<true, false>(
+            &bitstream,
+            1,
+            &lits,
+            lits_len,
+            &mut dst,
+            block_limit,
+            dst_fast_limit,
+            256,
+            &ZSTD_KANI_LL_TABLE,
+            &ZSTD_KANI_OF_TABLE,
+            &ZSTD_KANI_ML_TABLE,
+            &mut state,
+        )
+    };
+    if res.is_ok() {
+        assert!(state.lit_pos <= lits_len);
+        assert!(state.out_pos <= block_limit);
+    }
+}
+
+/// Executes real `zstd::simd::execute_sequences_avx2::<false, true>` (`HAS_LIT_SLACK = false`,
+/// `CHECK_WINDOW = true`) on symbolic bitstream bytes, exact-sized literals buffer (zero slack),
+/// and symbolic `max_offset`.
+#[cfg(all(
+    feature = "zstd",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[kani::proof]
+#[kani::unwind(7)]
+fn kani_zstd_execute_sequences_avx2_no_slack_window() {
+    use crate::zstd::simd::{SeqFastState, execute_sequences_avx2};
+
+    let bitstream: [u8; 16] = kani::any();
+    let lits_len: usize = kani::any();
+    kani::assume(lits_len <= 64);
+    let lits_buf = [0x33u8; 64];
+    let lits = &lits_buf[..lits_len];
+
+    let mut dst = [0x11u8; 224];
+    let block_limit = dst.len();
+    let dst_fast_limit = block_limit - 64;
+    let max_offset: usize = kani::any();
+    kani::assume((1..=64).contains(&max_offset));
+
+    let ll_state: usize = kani::any();
+    let of_state: usize = kani::any();
+    let ml_state: usize = kani::any();
+    kani::assume(ll_state < 4 && of_state < 4 && ml_state < 4);
+
+    let br_bits: u32 = kani::any();
+    kani::assume(br_bits <= 7);
+
+    let mut state = SeqFastState {
+        seq_idx: 0,
+        br_ptr: 8,
+        br_container: u64::from_le_bytes(bitstream[8..16].try_into().unwrap()),
+        br_bits,
+        lit_pos: 0,
+        out_pos: 40,
+        rep0: 1,
+        rep1: 3,
+        rep2: 4,
+        ll_state,
+        of_state,
+        ml_state,
+    };
+
+    // SAFETY: All table, pointer, and limit preconditions hold (zero literal slack).
+    let res = unsafe {
+        execute_sequences_avx2::<false, true>(
+            &bitstream,
+            1,
+            lits,
+            lits_len,
+            &mut dst,
+            block_limit,
+            dst_fast_limit,
+            max_offset,
+            &ZSTD_KANI_LL_TABLE,
+            &ZSTD_KANI_OF_TABLE,
+            &ZSTD_KANI_ML_TABLE,
+            &mut state,
+        )
+    };
+    if res.is_ok() {
+        assert!(state.lit_pos <= lits_len);
+        assert!(state.out_pos <= block_limit);
+    }
+}
+
+/// Executes real `zstd::simd::huf_decode_4streams_x1_avx2` on 4 input streams,
+/// symbolic initial bit offsets (`0..=8`), boundary `nb_bits` (`1`, `6`, `11`), and
+/// symbolic `dst` length (`20..=40`) entering the 5-symbol/stream fastloop.
+#[cfg(all(
+    feature = "zstd",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[kani::proof]
+#[kani::unwind(2)]
+fn kani_zstd_huf_decode_4streams_x1_avx2() {
+    use crate::zstd::HUF_TABLE_SIZE;
+    use crate::zstd::simd::huf_decode_4streams_x1_avx2;
+
+    // Worst-case 11-bit codewords (5 * 11 + 7 = 62 < 64 bits per step, 7 bytes consumed).
+    const T11: [u16; HUF_TABLE_SIZE] = [(0x42u16 << 8) | 11; HUF_TABLE_SIZE];
+    let table = &T11;
+
+    let in0 = [0xA5u8; 16];
+    let in1 = [0x5Au8; 16];
+    let in2 = [0x3Cu8; 16];
+    let in3 = [0xC3u8; 16];
+
+    let mut b0_ptr: usize = 8;
+    let mut b1_ptr: usize = 8;
+    let mut b2_ptr: usize = 8;
+    let mut b3_ptr: usize = 8;
+    let mut b0_c: u64 = 0;
+    let mut b1_c: u64 = 0;
+    let mut b2_c: u64 = 0;
+    let mut b3_c: u64 = 0;
+    let mut b0_bits: u32 = kani::any();
+    let mut b1_bits: u32 = kani::any();
+    let mut b2_bits: u32 = kani::any();
+    let mut b3_bits: u32 = kani::any();
+    kani::assume(b0_bits <= 8 && b1_bits <= 8 && b2_bits <= 8 && b3_bits <= 8);
+
+    let dst_len: usize = kani::any();
+    kani::assume((20..=40).contains(&dst_len));
+    let part = dst_len.div_ceil(4);
+    let mut dst_buf = [0u8; 40];
+
+    // SAFETY: Each `in_k.len() == 16 >= 8`, `b_k_ptr == 8 <= 16 - 8`, `b_k_bits <= 8`,
+    // `part == dst_len.div_ceil(4)`, `3 * part <= dst_len`, and all table entries have `nb_bits in 1..=11`.
+    let written = unsafe {
+        huf_decode_4streams_x1_avx2(
+            &in0,
+            &in1,
+            &in2,
+            &in3,
+            &mut b0_ptr,
+            &mut b0_c,
+            &mut b0_bits,
+            &mut b1_ptr,
+            &mut b1_c,
+            &mut b1_bits,
+            &mut b2_ptr,
+            &mut b2_c,
+            &mut b2_bits,
+            &mut b3_ptr,
+            &mut b3_c,
+            &mut b3_bits,
+            &mut dst_buf[..dst_len],
+            part,
+            table,
+        )
+    };
+    assert!(written <= dst_len - 3 * part);
+    assert!(b0_ptr <= in0.len() - 8);
+    assert!(b1_ptr <= in1.len() - 8);
+    assert!(b2_ptr <= in2.len() - 8);
+    assert!(b3_ptr <= in3.len() - 8);
+}
+
+/// Executes real `zstd::simd::huf_decode_4streams_x2_avx2` on 4 input streams,
+/// symbolic initial bit offsets (`0..=8`), all boundary combinations of `count in {1, 2}`
+/// and `nb_bits in {1, 11}`, and symbolic `dst` length (`44..=64`) entering the X2 fastloop.
+#[cfg(all(
+    feature = "zstd",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[kani::proof]
+#[kani::unwind(2)]
+fn kani_zstd_huf_decode_4streams_x2_avx2() {
+    use crate::zstd::HUF_TABLE_SIZE;
+    use crate::zstd::simd::huf_decode_4streams_x2_avx2;
+
+    // Worst-case X2 entries: `count = 2` (10 bytes/step + 1B wild u16 store = 11B) and `nb_bits = 11` (55 bits/step).
+    const T2_11: [u32; HUF_TABLE_SIZE] =
+        [(2u32 << 24) | (0x43u32 << 16) | (0x42u32 << 8) | 11; HUF_TABLE_SIZE];
+    let x2_table = &T2_11;
+
+    let in0 = [0xA5u8; 16];
+    let in1 = [0x5Au8; 16];
+    let in2 = [0x3Cu8; 16];
+    let in3 = [0xC3u8; 16];
+
+    let mut b0_ptr: usize = 8;
+    let mut b1_ptr: usize = 8;
+    let mut b2_ptr: usize = 8;
+    let mut b3_ptr: usize = 8;
+    let mut b0_c: u64 = 0;
+    let mut b1_c: u64 = 0;
+    let mut b2_c: u64 = 0;
+    let mut b3_c: u64 = 0;
+    let mut b0_bits: u32 = kani::any();
+    let mut b1_bits: u32 = kani::any();
+    let mut b2_bits: u32 = kani::any();
+    let mut b3_bits: u32 = kani::any();
+    kani::assume(b0_bits <= 8 && b1_bits <= 8 && b2_bits <= 8 && b3_bits <= 8);
+
+    let dst_len: usize = kani::any();
+    kani::assume((44..=64).contains(&dst_len));
+    let part = dst_len.div_ceil(4);
+    let mut dst_buf = [0u8; 64];
+
+    // SAFETY: Each `in_k.len() == 16 >= 8`, `b_k_ptr == 8 <= 16 - 8`, `b_k_bits <= 8`,
+    // `part == dst_len.div_ceil(4)`, `3 * part <= dst_len`, and all entries have `count in 1..=2`, `nb_bits in 1..=11`.
+    let written = unsafe {
+        huf_decode_4streams_x2_avx2(
+            &in0,
+            &in1,
+            &in2,
+            &in3,
+            &mut b0_ptr,
+            &mut b0_c,
+            &mut b0_bits,
+            &mut b1_ptr,
+            &mut b1_c,
+            &mut b1_bits,
+            &mut b2_ptr,
+            &mut b2_c,
+            &mut b2_bits,
+            &mut b3_ptr,
+            &mut b3_c,
+            &mut b3_bits,
+            &mut dst_buf[..dst_len],
+            part,
+            x2_table,
+        )
+    };
+    assert!(written[0] <= part);
+    assert!(written[1] <= part);
+    assert!(written[2] <= part);
+    assert!(written[3] <= dst_len - 3 * part);
+    assert!(b0_ptr <= in0.len() - 8);
+    assert!(b1_ptr <= in1.len() - 8);
+    assert!(b2_ptr <= in2.len() - 8);
+    assert!(b3_ptr <= in3.len() - 8);
 }

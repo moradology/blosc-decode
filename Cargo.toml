@@ -33,6 +33,7 @@ include = [
     "/src/zstd/simd.rs",
     "/src/zstd/tests.rs",
     "/src/kani_proofs.rs",
+    "/src/simd_intrinsics.rs",
     "/tests/fixtures/",
 ]
 

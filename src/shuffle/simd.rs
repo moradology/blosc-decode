@@ -1,14 +1,14 @@
 //! Opt-in runtime-dispatched AVX2 kernels for byte-unshuffle and bit-unshuffle (`feature = "simd"`).
 
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
-use core::arch::x86_64::*;
+use crate::simd_intrinsics::*;
 
 /// AVX2 2-byte unshuffle: interleaves `p0` and `p1` into `dst[..count * 2]`.
 ///
 /// # Safety
 /// Caller must ensure AVX2 is supported on the current CPU.
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn unshuffle_planes_2_avx2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
+#[cfg_attr(not(kani), target_feature(enable = "avx2"))]
+pub(crate) unsafe fn unshuffle_planes_2_avx2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
     let count = p0.len().min(p1.len()).min(dst.len() / 2);
     let n_chunks = count / 32;
     let p0_ptr = p0.as_ptr();
@@ -42,8 +42,8 @@ pub(super) unsafe fn unshuffle_planes_2_avx2(p0: &[u8], p1: &[u8], dst: &mut [u8
 ///
 /// # Safety
 /// Caller must ensure AVX2 is supported on the current CPU.
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn unshuffle_planes_4_avx2(
+#[cfg_attr(not(kani), target_feature(enable = "avx2"))]
+pub(crate) unsafe fn unshuffle_planes_4_avx2(
     p0: &[u8],
     p1: &[u8],
     p2: &[u8],
@@ -110,7 +110,7 @@ pub(super) unsafe fn unshuffle_planes_4_avx2(
 /// # Safety
 /// Caller must ensure AVX2 is supported and each pointer in `ptrs` is valid for 32 bytes at `off`.
 #[inline]
-#[target_feature(enable = "avx2")]
+#[cfg_attr(not(kani), target_feature(enable = "avx2"))]
 unsafe fn interleave_8x32_avx2(ptrs: [*const u8; 8], off: usize) -> [__m256i; 8] {
     // SAFETY: Caller guarantees each `ptrs[b].add(off)` is readable for 32 bytes.
     unsafe {
@@ -170,8 +170,8 @@ unsafe fn interleave_8x32_avx2(ptrs: [*const u8; 8], off: usize) -> [__m256i; 8]
 ///
 /// # Safety
 /// Caller must ensure AVX2 is supported on the current CPU.
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn unshuffle_planes_8_avx2(planes: [&[u8]; 8], dst: &mut [u8]) {
+#[cfg_attr(not(kani), target_feature(enable = "avx2"))]
+pub(crate) unsafe fn unshuffle_planes_8_avx2(planes: [&[u8]; 8], dst: &mut [u8]) {
     let count = planes
         .iter()
         .map(|p| p.len())
@@ -205,8 +205,8 @@ pub(super) unsafe fn unshuffle_planes_8_avx2(planes: [&[u8]; 8], dst: &mut [u8])
 ///
 /// # Safety
 /// Caller must ensure AVX2 is supported on the current CPU.
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn unshuffle_planes_16_avx2(planes: [&[u8]; 16], dst: &mut [u8]) {
+#[cfg_attr(not(kani), target_feature(enable = "avx2"))]
+pub(crate) unsafe fn unshuffle_planes_16_avx2(planes: [&[u8]; 16], dst: &mut [u8]) {
     let count = planes
         .iter()
         .map(|p| p.len())
@@ -246,7 +246,7 @@ pub(super) unsafe fn unshuffle_planes_16_avx2(planes: [&[u8]; 16], dst: &mut [u8
 /// Transpose 4 consecutive 8×8 bit groups packed in `x` (4 × `u64` lanes, each lane
 /// `[p0[g], p1[g], ..., p7[g]]`) using pure AVX2 64-bit SWAR (zero GPR crossings).
 #[inline]
-#[target_feature(enable = "avx2")]
+#[cfg_attr(not(kani), target_feature(enable = "avx2"))]
 unsafe fn transpose_4_bit_groups_swar_avx2(
     mut x: __m256i,
     m1: __m256i,
@@ -266,8 +266,8 @@ unsafe fn transpose_4_bit_groups_swar_avx2(
 /// # Safety
 /// Caller must ensure AVX2 is supported and each `planes[b]` has length `>= g_start + 32`.
 #[inline]
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn transpose_bit_tile32_avx2(
+#[cfg_attr(not(kani), target_feature(enable = "avx2"))]
+pub(crate) unsafe fn transpose_bit_tile32_avx2(
     planes: &[&[u8]; 8],
     g_start: usize,
     dst: &mut [u8; 256],
@@ -291,8 +291,8 @@ pub(super) unsafe fn transpose_bit_tile32_avx2(
 ///
 /// # Safety
 /// Caller must ensure AVX2 is supported on the current CPU.
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn transpose_bit_plane_avx2(planes: &[&[u8]; 8], byte_dst: &mut [u8]) {
+#[cfg_attr(not(kani), target_feature(enable = "avx2"))]
+pub(crate) unsafe fn transpose_bit_plane_avx2(planes: &[&[u8]; 8], byte_dst: &mut [u8]) {
     let n_groups = planes
         .iter()
         .map(|p| p.len())
@@ -331,8 +331,8 @@ pub(super) unsafe fn transpose_bit_plane_avx2(planes: &[&[u8]; 8], byte_dst: &mu
 /// # Safety
 /// Caller must ensure AVX2 is supported, each slice in `byte_planes` has length `>= 8 * n_groups`,
 /// and `dst.len() >= n_groups * 8 * N`.
-#[target_feature(enable = "avx2")]
-pub(super) unsafe fn unbitshuffle_tiled_planes_avx2<const N: usize>(
+#[cfg_attr(not(kani), target_feature(enable = "avx2"))]
+pub(crate) unsafe fn unbitshuffle_tiled_planes_avx2<const N: usize>(
     byte_planes: [&[u8]; N],
     dst: &mut [u8],
     n_groups: usize,

@@ -62,7 +62,7 @@
 use alloc::vec::Vec;
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
-mod simd;
+pub(crate) mod simd;
 
 #[cfg(test)]
 mod tests;
@@ -94,12 +94,12 @@ pub(crate) const LITERALS_SLACK: usize = 64;
 
 /// Maximum Huffman table accuracy log (RFC 8878 Section 4.2.1.3).
 pub(crate) const HUF_MAX_LOG: usize = 11;
-const HUF_TABLE_SIZE: usize = 1 << HUF_MAX_LOG; // 2048
+pub(crate) const HUF_TABLE_SIZE: usize = 1 << HUF_MAX_LOG; // 2048
 
 /// Maximum FSE accuracy logs (RFC 8878 Section 3.1.1.3.2.2 & 4.2.1.2).
-const LL_MAX_LOG: u8 = 9;
-const OF_MAX_LOG: u8 = 8;
-const ML_MAX_LOG: u8 = 9;
+pub(crate) const LL_MAX_LOG: u8 = 9;
+pub(crate) const OF_MAX_LOG: u8 = 8;
+pub(crate) const ML_MAX_LOG: u8 = 9;
 const HUF_FSE_MAX_LOG: u8 = 6;
 
 const LL_MAX_SYMBOL: usize = 35;
@@ -207,11 +207,11 @@ impl FrameHeader {
 /// sequence baseline (`base_value`) and extra-bit count (`nb_add_bits`) so each sequence
 /// step needs only one table load per stream.
 #[derive(Debug, Clone, Copy, Default)]
-struct SeqFseEntry {
-    base_value: u32,
-    next_state: u16,
-    nb_add_bits: u8,
-    nb_bits: u8,
+pub(crate) struct SeqFseEntry {
+    pub(crate) base_value: u32,
+    pub(crate) next_state: u16,
+    pub(crate) nb_add_bits: u8,
+    pub(crate) nb_bits: u8,
 }
 
 /// FSE table entry for decoding FSE-compressed Huffman weights (max log 6 -> 64 entries).

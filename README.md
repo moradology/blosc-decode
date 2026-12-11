@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml/badge.svg)](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml)
 [![Lean 4 Proofs](https://img.shields.io/badge/Lean%204-87%20theorems%20(0%20sorry)-blueviolet)](proofs/lean/)
-[![Kani Verified](https://img.shields.io/badge/Kani-verified-brightgreen)](src/kani_proofs.rs)
+[![Kani MIR Proofs](https://img.shields.io/badge/Kani-21%20harnesses-brightgreen)](src/kani_proofs.rs)
 
 **Pure-Rust decoder for Blosc 1.x containers** (`#![forbid(unsafe_code)]` by default; optional `simd` feature for runtime-dispatched AVX2) (the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs). No C toolchain required; builds for `wasm32-unknown-unknown`. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
@@ -100,6 +100,16 @@ fn main() -> Result<(), zstd::Error> {
 - **Decode-only, Blosc 1.x only.** No encoder, no Blosc2, no `snappy` sub-codec, and the reserved `BLOSC_DODELTA` flag is rejected with an error.
 - **Single-threaded decode only.** Enable the opt-in `simd` feature on `x86_64` for runtime-dispatched AVX2 `shuffle`, `bitshuffle`, and `zlib` Adler-32 kernels (matching or beating single-threaded `c-blosc` in portable builds; in `no_std` builds, compile with `-C target-feature=+avx2` to enable AVX2); if you need encoding, multi-threaded decoding, or Blosc2, wrap `c-blosc2`.
 - **No Zarr `scientific` filters** (`fixedscaleoffset`, `quantize`, `bitround`, etc.) — kept out to avoid pulling in Zarr metadata/dtype conventions.
+
+## Formal verification & testing scope
+
+By default (`--no-default-features` or default features), the crate compiles with `#![forbid(unsafe_code)]`. Opting into `--features simd` enables `unsafe` x86_64 AVX2/BMI1/BMI2 kernels in `src/shuffle/simd.rs`, `src/zlib/simd.rs`, and `src/zstd/simd.rs` (64-bit x86_64 only).
+
+Verification is layered with explicit boundaries:
+
+- **Kani MIR model checking ([`src/kani_proofs.rs`](src/kani_proofs.rs)):** 21 harnesses run in CI via `cargo kani --all-features --output-format terse -j`. Under `#[cfg(kani)]`, [`src/simd_intrinsics.rs`](src/simd_intrinsics.rs) replaces x86_64 SIMD intrinsics with exact-width memory and alignment shims (`read_unaligned::<[u8; 32]>`, `write_unaligned::<[u8; 32]>`, `read_unaligned::<[u8; 16]>`, `write_unaligned::<[u8; 16]>`, 16-byte-aligned `read::<__m128i>`, and exact `_bzhi_u64` / `_mm_shuffle_epi8` / broadcast semantics), while non-Kani builds re-export `core::arch::x86_64::*` directly with zero wrapper overhead. Kani/CBMC symbolically executes every `unsafe` kernel across `shuffle::simd`, `zlib::simd`, and `zstd::simd` (plus pure table/packing helpers) and checks pointer bounds, alignment, slice indexing, and arithmetic overflow **within each harness's finite buffer sizes and loop unwind bounds**.
+- **Lean 4 proofs ([`proofs/lean/`](proofs/lean/)):** 87 machine-checked theorems (`0 sorry`, axiom-audited in CI) proving **unbounded** arithmetic invariants — wild-copy margins, FSE state-table bounds, Huffman bit-budget bounds, and modulo-64 bit-counter equivalence — for all input sizes, beyond Kani's finite unwind bounds.
+- **What Kani and Lean 4 do *not* prove:** Kani does not verify unbounded stream lengths beyond its per-harness buffer/unwind bounds, LLVM x86_64 machine-code generation, or CPU microarchitecture. Those layers are covered by differential unit/integration tests against `flate2`, `ruzstd`, and `lz4_flex`, plus continuous `libFuzzer` + AddressSanitizer fuzzing under `--features simd`.
 
 ## License
 
