@@ -51,8 +51,7 @@ jobs:
           (cd "$dir"/blosc-decode-* && cargo test --lib)
 
   arm64:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04-arm
+    runs-on: arm64-mini
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
