@@ -225,6 +225,42 @@ fn c_stream_decompress(
     }
 }
 
+/// Returns true iff `src` (possibly concatenated frames) contains a Zstandard frame whose
+/// `ZSTD_getFrameHeader` reports `windowSize > max_window`.
+///
+/// C `ZSTD_decompressStream` bypasses `ZSTD_d_windowLogMax` on single-segment frames when the
+/// caller output buffer already fits `Frame_Content_Size` (because no streaming ring buffer is
+/// allocated), whereas `blosc-decode` strictly enforces `window_size <= max_window` for all frames.
+fn c_any_frame_exceeds_window(mut src: &[u8], max_window: usize) -> bool {
+    while !src.is_empty() {
+        let mut c_hdr = MaybeUninit::<zstd_sys::ZSTD_FrameHeader>::zeroed();
+        let ret = unsafe {
+            zstd_sys::ZSTD_getFrameHeader(
+                c_hdr.as_mut_ptr(),
+                src.as_ptr().cast::<c_void>(),
+                src.len(),
+            )
+        };
+        if ret != 0 {
+            return false;
+        }
+        let c_hdr = unsafe { c_hdr.assume_init() };
+        if c_hdr.frameType == zstd_sys::ZSTD_FrameType_e::ZSTD_frame
+            && c_hdr.windowSize > max_window as u64
+        {
+            return true;
+        }
+        let fsize = unsafe {
+            zstd_sys::ZSTD_findFrameCompressedSize(src.as_ptr().cast::<c_void>(), src.len())
+        };
+        if unsafe { zstd_sys::ZSTD_isError(fsize) } != 0 || fsize == 0 || fsize > src.len() {
+            return false;
+        }
+        src = &src[fsize..];
+    }
+    false
+}
+
 fn check_header_parity(src: &[u8], max_window: usize) {
     let mut c_hdr = MaybeUninit::<zstd_sys::ZSTD_FrameHeader>::zeroed();
     let ret = unsafe {
@@ -578,6 +614,8 @@ fuzz_target!(|data: &[u8]| {
                 );
             }
             (Err(Error::UnsupportedDictionary), Some(_)) => {}
+            (Err(Error::WindowTooLarge), Some(_))
+                if c_any_frame_exceeds_window(&src, max_window) => {}
             // Two upstream libzstd bugs caught by this fuzzer:
             // 1. `HUF_decompress4X1_usingDTable_internal_fast` (`huf_decompress.c:883`) omits
             //    `BIT_endOfDStream(&bit)`, silently accepting truncated/padded 4-stream Huffman.
