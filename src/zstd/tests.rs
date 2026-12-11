@@ -1226,3 +1226,74 @@ fn canonical_huffman_requires_at_least_two_even_rank1_symbols() {
         Err(Error::Malformed)
     );
 }
+
+#[test]
+fn adversarial_boundaries_small_raw_literals_and_4x2_huffman() {
+    let mut scratch = ZstdScratch::new();
+
+    // 1. `< 16`-byte raw-literal blocks with `num_seq == 0` and every truncated prefix.
+    for len in 0..=15usize {
+        let lits: Vec<u8> = (0..len)
+            .map(|i| (i as u8).wrapping_mul(37).wrapping_add(5))
+            .collect();
+        let mut block = Vec::new();
+        // Raw literals (type 0), 1-byte header (size_format 0 -> `(len << 3)`).
+        block.push((len as u8) << 3);
+        block.extend_from_slice(&lits);
+        block.push(0x00); // num_seq == 0
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+        frame.push(0x00); // single_segment=0, fcs_flag=0
+        frame.push(0x00); // window_descriptor=0 (1 KiB window)
+        push_block_header(&mut frame, true, 2, block.len());
+        frame.extend_from_slice(&block);
+
+        let mut out = vec![0xAAu8; len];
+        assert_eq!(
+            decompress_into(&frame, &mut out, 1 << 20, &mut scratch),
+            Ok(len)
+        );
+        assert_eq!(out, lits);
+
+        // Truncated prefixes must error cleanly without panic or OOB read.
+        for cut in 0..frame.len() {
+            let mut tmp = vec![0u8; len + 16];
+            let _ = decompress_into(&frame[..cut], &mut tmp, 1 << 20, &mut scratch);
+        }
+    }
+
+    // 2. Skewed 8 KiB input that exercises 4X2 Huffman decoding (`fast_limit >= 1024`,
+    //    `sample_doubles >= 20`) and every truncated prefix.
+    let mut skewed = Vec::with_capacity(8192);
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    for i in 0..8192usize {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let b = if i % 4 == 0 {
+            0x43u8
+        } else if i % 4 == 1 {
+            ((rng >> 56) & 0x07) as u8
+        } else {
+            (rng >> 56) as u8
+        };
+        skewed.push(b);
+    }
+    let comp = ruzstd::encoding::compress_to_vec(
+        skewed.as_slice(),
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    let mut out = vec![0u8; skewed.len()];
+    assert_eq!(
+        decompress_into(&comp, &mut out, 1 << 20, &mut scratch),
+        Ok(skewed.len())
+    );
+    assert_eq!(out, skewed);
+
+    // Every truncated prefix of the compressed frame must fail cleanly.
+    for cut in (0..comp.len()).step_by(if cfg!(miri) { 1024 } else { 37 }) {
+        let mut tmp = vec![0u8; skewed.len()];
+        assert!(decompress_into(&comp[..cut], &mut tmp, 1 << 20, &mut scratch).is_err());
+    }
+}

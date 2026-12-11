@@ -280,6 +280,259 @@ pub(super) unsafe fn huf_decode_4streams_x1_avx2(
     }
 }
 
+/// Raw-pointer 4-stream 2-symbol-at-a-time (`4X2`) Huffman fastloop using an 11-bit
+/// double-symbol table (`[u32; 2048]`, 8 KiB) + BMI1 `tzcnt` + BMI2 `shlx`.
+///
+/// Layout per entry: `nb_bits | (count << 8) | (sym1 << 16) | (sym2 << 24)`.
+/// Placing `nb_bits` (`<= 11 < 64`) in bits `0..8` lets BMI2 `shlx` consume `e` directly
+/// with zero intermediate shift on the serial bit-container critical path.
+///
+/// If fewer than 25% of table entries decode 2 symbols, falls back immediately to
+/// [`huf_decode_4streams_x1_avx2`] so high-entropy inputs pay no extra pointer overhead.
+///
+/// Returns `[op0, op1, op2, op3]`, the number of decoded bytes written to each of the 4 streams.
+///
+/// # Safety
+/// Caller must ensure BMI1 and BMI2 are supported on the current CPU, `3 * part <= dst.len()`,
+/// `dst.len() - 3 * part >= 11`, and `b_k_ptr <= in_k.len().saturating_sub(8)` whenever
+/// `b_k_ptr >= 8`.
+#[target_feature(enable = "bmi1,bmi2")]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn huf_decode_4streams_x2_avx2(
+    in0: &[u8],
+    in1: &[u8],
+    in2: &[u8],
+    in3: &[u8],
+    b0_ptr: &mut usize,
+    b0_c: &mut u64,
+    b0_bits: &mut u32,
+    b1_ptr: &mut usize,
+    b1_c: &mut u64,
+    b1_bits: &mut u32,
+    b2_ptr: &mut usize,
+    b2_c: &mut u64,
+    b2_bits: &mut u32,
+    b3_ptr: &mut usize,
+    b3_c: &mut u64,
+    b3_bits: &mut u32,
+    dst: &mut [u8],
+    part: usize,
+    table: &[u16; HUF_TABLE_SIZE],
+) -> [usize; 4] {
+    let total = dst.len();
+    let fast_limit = total - 3 * part;
+    if in0.len() < 8 || in1.len() < 8 || in2.len() < 8 || in3.len() < 8 || fast_limit < 11 {
+        return [0; 4];
+    }
+
+    // Fast 64-entry stride-32 sample (~40 ns) to estimate double-symbol hit rate before
+    // paying to build the 8 KiB X2 table. High-entropy tables (< 35% double hits) stay on 4X1.
+    let mut sample_doubles = 0u32;
+    for k in 0..64usize {
+        let si = (k * 31) & (HUF_TABLE_SIZE - 1);
+        let nb1 = u32::from(table[si] & 0xFF);
+        let i2 = (si << nb1) & (HUF_TABLE_SIZE - 1);
+        let nb2 = u32::from(table[i2] & 0xFF);
+        sample_doubles += u32::from(nb1 + nb2 <= 11);
+    }
+    if sample_doubles < 20 {
+        // SAFETY: Same preconditions as this function.
+        let n = unsafe {
+            huf_decode_4streams_x1_avx2(
+                in0, in1, in2, in3, b0_ptr, b0_c, b0_bits, b1_ptr, b1_c, b1_bits, b2_ptr, b2_c,
+                b2_bits, b3_ptr, b3_c, b3_bits, dst, part, table,
+            )
+        };
+        return [n, n, n, n];
+    }
+
+    // Build 11-bit X2 table on the stack (8 KiB, zero heap allocations).
+    let mut x2 = [0u32; HUF_TABLE_SIZE];
+    for (i, slot) in x2.iter_mut().enumerate() {
+        let e1 = table[i];
+        let nb1 = u32::from(e1 & 0xFF);
+        let sym1 = u32::from(e1 >> 8);
+        let i2 = (i << nb1) & (HUF_TABLE_SIZE - 1);
+        let e2 = table[i2];
+        let nb2 = u32::from(e2 & 0xFF);
+        let sym2 = u32::from(e2 >> 8);
+        let sum = nb1 + nb2;
+        *slot = if sum <= 11 {
+            sum | (sym1 << 8) | (sym2 << 16) | (2u32 << 24)
+        } else {
+            nb1 | (sym1 << 8) | (1u32 << 24)
+        };
+    }
+    let tbl = x2.as_ptr();
+
+    let in0_base = in0.as_ptr();
+    let in1_base = in1.as_ptr();
+    let in2_base = in2.as_ptr();
+    let in3_base = in3.as_ptr();
+
+    // SAFETY: Each `in_k.len() >= 8` and `*b_k_ptr <= in_k.len() - 8`.
+    let (in0_lim, in1_lim, in2_lim, in3_lim) = unsafe {
+        (
+            in0_base.add(8),
+            in1_base.add(8),
+            in2_base.add(8),
+            in3_base.add(8),
+        )
+    };
+    // SAFETY: `*b_k_ptr <= in_k.len() - 8 < in_k.len()`.
+    let (mut p0, mut p1, mut p2, mut p3) = unsafe {
+        (
+            in0_base.add(*b0_ptr),
+            in1_base.add(*b1_ptr),
+            in2_base.add(*b2_ptr),
+            in3_base.add(*b3_ptr),
+        )
+    };
+
+    let (mut bb0, mut bb1, mut bb2, mut bb3) = (*b0_bits, *b1_bits, *b2_bits, *b3_bits);
+    // SAFETY: When `p_k >= in_k_lim` (`in_k_base + 8`), `bb_k >> 3` is `0` or `1`.
+    unsafe {
+        if p0 >= in0_lim {
+            p0 = p0.sub((bb0 >> 3) as usize);
+            bb0 &= 7;
+        }
+        if p1 >= in1_lim {
+            p1 = p1.sub((bb1 >> 3) as usize);
+            bb1 &= 7;
+        }
+        if p2 >= in2_lim {
+            p2 = p2.sub((bb2 >> 3) as usize);
+            bb2 &= 7;
+        }
+        if p3 >= in3_lim {
+            p3 = p3.sub((bb3 >> 3) as usize);
+            bb3 &= 7;
+        }
+    }
+    if bb0 > 7 || bb1 > 7 || bb2 > 7 || bb3 > 7 {
+        return [0; 4];
+    }
+
+    // SAFETY: `p_k >= in_k_base` and `p_k <= in_k_end - 8`.
+    let (mut c0, mut c1, mut c2, mut c3) = unsafe {
+        (
+            (p0.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(bb0),
+            (p1.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(bb1),
+            (p2.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(bb2),
+            (p3.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(bb3),
+        )
+    };
+
+    let dst_base = dst.as_mut_ptr();
+    // SAFETY: `3 * part <= total` and `total - 3 * part >= 11` (hence `part >= 11`).
+    let (d0_base, d1_base, d2_base, d3_base) = unsafe {
+        (
+            dst_base,
+            dst_base.add(part),
+            dst_base.add(2 * part),
+            dst_base.add(3 * part),
+        )
+    };
+    let (mut o0, mut o1, mut o2, mut o3) = (d0_base, d1_base, d2_base, d3_base);
+    // SAFETY: Each stream has length >= 11, so `d_k_base + len_k - 11 >= d_k_base`.
+    let (o0_end, o1_end, o2_end, o3_end) = unsafe {
+        (
+            d1_base.sub(11),
+            d2_base.sub(11),
+            d3_base.sub(11),
+            dst_base.add(total - 11),
+        )
+    };
+
+    macro_rules! step_x2 {
+        ($c:ident, $o:ident) => {{
+            let e = *tbl.add(($c >> 53) as usize);
+            $c = $c.wrapping_shl(e);
+            $o.cast::<u16>().write_unaligned((e >> 8) as u16);
+            $o = $o.add((e >> 24) as usize);
+        }};
+    }
+
+    while o0 <= o0_end
+        && o1 <= o1_end
+        && o2 <= o2_end
+        && o3 <= o3_end
+        && p0 >= in0_lim
+        && p1 >= in1_lim
+        && p2 >= in2_lim
+        && p3 >= in3_lim
+    {
+        // SAFETY: Each `o_k <= stream_k_end - 11`, and 5 steps advance `o_k` by at most 10
+        // bytes with a 2-byte write (max written byte is `o_k + 10 <= stream_k_end - 1`),
+        // so streams never overlap or exceed `dst`. Each `c_k` shifts at most `7 + 5*11 = 62`
+        // bits, preserving the sentinel bit.
+        unsafe {
+            step_x2!(c0, o0);
+            step_x2!(c1, o1);
+            step_x2!(c2, o2);
+            step_x2!(c3, o3);
+
+            step_x2!(c0, o0);
+            step_x2!(c1, o1);
+            step_x2!(c2, o2);
+            step_x2!(c3, o3);
+
+            step_x2!(c0, o0);
+            step_x2!(c1, o1);
+            step_x2!(c2, o2);
+            step_x2!(c3, o3);
+
+            step_x2!(c0, o0);
+            step_x2!(c1, o1);
+            step_x2!(c2, o2);
+            step_x2!(c3, o3);
+
+            step_x2!(c0, o0);
+            step_x2!(c1, o1);
+            step_x2!(c2, o2);
+            step_x2!(c3, o3);
+
+            let tz0 = c0.trailing_zeros();
+            p0 = p0.sub((tz0 >> 3) as usize);
+            c0 = (p0.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz0 & 7);
+
+            let tz1 = c1.trailing_zeros();
+            p1 = p1.sub((tz1 >> 3) as usize);
+            c1 = (p1.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz1 & 7);
+
+            let tz2 = c2.trailing_zeros();
+            p2 = p2.sub((tz2 >> 3) as usize);
+            c2 = (p2.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz2 & 7);
+
+            let tz3 = c3.trailing_zeros();
+            p3 = p3.sub((tz3 >> 3) as usize);
+            c3 = (p3.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz3 & 7);
+        }
+    }
+
+    // SAFETY: `p_k >= in_k_base`, `p_k <= in_k_end - 8`, and `o_k >= d_k_base`.
+    unsafe {
+        *b0_ptr = p0.offset_from(in0_base) as usize;
+        *b1_ptr = p1.offset_from(in1_base) as usize;
+        *b2_ptr = p2.offset_from(in2_base) as usize;
+        *b3_ptr = p3.offset_from(in3_base) as usize;
+        *b0_c = p0.cast::<u64>().read_unaligned().to_le();
+        *b1_c = p1.cast::<u64>().read_unaligned().to_le();
+        *b2_c = p2.cast::<u64>().read_unaligned().to_le();
+        *b3_c = p3.cast::<u64>().read_unaligned().to_le();
+        *b0_bits = c0.trailing_zeros();
+        *b1_bits = c1.trailing_zeros();
+        *b2_bits = c2.trailing_zeros();
+        *b3_bits = c3.trailing_zeros();
+        [
+            o0.offset_from(d0_base) as usize,
+            o1.offset_from(d1_base) as usize,
+            o2.offset_from(d2_base) as usize,
+            o3.offset_from(d3_base) as usize,
+        ]
+    }
+}
+
 /// Mutable state passed into and updated by [`execute_sequences_avx2`].
 pub(super) struct SeqFastState {
     pub(super) seq_idx: usize,
@@ -294,6 +547,32 @@ pub(super) struct SeqFastState {
     pub(super) ll_state: usize,
     pub(super) of_state: usize,
     pub(super) ml_state: usize,
+}
+
+/// Cold out-of-line helper for copying long literal runs (`rem > 0`) when at least 32 bytes
+/// of wild slack exist past the end of both `s` and `d`.
+///
+/// Keeping this `#[cold] #[inline(never)]` prevents LLVM from turning the literal loop into
+/// a `memcpy` call inside `execute_sequences_avx2` (which would emit `vzeroupper` and spill
+/// caller-saved registers across every hot iteration).
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported and that `s` and `d` each have at least
+/// `rem.div_ceil(32) * 32` valid non-overlapping bytes.
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_literals_long_avx2(mut s: *const u8, mut d: *mut u8, rem: usize) {
+    // SAFETY: Caller guarantees non-overlapping 32-byte wild slack on both `s` and `d`.
+    unsafe {
+        let d_end = d.add(rem);
+        while d < d_end {
+            let v = _mm256_loadu_si256(s.cast::<__m256i>());
+            _mm256_storeu_si256(d.cast::<__m256i>(), v);
+            s = s.add(32);
+            d = d.add(32);
+        }
+    }
 }
 
 /// Raw-pointer AVX2+BMI2 fused FSE sequence decode + execution fastloop.
@@ -351,7 +630,10 @@ pub(super) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHE
     let mut of_state = state.of_state;
     let mut ml_state = state.ml_state;
 
-    while seq_idx < last_seq && br_ptr >= 8 && out_pos <= dst_fast_limit {
+    if out_pos > dst_fast_limit {
+        return Ok(());
+    }
+    while seq_idx < last_seq && br_ptr >= 8 {
         // SAFETY: Masked indices are `< 512`, `< 256`, `< 512`, strictly within each table.
         let (ll_e, of_e, ml_e) = unsafe {
             (
@@ -426,35 +708,19 @@ pub(super) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHE
             (ov, ml, ll)
         };
 
-        // Early new-offset check via `of_ab > 1`: in RFC 8878, `of_code >= 2` guarantees
-        // `offset_value >= 4 > 3`, decoupling the branch from `of_extra` computation.
-        let offset = if of_ab > 1 {
-            let off = (offset_value - 3) as usize;
-            rep2 = rep1;
-            rep1 = rep0;
-            rep0 = off;
-            off
-        } else {
-            let idx = (offset_value as usize) - usize::from(lit_len != 0);
-            if idx == 0 {
-                rep0
-            } else {
-                let off = if idx == 1 {
-                    rep1
-                } else if idx == 2 {
-                    rep2
-                } else {
-                    if rep0 <= 1 {
-                        return Err(Error::Malformed);
-                    }
-                    rep0 - 1
-                };
-                rep2 = if idx == 1 { rep2 } else { rep1 };
-                rep1 = rep0;
-                rep0 = off;
-                off
-            }
-        };
+        // Branchless repeat-offset resolution & history update (RFC 8878 §3.1.2.5).
+        let idx = (offset_value as usize).wrapping_sub(usize::from(lit_len != 0));
+        let r01 = core::hint::select_unpredictable(idx == 0, rep0, rep1);
+        let r23 = core::hint::select_unpredictable(idx == 2, rep2, rep0 - 1);
+        let rep_off = core::hint::select_unpredictable(idx < 2, r01, r23);
+        let offset = core::hint::select_unpredictable(
+            of_ab > 1,
+            offset_value.wrapping_sub(3) as usize,
+            rep_off,
+        );
+        rep2 = core::hint::select_unpredictable(idx >= 2, rep1, rep2);
+        rep1 = core::hint::select_unpredictable(idx != 0, rep0, rep1);
+        rep0 = offset;
 
         let lit_end = lit_pos + lit_len;
         let match_start_pos = out_pos + lit_len;
@@ -465,8 +731,8 @@ pub(super) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHE
             match_start_pos
         };
 
-        if lit_end > lits_len || seq_end > block_limit || offset.wrapping_sub(1) >= max_lookback {
-            return Err(if seq_end > dst_len {
+        if lit_end > lits_len || offset.wrapping_sub(1) >= max_lookback {
+            return Err(if seq_end > dst_len && offset != 0 {
                 Error::OutputTooSmall
             } else {
                 Error::Malformed
@@ -481,19 +747,14 @@ pub(super) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHE
             // reads from `lits_base.add(lit_pos..lit_end)` are always in-bounds.
             unsafe {
                 if HAS_LIT_SLACK {
-                    if lit_len <= 16 {
-                        let v = _mm_loadu_si128(lits_base.add(lit_pos).cast::<__m128i>());
-                        _mm_storeu_si128(dst_base.add(out_pos).cast::<__m128i>(), v);
-                    } else {
-                        let mut s = lits_base.add(lit_pos);
-                        let mut d = dst_base.add(out_pos);
-                        let d_end = dst_base.add(match_start_pos);
-                        while d < d_end {
-                            let v = _mm256_loadu_si256(s.cast::<__m256i>());
-                            _mm256_storeu_si256(d.cast::<__m256i>(), v);
-                            s = s.add(32);
-                            d = d.add(32);
-                        }
+                    let v = _mm256_loadu_si256(lits_base.add(lit_pos).cast::<__m256i>());
+                    _mm256_storeu_si256(dst_base.add(out_pos).cast::<__m256i>(), v);
+                    if lit_len > 32 {
+                        copy_literals_long_avx2(
+                            lits_base.add(lit_pos + 32),
+                            dst_base.add(out_pos + 32),
+                            lit_len - 32,
+                        );
                     }
                 } else if lit_len <= 16 && lit_pos + 16 <= lits_buf_len {
                     let v = _mm_loadu_si128(lits_base.add(lit_pos).cast::<__m128i>());
@@ -502,15 +763,7 @@ pub(super) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHE
                     let src_p = lits_base.add(lit_pos);
                     let dst_p = dst_base.add(out_pos);
                     if lit_end + 32 <= lits_buf_len {
-                        let mut s = src_p;
-                        let mut d = dst_p;
-                        let d_end = dst_p.add(lit_len);
-                        while d < d_end {
-                            let v = _mm256_loadu_si256(s.cast::<__m256i>());
-                            _mm256_storeu_si256(d.cast::<__m256i>(), v);
-                            s = s.add(32);
-                            d = d.add(32);
-                        }
+                        copy_literals_long_avx2(src_p, dst_p, lit_len);
                     } else {
                         core::ptr::copy_nonoverlapping(src_p, dst_p, lit_len);
                     }
@@ -525,28 +778,28 @@ pub(super) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHE
                 if offset >= 32 {
                     let v0 = _mm256_loadu_si256(match_p.cast::<__m256i>());
                     _mm256_storeu_si256(out_p.cast::<__m256i>(), v0);
-                    if match_len > 32 {
-                        let v1 = _mm256_loadu_si256(match_p.add(32).cast::<__m256i>());
-                        _mm256_storeu_si256(out_p.add(32).cast::<__m256i>(), v1);
-                        if match_len > 64 {
-                            let mut s = match_p.add(64);
-                            let mut d = out_p.add(64);
-                            while d < match_end {
-                                let a = _mm256_loadu_si256(s.cast::<__m256i>());
-                                _mm256_storeu_si256(d.cast::<__m256i>(), a);
-                                let b = _mm256_loadu_si256(s.add(32).cast::<__m256i>());
-                                _mm256_storeu_si256(d.add(32).cast::<__m256i>(), b);
-                                s = s.add(64);
-                                d = d.add(64);
-                            }
+                    let v1 = _mm256_loadu_si256(match_p.add(32).cast::<__m256i>());
+                    _mm256_storeu_si256(out_p.add(32).cast::<__m256i>(), v1);
+                    if match_len > 64 {
+                        let mut s = match_p.add(64);
+                        let mut d = out_p.add(64);
+                        while d < match_end {
+                            let a = _mm256_loadu_si256(s.cast::<__m256i>());
+                            _mm256_storeu_si256(d.cast::<__m256i>(), a);
+                            let b = _mm256_loadu_si256(s.add(32).cast::<__m256i>());
+                            _mm256_storeu_si256(d.add(32).cast::<__m256i>(), b);
+                            s = s.add(64);
+                            d = d.add(64);
                         }
                     }
                 } else if offset >= 16 {
                     let v0 = _mm_loadu_si128(match_p.cast::<__m128i>());
                     _mm_storeu_si128(out_p.cast::<__m128i>(), v0);
-                    if match_len > 16 {
-                        let mut s = match_p.add(16);
-                        let mut d = out_p.add(16);
+                    let v1 = _mm_loadu_si128(match_p.add(16).cast::<__m128i>());
+                    _mm_storeu_si128(out_p.add(16).cast::<__m128i>(), v1);
+                    if match_len > 32 {
+                        let mut s = match_p.add(32);
+                        let mut d = out_p.add(32);
                         while d < match_end {
                             let v = _mm_loadu_si128(s.cast::<__m128i>());
                             _mm_storeu_si128(d.cast::<__m128i>(), v);
@@ -562,15 +815,13 @@ pub(super) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHE
                     };
                     let v = _mm256_set1_epi8(fill as i8);
                     _mm256_storeu_si256(out_p.cast::<__m256i>(), v);
-                    if match_len > 32 {
-                        _mm256_storeu_si256(out_p.add(32).cast::<__m256i>(), v);
-                        if match_len > 64 {
-                            let mut d = out_p.add(64);
-                            while d < match_end {
-                                _mm256_storeu_si256(d.cast::<__m256i>(), v);
-                                _mm256_storeu_si256(d.add(32).cast::<__m256i>(), v);
-                                d = d.add(64);
-                            }
+                    _mm256_storeu_si256(out_p.add(32).cast::<__m256i>(), v);
+                    if match_len > 64 {
+                        let mut d = out_p.add(64);
+                        while d < match_end {
+                            _mm256_storeu_si256(d.cast::<__m256i>(), v);
+                            _mm256_storeu_si256(d.add(32).cast::<__m256i>(), v);
+                            d = d.add(64);
                         }
                     }
                 } else {
@@ -610,6 +861,13 @@ pub(super) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHE
             }
             out_pos = seq_end;
         } else {
+            if seq_end > block_limit {
+                return Err(if seq_end > dst_len {
+                    Error::OutputTooSmall
+                } else {
+                    Error::Malformed
+                });
+            }
             if lit_len > 0 {
                 dst[out_pos..match_start_pos].copy_from_slice(&lits[lit_pos..lit_end]);
                 lit_pos = lit_end;

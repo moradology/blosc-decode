@@ -470,11 +470,32 @@ impl SeqKind {
     }
 }
 
+const LL_INFO_64: [(u32, u8); 64] = {
+    let mut t = [(0u32, 0u8); 64];
+    let mut i = 0;
+    while i < LL_BASELINE.len() {
+        t[i] = (LL_BASELINE[i], LL_EXTRA_BITS[i]);
+        i += 1;
+    }
+    t
+};
+
+const ML_INFO_64: [(u32, u8); 64] = {
+    let mut t = [(0u32, 0u8); 64];
+    let mut i = 0;
+    while i < ML_BASELINE.len() {
+        t[i] = (ML_BASELINE[i], ML_EXTRA_BITS[i]);
+        i += 1;
+    }
+    t
+};
+
 const fn seq_symbol_info(kind: SeqKind, sym: usize) -> (u32, u8) {
+    let idx = sym & 63;
     match kind {
-        SeqKind::Ll => (LL_BASELINE[sym], LL_EXTRA_BITS[sym]),
-        SeqKind::Of => (1u32 << sym, sym as u8),
-        SeqKind::Ml => (ML_BASELINE[sym], ML_EXTRA_BITS[sym]),
+        SeqKind::Ll => LL_INFO_64[idx],
+        SeqKind::Of => (1u32 << (idx & 31), idx as u8),
+        SeqKind::Ml => ML_INFO_64[idx],
     }
 }
 
@@ -1513,38 +1534,68 @@ fn huf_decode_4streams(
 
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if fast_limit >= 5 && simd::has_avx2_bmi2() {
-        // SAFETY: `simd::has_avx2_bmi2()` verified AVX2, BMI1, and BMI2 support,
-        // `3 * part <= dst.len()`, and `b0..b3` were initialized by `BackBitReader::new`.
-        op = unsafe {
-            simd::huf_decode_4streams_x1_avx2(
-                in0,
-                in1,
-                in2,
-                in3,
-                &mut b0.ptr,
-                &mut b0.container,
-                &mut b0.bits_consumed,
-                &mut b1.ptr,
-                &mut b1.container,
-                &mut b1.bits_consumed,
-                &mut b2.ptr,
-                &mut b2.container,
-                &mut b2.bits_consumed,
-                &mut b3.ptr,
-                &mut b3.container,
-                &mut b3.bits_consumed,
-                dst,
-                part,
-                table,
-            )
+        let [op0, op1, op2, op3] = if fast_limit >= 1024 {
+            // SAFETY: `simd::has_avx2_bmi2()` verified AVX2, BMI1, and BMI2 support,
+            // `3 * part <= dst.len()`, `fast_limit >= 1024 >= 11`, and `b0..b3` were
+            // initialized by `BackBitReader::new`.
+            unsafe {
+                simd::huf_decode_4streams_x2_avx2(
+                    in0,
+                    in1,
+                    in2,
+                    in3,
+                    &mut b0.ptr,
+                    &mut b0.container,
+                    &mut b0.bits_consumed,
+                    &mut b1.ptr,
+                    &mut b1.container,
+                    &mut b1.bits_consumed,
+                    &mut b2.ptr,
+                    &mut b2.container,
+                    &mut b2.bits_consumed,
+                    &mut b3.ptr,
+                    &mut b3.container,
+                    &mut b3.bits_consumed,
+                    dst,
+                    part,
+                    table,
+                )
+            }
+        } else {
+            // SAFETY: `simd::has_avx2_bmi2()` verified AVX2, BMI1, and BMI2 support,
+            // `3 * part <= dst.len()`, and `b0..b3` were initialized by `BackBitReader::new`.
+            let n = unsafe {
+                simd::huf_decode_4streams_x1_avx2(
+                    in0,
+                    in1,
+                    in2,
+                    in3,
+                    &mut b0.ptr,
+                    &mut b0.container,
+                    &mut b0.bits_consumed,
+                    &mut b1.ptr,
+                    &mut b1.container,
+                    &mut b1.bits_consumed,
+                    &mut b2.ptr,
+                    &mut b2.container,
+                    &mut b2.bits_consumed,
+                    &mut b3.ptr,
+                    &mut b3.container,
+                    &mut b3.bits_consumed,
+                    dst,
+                    part,
+                    table,
+                )
+            };
+            [n, n, n, n]
         };
         let (d0, rest) = dst.split_at_mut(part);
         let (d1, rest) = rest.split_at_mut(part);
         let (d2, d3) = rest.split_at_mut(part);
-        huf_decode_tail(&mut b0, &mut d0[op..], table)?;
-        huf_decode_tail(&mut b1, &mut d1[op..], table)?;
-        huf_decode_tail(&mut b2, &mut d2[op..], table)?;
-        huf_decode_tail(&mut b3, &mut d3[op..], table)?;
+        huf_decode_tail(&mut b0, &mut d0[op0..], table)?;
+        huf_decode_tail(&mut b1, &mut d1[op1..], table)?;
+        huf_decode_tail(&mut b2, &mut d2[op2..], table)?;
+        huf_decode_tail(&mut b3, &mut d3[op3..], table)?;
         return Ok(());
     }
 
@@ -1887,6 +1938,7 @@ fn decode_fse_weights(
 
 /// Build an FSE decoding table from normalized `counts` (RFC 8878 Section 4.1.1), calling
 /// `emit(state, symbol, next_state_base, nb_bits)` for each of the `1 << table_log` states.
+#[inline(always)]
 fn build_fse_table(
     counts: &[i16],
     table_log: u8,
@@ -1914,36 +1966,45 @@ fn build_fse_table(
 
     if high_threshold == table_size - 1 {
         // No low-probability symbols: lay the symbols down in order 8 bytes at a time, then
-        // scatter them with the fixed step, avoiding a data-dependent inner loop
-        // (libzstd `FSE_buildDTable_internal`).
+        // scatter them 4 at a time with the fixed step (libzstd `FSE_buildDTable_internal`).
         let mut spread = [0u8; MAX_TABLE + 8];
         let mut pos = 0usize;
         for (s, &c) in counts.iter().enumerate() {
-            let run = [s as u8; 8];
-            let n = c as usize;
-            let mut i = 0;
-            loop {
-                spread[pos + i..pos + i + 8].copy_from_slice(&run);
-                i += 8;
-                if i >= n {
-                    break;
+            if c > 0 {
+                let run = [s as u8; 8];
+                let n = c as usize;
+                let mut i = 0;
+                loop {
+                    spread[pos + i..pos + i + 8].copy_from_slice(&run);
+                    i += 8;
+                    if i >= n {
+                        break;
+                    }
                 }
+                pos += n;
             }
-            pos += n;
         }
-        let mut position = 0usize;
-        for &sym in &spread[..table_size] {
-            symbols[position] = sym;
-            position = (position + step) & table_mask;
+        let mut p0 = 0usize;
+        for chunk in spread[..table_size].chunks_exact(4) {
+            let p1 = (p0 + step) & table_mask;
+            let p2 = (p1 + step) & table_mask;
+            let p3 = (p2 + step) & table_mask;
+            symbols[p0] = chunk[0];
+            symbols[p1] = chunk[1];
+            symbols[p2] = chunk[2];
+            symbols[p3] = chunk[3];
+            p0 = (p3 + step) & table_mask;
         }
     } else {
         let mut position = 0usize;
         for (s, &c) in counts.iter().enumerate() {
-            for _ in 0..c.max(0) {
-                symbols[position] = s as u8;
-                position = (position + step) & table_mask;
-                while position > high_threshold {
+            if c > 0 {
+                for _ in 0..c {
+                    symbols[position] = s as u8;
                     position = (position + step) & table_mask;
+                    while position > high_threshold {
+                        position = (position + step) & table_mask;
+                    }
                 }
             }
         }
@@ -1952,15 +2013,49 @@ fn build_fse_table(
         }
     }
 
+    const HIGH_BIT: [u8; 513] = {
+        let mut t = [0u8; 513];
+        let mut i = 1usize;
+        while i <= 512 {
+            t[i] = i.ilog2() as u8;
+            i += 1;
+        }
+        t
+    };
     for (state, &sym) in symbols[..table_size].iter().enumerate() {
         let next = &mut sym_next[usize::from(sym) & 63];
-        let next_state = u32::from(*next);
+        let next_state = usize::from(*next);
         *next += 1;
-        let nb_bits = table_log - (31 - next_state.leading_zeros()) as u8;
-        let base = ((next_state << nb_bits) as usize - table_size) as u16;
+        let nb_bits = table_log - HIGH_BIT[next_state.min(512)];
+        let base = ((next_state << nb_bits) - table_size) as u16;
         emit(state, sym, base, nb_bits);
     }
     Ok(())
+}
+
+/// Populate `table[..1 << table_log]` for a single known `SeqKind` so the symbol-info
+/// lookup is monomorphized (no per-state `match kind`) and slice indexing is bounds-check-free.
+fn fill_seq_fse_table<const KIND: u8>(
+    counts: &[i16],
+    table_log: u8,
+    table: &mut [SeqFseEntry],
+) -> Result<(), Error> {
+    let kind = match KIND {
+        0 => SeqKind::Ll,
+        1 => SeqKind::Of,
+        _ => SeqKind::Ml,
+    };
+    let table_size = 1usize << table_log;
+    let out = &mut table[..table_size];
+    build_fse_table(counts, table_log, |i, sym, next_state, nb_bits| {
+        let (base_value, nb_add_bits) = seq_symbol_info(kind, usize::from(sym));
+        out[i] = SeqFseEntry {
+            base_value,
+            next_state,
+            nb_add_bits,
+            nb_bits,
+        };
+    })
 }
 
 /// Read an FSE table description for a sequence field into `table`.
@@ -1973,19 +2068,11 @@ fn read_seq_fse_table(
     let mut counts = [0i16; 64];
     let (table_log, num_syms, bytes_consumed) =
         read_fse_norm_counts(src, kind.max_symbol(), kind.max_log(), &mut counts)?;
-    build_fse_table(
-        &counts[..num_syms],
-        table_log,
-        |i, sym, next_state, nb_bits| {
-            let (base_value, nb_add_bits) = seq_symbol_info(kind, usize::from(sym));
-            table[i] = SeqFseEntry {
-                base_value,
-                next_state,
-                nb_add_bits,
-                nb_bits,
-            };
-        },
-    )?;
+    match kind {
+        SeqKind::Ll => fill_seq_fse_table::<0>(&counts[..num_syms], table_log, table)?,
+        SeqKind::Of => fill_seq_fse_table::<1>(&counts[..num_syms], table_log, table)?,
+        SeqKind::Ml => fill_seq_fse_table::<2>(&counts[..num_syms], table_log, table)?,
+    }
     Ok((table_log, bytes_consumed))
 }
 
@@ -2082,24 +2169,19 @@ fn top_bits(x: u64, n: u32) -> usize {
 fn resolve_offset(of_code: u8, offset_value: u32, lit_len: usize, rep: &mut [usize; 3]) -> usize {
     debug_assert_eq!(of_code > 1, offset_value > 3);
     let [r0, r1, r2] = *rep;
-    if of_code > 1 {
-        let offset = offset_value as usize - 3;
-        *rep = [offset, r0, r1];
-        return offset;
-    }
-    // Repeat index into [r0, r1, r2, r0 - 1], shifted by one when `lit_len == 0`.
-    match offset_value as usize - usize::from(lit_len != 0) {
-        0 => r0,
-        1 => {
-            *rep = [r1, r0, r2];
-            r1
-        }
-        idx => {
-            let offset = if idx == 2 { r2 } else { r0.wrapping_sub(1) };
-            *rep = [offset, r0, r1];
-            offset
-        }
-    }
+    let idx = (offset_value as usize).wrapping_sub(usize::from(lit_len != 0));
+    let r01 = core::hint::select_unpredictable(idx == 0, r0, r1);
+    let r23 = core::hint::select_unpredictable(idx == 2, r2, r0.wrapping_sub(1));
+    let rep_off = core::hint::select_unpredictable(idx < 2, r01, r23);
+    let offset = core::hint::select_unpredictable(
+        of_code > 1,
+        offset_value.wrapping_sub(3) as usize,
+        rep_off,
+    );
+    let new_r2 = core::hint::select_unpredictable(idx >= 2, r1, r2);
+    let new_r1 = core::hint::select_unpredictable(idx != 0, r0, r1);
+    *rep = [offset, new_r1, new_r2];
+    offset
 }
 
 /// Decode the extra bits and next states of a sequence whose extra bits total more than
