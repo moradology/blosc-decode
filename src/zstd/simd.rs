@@ -193,72 +193,84 @@ pub(super) unsafe fn huf_decode_4streams_x1_avx2(
     }
 
     while o0 <= o0_end && p0 >= in0_lim && p1 >= in1_lim && p2 >= in2_lim && p3 >= in3_lim {
-        // SAFETY: `p_k >= in_k_base + 8` and `p_k <= in_k_end - 8`. `(c_k >> 53) < 2048`.
-        // `o0 <= dst_base + fast_limit - 5`, `o2 == o0 + 2*part`, and `3*part + fast_limit == dst.len()`,
-        // so all four 5-byte batched writes stay strictly within `dst`.
-        // Total bits shifted <= 7 + 5*11 = 62 < 64.
-        unsafe {
-            let s00 = step_x1!(c0);
-            let s10 = step_x1!(c1);
-            let s20 = step_x1!(c2);
-            let s30 = step_x1!(c3);
+        // Outer trip-count batching: each inner step consumes at most 7 bytes per input stream
+        // (`(7 + 5*11) >> 3 == 7 <= 8`) and writes 5 bytes per output stream, so `iters` steps
+        // run with a single `dec/jnz` loop branch and zero per-step pointer-limit comparisons.
+        let rem_p = ((p0 as usize) - (in0_lim as usize))
+            .min((p1 as usize) - (in1_lim as usize))
+            .min((p2 as usize) - (in2_lim as usize))
+            .min((p3 as usize) - (in3_lim as usize));
+        let n_p = (rem_p >> 3) + 1;
+        let n_o = (((o0_end as usize) - (o0 as usize)) / 5) + 1;
+        let iters = n_p.min(n_o);
+        for _ in 0..iters {
+            // SAFETY: Across all `iters` steps, `p_k >= in_k_base + 8` and `p_k <= in_k_end - 8`,
+            // `(c_k >> 53) < 2048`, `o0 <= dst_base + fast_limit - 5`, `o2 == o0 + 2*part`, and
+            // `3*part + fast_limit == dst.len()`, so all four 5-byte writes stay strictly in `dst`.
+            // Total bits shifted <= 7 + 5*11 = 62 < 64.
+            unsafe {
+                let s00 = step_x1!(c0);
+                let s10 = step_x1!(c1);
+                let s20 = step_x1!(c2);
+                let s30 = step_x1!(c3);
 
-            let s01 = step_x1!(c0);
-            let s11 = step_x1!(c1);
-            let s21 = step_x1!(c2);
-            let s31 = step_x1!(c3);
+                let s01 = step_x1!(c0);
+                let s11 = step_x1!(c1);
+                let s21 = step_x1!(c2);
+                let s31 = step_x1!(c3);
 
-            let s02 = step_x1!(c0);
-            let s12 = step_x1!(c1);
-            let s22 = step_x1!(c2);
-            let s32 = step_x1!(c3);
+                let s02 = step_x1!(c0);
+                let s12 = step_x1!(c1);
+                let s22 = step_x1!(c2);
+                let s32 = step_x1!(c3);
 
-            let s03 = step_x1!(c0);
-            let s13 = step_x1!(c1);
-            let s23 = step_x1!(c2);
-            let s33 = step_x1!(c3);
+                let s03 = step_x1!(c0);
+                let s13 = step_x1!(c1);
+                let s23 = step_x1!(c2);
+                let s33 = step_x1!(c3);
 
-            let s04 = step_x1!(c0);
-            let s14 = step_x1!(c1);
-            let s24 = step_x1!(c2);
-            let s34 = step_x1!(c3);
+                let s04 = step_x1!(c0);
+                let s14 = step_x1!(c1);
+                let s24 = step_x1!(c2);
+                let s34 = step_x1!(c3);
 
-            o0.cast::<u32>()
-                .write_unaligned(u32::from_le_bytes([s00, s01, s02, s03]));
-            *o0.add(4) = s04;
+                o0.cast::<u32>()
+                    .write_unaligned(u32::from_le_bytes([s00, s01, s02, s03]));
+                *o0.add(4) = s04;
 
-            let o1 = o0.add(part);
-            o1.cast::<u32>()
-                .write_unaligned(u32::from_le_bytes([s10, s11, s12, s13]));
-            *o1.add(4) = s14;
+                let o1 = o0.add(part);
+                o1.cast::<u32>()
+                    .write_unaligned(u32::from_le_bytes([s10, s11, s12, s13]));
+                *o1.add(4) = s14;
 
-            o2.cast::<u32>()
-                .write_unaligned(u32::from_le_bytes([s20, s21, s22, s23]));
-            *o2.add(4) = s24;
+                o2.cast::<u32>()
+                    .write_unaligned(u32::from_le_bytes([s20, s21, s22, s23]));
+                *o2.add(4) = s24;
 
-            let o3 = o2.add(part);
-            o3.cast::<u32>()
-                .write_unaligned(u32::from_le_bytes([s30, s31, s32, s33]));
-            *o3.add(4) = s34;
+                let o3 = o2.add(part);
+                o3.cast::<u32>()
+                    .write_unaligned(u32::from_le_bytes([s30, s31, s32, s33]));
+                *o3.add(4) = s34;
 
-            o0 = o0.add(5);
-            o2 = o2.add(5);
+                o0 = o0.add(5);
+                o2 = o2.add(5);
 
-            let tz0 = c0.trailing_zeros();
-            p0 = p0.sub((tz0 >> 3) as usize);
-            c0 = (p0.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz0 & 7);
+                let tz0 = c0.trailing_zeros();
+                p0 = p0.sub((tz0 >> 3) as usize);
+                c0 = (p0.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz0 & 7);
 
-            let tz1 = c1.trailing_zeros();
-            p1 = p1.sub((tz1 >> 3) as usize);
-            c1 = (p1.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz1 & 7);
+                let tz1 = c1.trailing_zeros();
+                p1 = p1.sub((tz1 >> 3) as usize);
+                c1 = (p1.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz1 & 7);
 
-            let tz2 = c2.trailing_zeros();
-            p2 = p2.sub((tz2 >> 3) as usize);
-            c2 = (p2.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz2 & 7);
+                let tz2 = c2.trailing_zeros();
+                p2 = p2.sub((tz2 >> 3) as usize);
+                c2 = (p2.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz2 & 7);
 
-            let tz3 = c3.trailing_zeros();
-            p3 = p3.sub((tz3 >> 3) as usize);
-            c3 = (p3.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz3 & 7);
+                let tz3 = c3.trailing_zeros();
+                p3 = p3.sub((tz3 >> 3) as usize);
+                c3 = (p3.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz3 & 7);
+            }
         }
     }
 
@@ -317,7 +329,7 @@ pub(super) unsafe fn huf_decode_4streams_x2_avx2(
     b3_bits: &mut u32,
     dst: &mut [u8],
     part: usize,
-    table: &[u16; HUF_TABLE_SIZE],
+    x2_table: &[u32; HUF_TABLE_SIZE],
 ) -> [usize; 4] {
     let total = dst.len();
     let fast_limit = total - 3 * part;
@@ -325,45 +337,7 @@ pub(super) unsafe fn huf_decode_4streams_x2_avx2(
         return [0; 4];
     }
 
-    // Fast 64-entry stride-32 sample (~40 ns) to estimate double-symbol hit rate before
-    // paying to build the 8 KiB X2 table. High-entropy tables (< 35% double hits) stay on 4X1.
-    let mut sample_doubles = 0u32;
-    for k in 0..64usize {
-        let si = (k * 31) & (HUF_TABLE_SIZE - 1);
-        let nb1 = u32::from(table[si] & 0xFF);
-        let i2 = (si << nb1) & (HUF_TABLE_SIZE - 1);
-        let nb2 = u32::from(table[i2] & 0xFF);
-        sample_doubles += u32::from(nb1 + nb2 <= 11);
-    }
-    if sample_doubles < 20 {
-        // SAFETY: Same preconditions as this function.
-        let n = unsafe {
-            huf_decode_4streams_x1_avx2(
-                in0, in1, in2, in3, b0_ptr, b0_c, b0_bits, b1_ptr, b1_c, b1_bits, b2_ptr, b2_c,
-                b2_bits, b3_ptr, b3_c, b3_bits, dst, part, table,
-            )
-        };
-        return [n, n, n, n];
-    }
-
-    // Build 11-bit X2 table on the stack (8 KiB, zero heap allocations).
-    let mut x2 = [0u32; HUF_TABLE_SIZE];
-    for (i, slot) in x2.iter_mut().enumerate() {
-        let e1 = table[i];
-        let nb1 = u32::from(e1 & 0xFF);
-        let sym1 = u32::from(e1 >> 8);
-        let i2 = (i << nb1) & (HUF_TABLE_SIZE - 1);
-        let e2 = table[i2];
-        let nb2 = u32::from(e2 & 0xFF);
-        let sym2 = u32::from(e2 >> 8);
-        let sum = nb1 + nb2;
-        *slot = if sum <= 11 {
-            sum | (sym1 << 8) | (sym2 << 16) | (2u32 << 24)
-        } else {
-            nb1 | (sym1 << 8) | (1u32 << 24)
-        };
-    }
-    let tbl = x2.as_ptr();
+    let tbl = x2_table.as_ptr();
 
     let in0_base = in0.as_ptr();
     let in1_base = in1.as_ptr();
@@ -462,51 +436,65 @@ pub(super) unsafe fn huf_decode_4streams_x2_avx2(
         && p2 >= in2_lim
         && p3 >= in3_lim
     {
-        // SAFETY: Each `o_k <= stream_k_end - 11`, and 5 steps advance `o_k` by at most 10
-        // bytes with a 2-byte write (max written byte is `o_k + 10 <= stream_k_end - 1`),
-        // so streams never overlap or exceed `dst`. Each `c_k` shifts at most `7 + 5*11 = 62`
-        // bits, preserving the sentinel bit.
-        unsafe {
-            step_x2!(c0, o0);
-            step_x2!(c1, o1);
-            step_x2!(c2, o2);
-            step_x2!(c3, o3);
+        // Outer trip-count batching: each inner step consumes at most 7 bytes per input stream
+        // (`<= 8`) and advances each output pointer by at most 10 bytes (`<= 16`), so `iters`
+        // steps run with a single `dec/jnz` branch and zero per-step pointer-limit checks.
+        let rem_p = ((p0 as usize) - (in0_lim as usize))
+            .min((p1 as usize) - (in1_lim as usize))
+            .min((p2 as usize) - (in2_lim as usize))
+            .min((p3 as usize) - (in3_lim as usize));
+        let rem_o = ((o0_end as usize) - (o0 as usize))
+            .min((o1_end as usize) - (o1 as usize))
+            .min((o2_end as usize) - (o2 as usize))
+            .min((o3_end as usize) - (o3 as usize));
+        let iters = ((rem_p >> 3) + 1).min((rem_o >> 4) + 1);
+        for _ in 0..iters {
+            // SAFETY: Across all `iters` steps, `o_k <= stream_k_end - 11` and `p_k >= in_k_base + 8`.
+            // 5 steps advance `o_k` by at most 10 bytes with a 2-byte write (max written byte is
+            // `o_k + 10 <= stream_k_end - 1`), so streams never overlap or exceed `dst`. Each `c_k`
+            // shifts at most `7 + 5*11 = 62` bits, preserving the sentinel bit.
+            unsafe {
+                step_x2!(c0, o0);
+                step_x2!(c1, o1);
+                step_x2!(c2, o2);
+                step_x2!(c3, o3);
 
-            step_x2!(c0, o0);
-            step_x2!(c1, o1);
-            step_x2!(c2, o2);
-            step_x2!(c3, o3);
+                step_x2!(c0, o0);
+                step_x2!(c1, o1);
+                step_x2!(c2, o2);
+                step_x2!(c3, o3);
 
-            step_x2!(c0, o0);
-            step_x2!(c1, o1);
-            step_x2!(c2, o2);
-            step_x2!(c3, o3);
+                step_x2!(c0, o0);
+                step_x2!(c1, o1);
+                step_x2!(c2, o2);
+                step_x2!(c3, o3);
 
-            step_x2!(c0, o0);
-            step_x2!(c1, o1);
-            step_x2!(c2, o2);
-            step_x2!(c3, o3);
+                step_x2!(c0, o0);
+                step_x2!(c1, o1);
+                step_x2!(c2, o2);
+                step_x2!(c3, o3);
 
-            step_x2!(c0, o0);
-            step_x2!(c1, o1);
-            step_x2!(c2, o2);
-            step_x2!(c3, o3);
+                step_x2!(c0, o0);
+                step_x2!(c1, o1);
+                step_x2!(c2, o2);
+                step_x2!(c3, o3);
 
-            let tz0 = c0.trailing_zeros();
-            p0 = p0.sub((tz0 >> 3) as usize);
-            c0 = (p0.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz0 & 7);
+                let tz0 = c0.trailing_zeros();
+                p0 = p0.sub((tz0 >> 3) as usize);
+                c0 = (p0.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz0 & 7);
 
-            let tz1 = c1.trailing_zeros();
-            p1 = p1.sub((tz1 >> 3) as usize);
-            c1 = (p1.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz1 & 7);
+                let tz1 = c1.trailing_zeros();
+                p1 = p1.sub((tz1 >> 3) as usize);
+                c1 = (p1.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz1 & 7);
 
-            let tz2 = c2.trailing_zeros();
-            p2 = p2.sub((tz2 >> 3) as usize);
-            c2 = (p2.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz2 & 7);
+                let tz2 = c2.trailing_zeros();
+                p2 = p2.sub((tz2 >> 3) as usize);
+                c2 = (p2.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz2 & 7);
 
-            let tz3 = c3.trailing_zeros();
-            p3 = p3.sub((tz3 >> 3) as usize);
-            c3 = (p3.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz3 & 7);
+                let tz3 = c3.trailing_zeros();
+                p3 = p3.sub((tz3 >> 3) as usize);
+                c3 = (p3.cast::<u64>().read_unaligned().to_le() | 1).wrapping_shl(tz3 & 7);
+            }
         }
     }
 
@@ -633,13 +621,18 @@ pub(super) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHE
     if out_pos > dst_fast_limit {
         return Ok(());
     }
+    debug_assert!(ll_state < (1 << LL_MAX_LOG));
+    debug_assert!(of_state < (1 << OF_MAX_LOG));
+    debug_assert!(ml_state < (1 << ML_MAX_LOG));
     while seq_idx < last_seq && br_ptr >= 8 {
-        // SAFETY: Masked indices are `< 512`, `< 256`, `< 512`, strictly within each table.
+        // SAFETY: Initial states are read with `table.log <= {9, 8, 9}` bits, and every FSE
+        // table entry guarantees `next_state + ((1 << nb_bits) - 1) < (1 << table_log)`, so
+        // `ll_state < 512`, `of_state < 256`, and `ml_state < 512` hold inductively.
         let (ll_e, of_e, ml_e) = unsafe {
             (
-                *ll_ptr.add(ll_state & 511),
-                *of_ptr.add(of_state & 255),
-                *ml_ptr.add(ml_state & 511),
+                *ll_ptr.add(ll_state),
+                *of_ptr.add(of_state),
+                *ml_ptr.add(ml_state),
             )
         };
 
@@ -711,7 +704,7 @@ pub(super) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHE
         // Branchless repeat-offset resolution & history update (RFC 8878 §3.1.2.5).
         let idx = (offset_value as usize).wrapping_sub(usize::from(lit_len != 0));
         let r01 = core::hint::select_unpredictable(idx == 0, rep0, rep1);
-        let r23 = core::hint::select_unpredictable(idx == 2, rep2, rep0 - 1);
+        let r23 = core::hint::select_unpredictable(idx == 2, rep2, rep0.wrapping_sub(1));
         let rep_off = core::hint::select_unpredictable(idx < 2, r01, r23);
         let offset = core::hint::select_unpredictable(
             of_ab > 1,

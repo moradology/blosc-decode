@@ -220,11 +220,18 @@ struct HufFseEntry {
 pub struct ZstdScratch {
     seq: SeqTables,
     huf_table: [u16; HUF_TABLE_SIZE],
+    huf_table2: [u32; HUF_TABLE_SIZE],
     huf_fse_table: [HufFseEntry; 1 << HUF_FSE_MAX_LOG],
     /// Decoded literals of the current block plus [`LITERALS_SLACK`] bytes of padding.
     literals_buf: Vec<u8>,
+    /// Shortest Huffman codeword length (`1..=HUF_MAX_LOG`) in `huf_table`.
+    huf_min_bits: u8,
     /// Whether `huf_table` holds a tree usable by a Treeless literals section.
     huf_ready: bool,
+    /// Whether `huf_table2` / `huf_x2_good` have been evaluated for the current `huf_table`.
+    huf_table2_ready: bool,
+    /// Whether the current `huf_table` has enough 2-symbol entries to justify `4X2` decode.
+    huf_x2_good: bool,
 }
 
 /// FSE decoding tables of the sequences section (literal lengths, offsets, match lengths).
@@ -332,9 +339,13 @@ impl ZstdScratch {
                 ml: SeqTable::new(),
             },
             huf_table: [0u16; HUF_TABLE_SIZE],
+            huf_table2: [0u32; HUF_TABLE_SIZE],
             huf_fse_table: [HufFseEntry::default(); 1 << HUF_FSE_MAX_LOG],
             literals_buf: Vec::new(),
+            huf_min_bits: HUF_MAX_LOG as u8,
             huf_ready: false,
+            huf_table2_ready: false,
+            huf_x2_good: false,
         }
     }
 
@@ -377,6 +388,8 @@ impl ZstdScratch {
         self.seq.of.ready = false;
         self.seq.ml.ready = false;
         self.huf_ready = false;
+        self.huf_table2_ready = false;
+        self.huf_x2_good = false;
     }
 
     /// Ensure `literals_buf` holds at least `len + LITERALS_SLACK` bytes. It only ever
@@ -1147,6 +1160,11 @@ fn decode_literals<'a>(
                 return Err(Error::Malformed);
             }
 
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            if !single_stream && regen_size >= 4096 {
+                ensure_huf_table2(scratch);
+            }
+
             let is_zero_seq = src.len() == end + 1 && src[end] == 0;
             let out_buf: &mut [u8] = if is_zero_seq {
                 let Some(out_slice) = dst_rem.get_mut(..regen_size) else {
@@ -1161,7 +1179,9 @@ fn decode_literals<'a>(
             if single_stream {
                 huf_decode_1stream(comp_data, out_buf, &scratch.huf_table)?;
             } else {
-                huf_decode_4streams(comp_data, out_buf, &scratch.huf_table)?;
+                let table2 =
+                    (regen_size >= 4096 && scratch.huf_x2_good).then_some(&scratch.huf_table2);
+                huf_decode_4streams(comp_data, out_buf, &scratch.huf_table, table2)?;
             }
 
             if is_zero_seq {
@@ -1344,6 +1364,7 @@ fn decode_huffman_tree(src: &[u8], scratch: &mut ZstdScratch) -> Result<usize, E
     }
     // `leftover <= 2^(table_log - 1)`, so `last_weight <= table_log <= HUF_MAX_LOG`.
     let last_weight = leftover.trailing_zeros() as u8 + 1;
+    max_weight = max_weight.max(last_weight);
     weights[num_weights] = last_weight;
     rank_count[num_weights >> 6][usize::from(last_weight)] += 1;
 
@@ -1372,6 +1393,9 @@ fn decode_huffman_tree(src: &[u8], scratch: &mut ZstdScratch) -> Result<usize, E
         return Err(Error::Malformed);
     }
     // Fill the four quarters in lockstep: four independent position chains.
+    scratch.huf_min_bits = (table_log + 1 - usize::from(max_weight)) as u8;
+    scratch.huf_table2_ready = false;
+    scratch.huf_x2_good = false;
     let table = &mut scratch.huf_table;
     for i in 0..64 {
         for (q, next_pos) in next_pos.iter_mut().enumerate() {
@@ -1491,12 +1515,79 @@ fn huf_decode_tail(
     Ok(())
 }
 
+/// Lazily evaluate and populate `scratch.huf_table2` (11-bit double-symbol Huffman table)
+/// using canonical `split` binary search: entries below `split` have `nb1 > 11 - min_bits`
+/// and can never fit a second symbol, so only `table[split..]` needs a second lookup.
+#[cfg(any(all(feature = "simd", target_arch = "x86_64"), test))]
+fn ensure_huf_table2(scratch: &mut ZstdScratch) {
+    if scratch.huf_table2_ready {
+        return;
+    }
+    scratch.huf_table2_ready = true;
+    let min_bits = u32::from(scratch.huf_min_bits);
+    if min_bits >= HUF_MAX_LOG as u32 {
+        scratch.huf_x2_good = false;
+        return;
+    }
+    let max_first = (HUF_MAX_LOG as u32 - min_bits) as u16;
+    let table = &scratch.huf_table;
+    let split = table.partition_point(|&e| (e & 0xFF) > max_first);
+    if HUF_TABLE_SIZE - split < 512 {
+        scratch.huf_x2_good = false;
+        return;
+    }
+    // Fast 64-entry stride-31 pre-check (~40 ns) to avoid building the 8 KiB table when
+    // double-symbol hit rate is too low (e.g. high-entropy float streams).
+    let mut sample_doubles = 0u32;
+    for k in 0..64usize {
+        let si = (k * 31) & (HUF_TABLE_SIZE - 1);
+        let nb1 = u32::from(table[si] & 0xFF);
+        let i2 = (si << nb1) & (HUF_TABLE_SIZE - 1);
+        let nb2 = u32::from(table[i2] & 0xFF);
+        sample_doubles += u32::from(nb1 + nb2 <= HUF_MAX_LOG as u32);
+    }
+    if sample_doubles < 20 {
+        scratch.huf_x2_good = false;
+        return;
+    }
+
+    let x2 = &mut scratch.huf_table2;
+    for (i, slot) in x2[..split].iter_mut().enumerate() {
+        let e1 = table[i];
+        let nb1 = u32::from(e1 & 0xFF);
+        let sym1 = u32::from(e1 >> 8);
+        *slot = nb1 | (sym1 << 8) | (1u32 << 24);
+    }
+    for (offset, slot) in x2[split..].iter_mut().enumerate() {
+        let i = split + offset;
+        let e1 = table[i];
+        let nb1 = u32::from(e1 & 0xFF);
+        let sym1 = u32::from(e1 >> 8);
+        let i2 = (i << nb1) & (HUF_TABLE_SIZE - 1);
+        let e2 = table[i2];
+        let nb2 = u32::from(e2 & 0xFF);
+        let sym2 = u32::from(e2 >> 8);
+        let sum = nb1 + nb2;
+        *slot = if sum <= HUF_MAX_LOG as u32 {
+            sum | (sym1 << 8) | (sym2 << 16) | (2u32 << 24)
+        } else {
+            nb1 | (sym1 << 8) | (1u32 << 24)
+        };
+    }
+    scratch.huf_x2_good = true;
+}
+
 /// Decode a 4-stream Huffman literals block into `dst`, interleaving all 4 independent
 /// `u64` bit-containers in one hot loop so the CPU overlaps all 4 table-lookup chains.
+#[cfg_attr(
+    not(all(feature = "simd", target_arch = "x86_64")),
+    allow(unused_variables)
+)]
 fn huf_decode_4streams(
     src: &[u8],
     dst: &mut [u8],
     table: &[u16; HUF_TABLE_SIZE],
+    table2: Option<&[u32; HUF_TABLE_SIZE]>,
 ) -> Result<(), Error> {
     if src.len() < 6 {
         return Err(Error::Malformed);
@@ -1534,9 +1625,9 @@ fn huf_decode_4streams(
 
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if fast_limit >= 5 && simd::has_avx2_bmi2() {
-        let [op0, op1, op2, op3] = if fast_limit >= 1024 {
+        let [op0, op1, op2, op3] = if let Some(x2) = table2.filter(|_| fast_limit >= 11) {
             // SAFETY: `simd::has_avx2_bmi2()` verified AVX2, BMI1, and BMI2 support,
-            // `3 * part <= dst.len()`, `fast_limit >= 1024 >= 11`, and `b0..b3` were
+            // `3 * part <= dst.len()`, `fast_limit >= 11`, and `b0..b3` were
             // initialized by `BackBitReader::new`.
             unsafe {
                 simd::huf_decode_4streams_x2_avx2(
@@ -1558,7 +1649,7 @@ fn huf_decode_4streams(
                     &mut b3.bits_consumed,
                     dst,
                     part,
-                    table,
+                    x2,
                 )
             }
         } else {
@@ -1636,62 +1727,74 @@ fn huf_decode_4streams(
             }};
         }
 
-        // Hot 4-stream interleaved x 5-unrolled loop (20 output bytes per reload cycle).
+        // Batched 4-stream interleaved x 5-unrolled loop using `chunks_exact_mut(5)`
+        // (eliminates per-iteration output bounds checks and `b_k.ptr >= 8` checks).
         while op + 5 <= fast_limit && b0.ptr >= 8 && b1.ptr >= 8 && b2.ptr >= 8 && b3.ptr >= 8 {
-            let s00 = safe_step_x1!(c0);
-            let s10 = safe_step_x1!(c1);
-            let s20 = safe_step_x1!(c2);
-            let s30 = safe_step_x1!(c3);
+            let n_o = (fast_limit - op) / 5;
+            let rem_p = (b0.ptr - 8).min(b1.ptr - 8).min(b2.ptr - 8).min(b3.ptr - 8);
+            let iters = n_o.min((rem_p >> 3) + 1);
+            let span = iters * 5;
+            for (((o0, o1), o2), o3) in d0[op..op + span]
+                .chunks_exact_mut(5)
+                .zip(d1[op..op + span].chunks_exact_mut(5))
+                .zip(d2[op..op + span].chunks_exact_mut(5))
+                .zip(d3[op..op + span].chunks_exact_mut(5))
+            {
+                let s00 = safe_step_x1!(c0);
+                let s10 = safe_step_x1!(c1);
+                let s20 = safe_step_x1!(c2);
+                let s30 = safe_step_x1!(c3);
 
-            let s01 = safe_step_x1!(c0);
-            let s11 = safe_step_x1!(c1);
-            let s21 = safe_step_x1!(c2);
-            let s31 = safe_step_x1!(c3);
+                let s01 = safe_step_x1!(c0);
+                let s11 = safe_step_x1!(c1);
+                let s21 = safe_step_x1!(c2);
+                let s31 = safe_step_x1!(c3);
 
-            let s02 = safe_step_x1!(c0);
-            let s12 = safe_step_x1!(c1);
-            let s22 = safe_step_x1!(c2);
-            let s32 = safe_step_x1!(c3);
+                let s02 = safe_step_x1!(c0);
+                let s12 = safe_step_x1!(c1);
+                let s22 = safe_step_x1!(c2);
+                let s32 = safe_step_x1!(c3);
 
-            let s03 = safe_step_x1!(c0);
-            let s13 = safe_step_x1!(c1);
-            let s23 = safe_step_x1!(c2);
-            let s33 = safe_step_x1!(c3);
+                let s03 = safe_step_x1!(c0);
+                let s13 = safe_step_x1!(c1);
+                let s23 = safe_step_x1!(c2);
+                let s33 = safe_step_x1!(c3);
 
-            let s04 = safe_step_x1!(c0);
-            let s14 = safe_step_x1!(c1);
-            let s24 = safe_step_x1!(c2);
-            let s34 = safe_step_x1!(c3);
+                let s04 = safe_step_x1!(c0);
+                let s14 = safe_step_x1!(c1);
+                let s24 = safe_step_x1!(c2);
+                let s34 = safe_step_x1!(c3);
 
-            d0[op..op + 5].copy_from_slice(&[s00, s01, s02, s03, s04]);
-            d1[op..op + 5].copy_from_slice(&[s10, s11, s12, s13, s14]);
-            d2[op..op + 5].copy_from_slice(&[s20, s21, s22, s23, s24]);
-            d3[op..op + 5].copy_from_slice(&[s30, s31, s32, s33, s34]);
-            op += 5;
+                o0.copy_from_slice(&[s00, s01, s02, s03, s04]);
+                o1.copy_from_slice(&[s10, s11, s12, s13, s14]);
+                o2.copy_from_slice(&[s20, s21, s22, s23, s24]);
+                o3.copy_from_slice(&[s30, s31, s32, s33, s34]);
 
-            let tz0 = c0.trailing_zeros();
-            b0.ptr -= (tz0 >> 3) as usize;
-            let k0: [u8; 8] = b0.src[b0.ptr..b0.ptr + 8].try_into().unwrap();
-            b0.container = u64::from_le_bytes(k0);
-            c0 = (b0.container | 1).wrapping_shl(tz0 & 7);
+                let tz0 = c0.trailing_zeros();
+                b0.ptr -= (tz0 >> 3) as usize;
+                let k0: [u8; 8] = b0.src[b0.ptr..b0.ptr + 8].try_into().unwrap();
+                b0.container = u64::from_le_bytes(k0);
+                c0 = (b0.container | 1).wrapping_shl(tz0 & 7);
 
-            let tz1 = c1.trailing_zeros();
-            b1.ptr -= (tz1 >> 3) as usize;
-            let k1: [u8; 8] = b1.src[b1.ptr..b1.ptr + 8].try_into().unwrap();
-            b1.container = u64::from_le_bytes(k1);
-            c1 = (b1.container | 1).wrapping_shl(tz1 & 7);
+                let tz1 = c1.trailing_zeros();
+                b1.ptr -= (tz1 >> 3) as usize;
+                let k1: [u8; 8] = b1.src[b1.ptr..b1.ptr + 8].try_into().unwrap();
+                b1.container = u64::from_le_bytes(k1);
+                c1 = (b1.container | 1).wrapping_shl(tz1 & 7);
 
-            let tz2 = c2.trailing_zeros();
-            b2.ptr -= (tz2 >> 3) as usize;
-            let k2: [u8; 8] = b2.src[b2.ptr..b2.ptr + 8].try_into().unwrap();
-            b2.container = u64::from_le_bytes(k2);
-            c2 = (b2.container | 1).wrapping_shl(tz2 & 7);
+                let tz2 = c2.trailing_zeros();
+                b2.ptr -= (tz2 >> 3) as usize;
+                let k2: [u8; 8] = b2.src[b2.ptr..b2.ptr + 8].try_into().unwrap();
+                b2.container = u64::from_le_bytes(k2);
+                c2 = (b2.container | 1).wrapping_shl(tz2 & 7);
 
-            let tz3 = c3.trailing_zeros();
-            b3.ptr -= (tz3 >> 3) as usize;
-            let k3: [u8; 8] = b3.src[b3.ptr..b3.ptr + 8].try_into().unwrap();
-            b3.container = u64::from_le_bytes(k3);
-            c3 = (b3.container | 1).wrapping_shl(tz3 & 7);
+                let tz3 = c3.trailing_zeros();
+                b3.ptr -= (tz3 >> 3) as usize;
+                let k3: [u8; 8] = b3.src[b3.ptr..b3.ptr + 8].try_into().unwrap();
+                b3.container = u64::from_le_bytes(k3);
+                c3 = (b3.container | 1).wrapping_shl(tz3 & 7);
+            }
+            op += span;
         }
 
         b0.bits_consumed = c0.trailing_zeros();
@@ -2013,21 +2116,27 @@ fn build_fse_table(
         }
     }
 
-    const HIGH_BIT: [u8; 513] = {
-        let mut t = [0u8; 513];
+    // Precomputed `(high_bit << 12) | ((next_state << (9 - high_bit)) - 512)` for
+    // `next_state` in `1..=512`, eliminating `bsr` and variable `shl %cl` per state.
+    const FSE_NEXT_LUT: [u16; 1024] = {
+        let mut t = [0u16; 1024];
         let mut i = 1usize;
-        while i <= 512 {
-            t[i] = i.ilog2() as u8;
+        while i < 1024 {
+            let hb = i.ilog2() as usize;
+            let base9 = (i << (9 - hb)) - 512;
+            t[i] = (base9 as u16) | ((hb as u16) << 12);
             i += 1;
         }
         t
     };
+    let shift = 9 - table_log;
     for (state, &sym) in symbols[..table_size].iter().enumerate() {
         let next = &mut sym_next[usize::from(sym) & 63];
         let next_state = usize::from(*next);
         *next += 1;
-        let nb_bits = table_log - HIGH_BIT[next_state.min(512)];
-        let base = ((next_state << nb_bits) - table_size) as u16;
+        let lut = FSE_NEXT_LUT[next_state & 1023];
+        let nb_bits = table_log - (lut >> 12) as u8;
+        let base = (lut & 0x01FF) >> shift;
         emit(state, sym, base, nb_bits);
     }
     Ok(())
@@ -2374,6 +2483,10 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
     // Every iteration but a block's last sequence reloads 8 bytes, so it needs `ptr >= 8`;
     // `bits_consumed <= 7` after the reload leaves 57 bits for at most 31 extra bits plus
     // 9 + 9 + 8 state bits.
+    assert!(fast_limit == 0 || fast_limit + FASTLOOP_OUT_SLACK <= dst.len());
+    if HAS_LIT_SLACK {
+        assert!(limits.lits_len + LITERALS_SLACK <= lits.len());
+    }
     while seqs_left > 1 && br.ptr >= 8 && out_pos <= fast_limit {
         let ll_e = t.ll.entries[ll_state & ((1 << LL_MAX_LOG) - 1)];
         let of_e = t.of.entries[of_state & ((1 << OF_MAX_LOG) - 1)];
@@ -2453,13 +2566,12 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
             continue;
         }
 
-        // Literals: 16/32-byte wild copies when `HAS_LIT_SLACK`, else guarded 16B/exact copy.
+        // Literals: unconditional 16-byte wild copy when `HAS_LIT_SLACK`, else guarded 16B/exact copy.
         if HAS_LIT_SLACK {
-            if lit_len <= 16 {
-                dst[out_pos..out_pos + 16].copy_from_slice(&lits[lit_pos..lit_pos + 16]);
-            } else {
-                let mut s = lit_pos;
-                let mut d = out_pos;
+            dst[out_pos..out_pos + 16].copy_from_slice(&lits[lit_pos..lit_pos + 16]);
+            if lit_len > 16 {
+                let mut s = lit_pos + 16;
+                let mut d = out_pos + 16;
                 while d < match_start {
                     dst[d..d + 32].copy_from_slice(&lits[s..s + 32]);
                     s += 32;

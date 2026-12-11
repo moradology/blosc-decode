@@ -1263,37 +1263,103 @@ fn adversarial_boundaries_small_raw_literals_and_4x2_huffman() {
         }
     }
 
-    // 2. Skewed 8 KiB input that exercises 4X2 Huffman decoding (`fast_limit >= 1024`,
-    //    `sample_doubles >= 20`) and every truncated prefix.
-    let mut skewed = Vec::with_capacity(8192);
-    let mut rng = 0x1234_5678_9abc_def0u64;
-    for i in 0..8192usize {
-        rng = rng
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let b = if i % 4 == 0 {
-            0x43u8
-        } else if i % 4 == 1 {
-            ((rng >> 56) & 0x07) as u8
-        } else {
-            (rng >> 56) as u8
-        };
-        skewed.push(b);
-    }
-    let comp = ruzstd::encoding::compress_to_vec(
-        skewed.as_slice(),
-        ruzstd::encoding::CompressionLevel::Fastest,
-    );
-    let mut out = vec![0u8; skewed.len()];
-    assert_eq!(
-        decompress_into(&comp, &mut out, 1 << 20, &mut scratch),
-        Ok(skewed.len())
-    );
-    assert_eq!(out, skewed);
+    // 2. Skewed 8 KiB input that exercises cached 4X2 Huffman decoding (`regen_size >= 4096`)
+    //    and every truncated prefix (gated out of Miri since `ruzstd` encoding is slow in Miri).
+    #[cfg(not(miri))]
+    {
+        let mut skewed = Vec::with_capacity(8192);
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        for i in 0..8192usize {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let b = if i % 4 == 0 {
+                0x43u8
+            } else if i % 4 == 1 {
+                ((rng >> 56) & 0x07) as u8
+            } else {
+                (rng >> 56) as u8
+            };
+            skewed.push(b);
+        }
+        let comp = ruzstd::encoding::compress_to_vec(
+            skewed.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        let mut out = vec![0u8; skewed.len()];
+        assert_eq!(
+            decompress_into(&comp, &mut out, 1 << 20, &mut scratch),
+            Ok(skewed.len())
+        );
+        assert_eq!(out, skewed);
 
-    // Every truncated prefix of the compressed frame must fail cleanly.
-    for cut in (0..comp.len()).step_by(if cfg!(miri) { 1024 } else { 37 }) {
-        let mut tmp = vec![0u8; skewed.len()];
-        assert!(decompress_into(&comp[..cut], &mut tmp, 1 << 20, &mut scratch).is_err());
+        for cut in (0..comp.len()).step_by(37) {
+            let mut tmp = vec![0u8; skewed.len()];
+            assert!(decompress_into(&comp[..cut], &mut tmp, 1 << 20, &mut scratch).is_err());
+        }
     }
+}
+
+#[test]
+fn direct_4x2_huffman_table_and_fastloop() {
+    // Fast Miri-friendly test exercising `ensure_huf_table2` + `huf_decode_4streams` (both
+    // `huf_decode_4streams_x2_avx2` under `simd` and the safe batched loop) on a crafted
+    // 3-symbol canonical Huffman tree: sym 0 (len 1, code 1), sym 1 (len 2, code 01),
+    // sym 2 (len 2, code 00).
+    let mut scratch = ZstdScratch::new();
+    // Canonical 11-bit table:
+    //   0..512   -> (sym 2, nb 2)  [prefix 00]
+    //   512..1024 -> (sym 1, nb 2) [prefix 01]
+    //   1024..2048 -> (sym 0, nb 1) [prefix 1]
+    for e in &mut scratch.huf_table[0..512] {
+        *e = (2u16 << 8) | 2;
+    }
+    for e in &mut scratch.huf_table[512..1024] {
+        *e = (1u16 << 8) | 2;
+    }
+    for e in &mut scratch.huf_table[1024..2048] {
+        *e = 1;
+    }
+    scratch.huf_min_bits = 1;
+    scratch.huf_table2_ready = false;
+    scratch.huf_x2_good = false;
+    super::ensure_huf_table2(&mut scratch);
+    assert!(scratch.huf_x2_good);
+
+    // Encode 4 streams of 128 bytes each (= 512 bytes total; each stream >= 11 bytes and
+    // compressed stream >= 8 bytes so the 4X2 batched fastloop executes multiple batches).
+    let mut expected = Vec::with_capacity(512);
+    let mut streams = Vec::new();
+    for s in 0..4usize {
+        let mut chunks = Vec::with_capacity(128);
+        for i in 0..128usize {
+            let sym = ((s * 7 + i * 3) % 3) as u8;
+            expected.push(sym);
+            let (code, nb) = match sym {
+                0 => (0b1u32, 1u8),
+                1 => (0b01u32, 2u8),
+                _ => (0b00u32, 2u8),
+            };
+            chunks.push((code, nb));
+        }
+        streams.push(build_back_bitstream(&chunks));
+    }
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(streams[0].len() as u16).to_le_bytes());
+    payload.extend_from_slice(&(streams[1].len() as u16).to_le_bytes());
+    payload.extend_from_slice(&(streams[2].len() as u16).to_le_bytes());
+    for st in &streams {
+        payload.extend_from_slice(st);
+    }
+
+    let mut out = vec![0xFFu8; expected.len()];
+    super::huf_decode_4streams(
+        &payload,
+        &mut out,
+        &scratch.huf_table,
+        Some(&scratch.huf_table2),
+    )
+    .expect("4-stream 4X2 decode must succeed");
+    assert_eq!(out, expected);
 }
