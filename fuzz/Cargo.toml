@@ -15,6 +15,9 @@ blosc-decode = { path = ".." }
 lz4-sys = "1.11"
 # Reference decoder for `zstd_diff` & `zstd_structured`: bundles C libzstd (`ZSTD_decompressDCtx`).
 zstd-sys = { version = "2", default-features = false, features = ["std"] }
+# Secondary RFC 8878 oracle for `zstd_diff` / `zstd_structured` when C libzstd's
+# fast-path omits strict bitstream-end / FSE-count checks.
+ruzstd = "0.9"
 # Reference decoder for `zlib_diff`: `zlib-rs` via `flate2`.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 

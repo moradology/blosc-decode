@@ -354,6 +354,46 @@ fn c_zstd_decompress(dctx: *mut zstd_sys::ZSTD_DCtx, src: &[u8], dst: &mut [u8])
     }
 }
 
+/// Independent RFC 8878 oracle used only when C `libzstd` accepts an input that `blosc-decode`
+/// rejects with `Error::Malformed`. C `libzstd` 1.5.7 has two known permissive fast-path bugs
+/// (`HUF_decompress4X{1,2}_usingDTable_internal_fast` omits `BIT_endOfDStream(&bit)` at
+/// `huf_decompress.c:883,1709`; `FSE_readNCount_body` masks `bitCount &= 31` at
+/// `entropy_common.c:125`). If `ruzstd` also rejects `src`, the input is genuinely malformed;
+/// if `ruzstd` accepts it with matching bytes, `blosc-decode` has a real bug.
+fn ruzstd_accepts(mut src: &[u8], expected: &[u8]) -> bool {
+    let mut out = Vec::with_capacity(expected.len());
+    let mut fd = ruzstd::decoding::FrameDecoder::new();
+    while !src.is_empty() {
+        if src.len() >= 8 {
+            let magic = u32::from_le_bytes(src[..4].try_into().unwrap());
+            if (0x184D_2A50..=0x184D_2A5F).contains(&magic) {
+                let skip = u32::from_le_bytes(src[4..8].try_into().unwrap()) as usize;
+                let Some(rest) = src.get(8..).and_then(|s| s.get(skip..)) else {
+                    return false;
+                };
+                src = rest;
+                continue;
+            }
+        }
+        if fd.reset(&mut src).is_err() {
+            return false;
+        }
+        if fd
+            .decode_blocks(&mut src, ruzstd::decoding::BlockDecodingStrategy::All)
+            .is_err()
+        {
+            return false;
+        }
+        if let Some(chunk) = fd.collect() {
+            if out.len() + chunk.len() > expected.len() {
+                return false;
+            }
+            out.extend_from_slice(&chunk);
+        }
+    }
+    out == expected
+}
+
 fuzz_target!(|data: &[u8]| {
     let Ok(input) = FuzzInput::arbitrary(&mut Unstructured::new(data)) else {
         return;
@@ -504,9 +544,15 @@ fuzz_target!(|data: &[u8]| {
             (Err(Error::TrailingData | Error::SkippableFrame), Some(_))
                 if !input.use_multi_frame => {}
             (Err(Error::Malformed), Some(0)) if !input.use_multi_frame && src.is_empty() => {}
+            (Err(Error::Malformed), Some(m))
+                if !ruzstd_accepts(&src, &theirs[GUARD..GUARD + m]) =>
+            {
+                // Confirmed malformed by independent RFC 8878 oracle (`ruzstd`): C libzstd's
+                // fast-path accepted an invalid bitstream.
+            }
             (Err(e), Some(m)) => {
                 panic!(
-                    "multi={} max_window={max_window} cap={cap}: blosc-decode REJECTED ({e:?}) structured frame that C libzstd decoded to {m} B! src={src:?}",
+                    "multi={} max_window={max_window} cap={cap}: blosc-decode REJECTED ({e:?}) structured frame that BOTH C libzstd and ruzstd decoded to {m} B! src={src:?}",
                     input.use_multi_frame
                 );
             }

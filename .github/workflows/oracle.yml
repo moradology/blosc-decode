@@ -15,7 +15,7 @@ jobs:
   c-blosc:
     # Fresh frames from pinned c-blosc 1.21.7 (python-blosc 1.11.3) and liblz4 (lz4 4.4.4),
     # decoded by blosc-decode; any valid-frame byte mismatch fails the job.
-    runs-on: thales
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

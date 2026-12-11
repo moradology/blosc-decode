@@ -12,7 +12,7 @@ env:
 
 jobs:
   ci:
-    runs-on: thales
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -51,16 +51,17 @@ jobs:
           (cd "$dir"/blosc-decode-* && cargo test --lib)
 
   arm64:
-    runs-on: arm64-mini
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
+      - run: cargo test --all-features
       - run: cargo test --no-default-features
 
   msrv:
-    runs-on: thales
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
@@ -69,7 +70,7 @@ jobs:
       - run: cargo check --no-default-features
 
   docs:
-    runs-on: thales
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -81,7 +82,7 @@ jobs:
   semver:
     # Not yet on crates.io, so compare the public API against the PR's base commit.
     if: github.event_name == 'pull_request'
-    runs-on: thales
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -91,7 +92,7 @@ jobs:
           baseline-rev: ${{ github.event.pull_request.base.sha }}
 
   fuzz-smoke:
-    runs-on: thales
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -114,7 +115,7 @@ jobs:
         run: cargo fuzz run zstd_structured -- -max_total_time=60 -rss_limit_mb=2048
       - name: zlib_diff (60 s)
         working-directory: fuzz
-        run: cargo fuzz run zlib_diff -- -max_total_time=60 -rss_limit_mb=2048
+        run: cargo fuzz run zlib_diff corpus/zlib_diff -- -max_total_time=60 -rss_limit_mb=2048
       - name: zstd_adversarial (60 s)
         working-directory: fuzz
         run: cargo fuzz run zstd_adversarial -- -max_total_time=60 -rss_limit_mb=2048
@@ -123,21 +124,47 @@ jobs:
         run: cargo fuzz run zlib_structured -- -max_total_time=60 -rss_limit_mb=2048
 
   lean4:
-    runs-on: thales
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: ${{ runner.os }}-elan-${{ hashFiles('proofs/lean/lean-toolchain') }}
+      - name: Install elan
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build Lean 4 proofs and audit axioms
         run: |
-          export PATH="$HOME/.elan/bin:$PATH"
           cd proofs/lean
           lake build
           lake env lean check_axioms.lean
 
   kani:
-    runs-on: thales
+    runs-on: ubuntu-latest
+    env:
+      KANI_VERSION: "0.68.0"
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        id: kani-cache
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+          key: ${{ runner.os }}-kani-${{ env.KANI_VERSION }}
+      - name: Install Kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked kani-verifier --version "${KANI_VERSION}"
+          cargo kani setup
       - name: Run Kani formal verification harnesses
         run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo kani --all-features --output-format terse -j
