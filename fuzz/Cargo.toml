@@ -21,7 +21,7 @@ ruzstd = "0.9"
 # Reference decoder for `zlib_diff`: `zlib-rs` via `flate2`.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
-[target.'cfg(all(target_arch = "x86_64", target_pointer_width = "64"))'.dependencies]
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), target_pointer_width = "64"))'.dependencies]
 blosc-decode = { path = "..", features = ["simd"] }
 
 # Keep the fuzz crate out of any parent workspace.
@@ -80,6 +80,13 @@ bench = false
 [[bin]]
 name = "gzip_diff"
 path = "fuzz_targets/gzip_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shuffle_diff"
+path = "fuzz_targets/shuffle_diff.rs"
 test = false
 doc = false
 bench = false

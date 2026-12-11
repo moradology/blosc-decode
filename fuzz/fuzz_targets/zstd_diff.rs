@@ -166,8 +166,31 @@ fuzz_target!(|data: &[u8]| {
         let mut ours = vec![GUARD_BYTE; 2 * GUARD + cap];
         let mut theirs = vec![GUARD_BYTE; 2 * GUARD + cap];
 
+        // Exercise `ZstdScratch::shrink_to` with both zero and fuzzed non-zero caps.
         if mode == 2 {
-            ctx.scratch.shrink_to(0);
+            let shrink_cap = if params.window_log_raw & 1 == 0 {
+                0
+            } else {
+                (params.dst_capacity as usize) % 4096
+            };
+            ctx.scratch.shrink_to(shrink_cap);
+        }
+
+        // Exercise `zstd::validate_frame_header` and check consistency with `decompress_into`.
+        let hdr_res = zstd::validate_frame_header(src, max_window);
+        if let Ok(hdr) = &hdr_res {
+            assert!(
+                hdr.header_len() <= src.len(),
+                "validate_frame_header returned header_len {} > src.len() {}",
+                hdr.header_len(),
+                src.len()
+            );
+            assert!(
+                hdr.window_size() <= max_window as u64,
+                "validate_frame_header returned window_size {} > max_window {}",
+                hdr.window_size(),
+                max_window
+            );
         }
 
         let got = if mode == 0 {
@@ -180,6 +203,25 @@ fuzz_target!(|data: &[u8]| {
                 &mut ctx.scratch,
             )
         };
+
+        if mode == 0 {
+            match (&hdr_res, &got) {
+                (Err(e), Ok(n)) => {
+                    panic!(
+                        "validate_frame_header rejected ({e:?}) frame that decompress_into decoded ({n} B)"
+                    );
+                }
+                (Ok(hdr), Ok(n)) => {
+                    if let Some(cs) = hdr.content_size() {
+                        assert_eq!(
+                            *n as u64, cs,
+                            "decompress_into len {n} differs from validate_frame_header().content_size() {cs}"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
         let want = c_zstd_decompress(ctx.dctx, src, &mut theirs[GUARD..GUARD + cap], wlog);
 
         for (name, buf) in [("blosc-decode", &ours), ("libzstd", &theirs)] {
@@ -246,12 +288,15 @@ fuzz_target!(|data: &[u8]| {
             }
         }
 
-        // Verify scratch was never poisoned by `src`.
+        // Verify scratch was never poisoned by `src`, including after `shrink_to`.
         let Ctx {
             canary_zst,
             scratch,
             ..
         } = &mut *ctx;
+        if params.window_log_raw & 2 != 0 {
+            scratch.shrink_to((params.dst_capacity as usize) % 256);
+        }
         let mut canary_out = [0u8; 64];
         let cn = zstd::decompress_into(canary_zst, &mut canary_out, 1 << 20, scratch)
             .expect("ZstdScratch poisoned after fuzzed input");

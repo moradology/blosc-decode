@@ -190,7 +190,8 @@ fuzz_target!(|data: &[u8]| {
         if !inp.trailing.is_empty() {
             mutated.extend_from_slice(&inp.trailing[..inp.trailing.len().min(8)]);
         }
-        let cap = (expected.len() as isize + isize::from(inp.cap_delta)).clamp(0, MAX_CAP as isize) as usize;
+        let cap = (expected.len() as isize + isize::from(inp.cap_delta)).clamp(0, MAX_CAP as isize)
+            as usize;
         check_diff(&mutated, cap, None);
     }
 });

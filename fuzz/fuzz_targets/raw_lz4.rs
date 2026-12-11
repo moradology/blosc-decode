@@ -6,7 +6,7 @@
 //! Invariants:
 //! * Both decoders accept the same inputs, with one documented exception: a match with offset
 //!   0 is invalid per the LZ4 block format and rejected by `blosc-decode`, while
-//!   `LZ4_decompress_safe` decodes it as zeros. `blosc-decode` must never accept an input the
+//!   `LZ4_decompress_safe` reads from the unwritten destination position. `blosc-decode` must never accept an input the
 //!   reference rejects.
 //! * On success, both report the same length and produce the same bytes.
 //! * Guard bytes around the destination are never touched by either decoder.

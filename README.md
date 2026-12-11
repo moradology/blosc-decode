@@ -10,7 +10,7 @@ Not yet published to crates.io.
 
 ## What it does
 
-- **Compressors:** `blosclz`, `lz4` / `lz4hc` (matching `lz4` 1.10.0 acceptance rules, except that spec-invalid zero match offsets are rejected rather than decoded as zeros), `zlib` (1-shot RFC 1950/1951), and `zstd` (1-shot RFC 8878). All codecs are implemented in-crate with no C dependencies.
+- **Compressors:** `blosclz`, `lz4` / `lz4hc` (matching `lz4` 1.10.0 acceptance rules, except that spec-invalid zero match offsets are rejected (C `LZ4_decompress_safe` 1.10.0 reads from the unwritten destination position)), `zlib` (1-shot RFC 1950/1951), and `zstd` (1-shot RFC 8878). All codecs are implemented in-crate with no C dependencies.
 - **Filters:** byte `shuffle` and `bitshuffle` (split and non-split blocks), also exposed directly under `shuffle::*`.
 - **Bounded work on untrusted input:** before allocating, checks the declared output size (default 128 MiB) and an upper-bound estimate of total working memory — output, one block of filter scratch, and sub-codec workspace such as the zstd window (default 256 MiB) — against `DecodeLimits`, and validates the full block-offset table. zstd frames may not declare a window larger than their stream needs.
 - **c-blosc version policy:** like `c-blosc` 1.x, non-empty buffers must carry format version 2 and compressed buffers sub-codec version 1; anything else returns `Error::Unsupported`.
@@ -119,7 +119,17 @@ We use three complementary checks for the `simd` code, each with explicit limits
 
 ### Differential testing & fuzzing ([`fuzz/`](fuzz/README.md))
 - Unit, integration, and oracle tests compare decoded output and rejection behavior against `c-blosc`, `libzstd`, `ruzstd`, `flate2`/`zlib`, and `lz4` 1.10.0.
-- Seven `libFuzzer` + AddressSanitizer targets run in CI (`fuzz-smoke`), including differential fuzzing against C `libzstd`, `ruzstd`, `zlib`, and `lz4` under `--features simd`.
+- Nine `libFuzzer` + AddressSanitizer targets run in CI (`fuzz-smoke`), including differential fuzzing against C `libzstd`, `ruzstd`, `zlib`, `gzip`, `lz4`, and scalar `shuffle`/`bitshuffle` references under `--features simd`.
+
+## Known oracle disagreements
+
+Every intentional disagreement between `blosc-decode` and a C reference oracle is spec-invalid input where the C decoder is permissive and `blosc-decode` rejects:
+
+| Case | Spec | `blosc-decode` | C oracle | Pinned by |
+|------|------|----------------|----------|-----------|
+| **LZ4 match offset `0`** | Invalid per LZ4 Block Format | `Err(lz4::Error::Malformed)` | C `LZ4_decompress_safe` (1.10.0) copies from the unwritten destination pointer `op` | `lz4::tests::malformed_zero_offset_fastloop_and_safe_path`, `tests/lz4_roundtrip_and_malformed.rs::zero_match_offset_is_rejected`, `fuzz/fuzz_targets/raw_lz4.rs` |
+| **zstd 4-stream Huffman unconsumed trailing bits** | Invalid per RFC 8878 §4.2.2 | `Err(zstd::Error::Malformed)` (agrees with `ruzstd`) | C `libzstd` 1.5.7 `HUF_decompress4X{1,2}_usingDTable_internal_fast` omits `BIT_endOfDStream` (fixed upstream on `facebook/zstd` `dev`) | `zstd::tests::rejects_huf_4stream_unconsumed_trailing_bits`, `fuzz/fuzz_targets/zstd_diff.rs` |
+| **zstd truncated FSE table (`previous0` rewind)** | Invalid per RFC 8878 §4.1.1 | `Err(zstd::Error::Malformed)` (agrees with `ruzstd`) | C `libzstd` 1.5.7 `FSE_readNCount_body` (`entropy_common.c:125`) masks `bitCount &= 31` when `ip == iend - 4`, rewinding 32 bits instead of rejecting | `fuzz/fuzz_targets/zstd_adversarial.rs`, `fuzz/fuzz_targets/zstd_diff.rs` |
 
 ## License
 

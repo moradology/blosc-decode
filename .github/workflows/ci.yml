@@ -124,6 +124,12 @@ jobs:
       - name: zlib_structured (60 s)
         working-directory: fuzz
         run: cargo fuzz run zlib_structured -- -max_total_time=60 -rss_limit_mb=2048
+      - name: shuffle_diff (30 s)
+        working-directory: fuzz
+        run: cargo fuzz run shuffle_diff corpus/shuffle_diff -- -max_total_time=30 -rss_limit_mb=2048
+      - name: gzip_diff (30 s)
+        working-directory: fuzz
+        run: cargo fuzz run gzip_diff corpus/gzip_diff -- -max_total_time=30 -rss_limit_mb=2048
 
   lean4:
     runs-on: ubuntu-latest
@@ -147,6 +153,24 @@ jobs:
 
   kani:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: tables
+            harnesses: >-
+              --harness kani_zlib_litlen_entry_packing
+              --harness kani_zlib_offset_entry_packing
+              --harness kani_zlib_small_dist_tables
+              --harness kani_zstd_fse_lut_and_transition
+              --harness kani_zstd_resolve_offset_and_repcode
+          - shard: avx2
+            harnesses: --harness avx2
+          - shard: neon
+            harnesses: --harness neon
+          - shard: wasm128
+            harnesses: --harness wasm128
+    name: kani (${{ matrix.shard }})
     env:
       KANI_VERSION: "0.68.0"
     steps:
@@ -165,8 +189,8 @@ jobs:
         run: |
           cargo install --locked kani-verifier --version "${KANI_VERSION}"
           cargo kani setup
-      - name: Run Kani formal verification harnesses
+      - name: Run Kani formal verification harnesses (${{ matrix.shard }})
         run: |
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo kani --all-features --output-format terse -j
+          cargo kani --all-features --output-format terse -j 2 ${{ matrix.harnesses }}

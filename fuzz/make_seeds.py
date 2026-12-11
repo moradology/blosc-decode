@@ -7,6 +7,7 @@
 
 Usage (from the repository root or `fuzz/`): python3 -I fuzz/make_seeds.py
 """
+import gzip
 import struct
 import sys
 from pathlib import Path
@@ -58,6 +59,8 @@ def main() -> int:
         "zstd_adversarial",
         "zlib_diff",
         "zlib_structured",
+        "shuffle_diff",
+        "gzip_diff",
     ):
         (FUZZ / "corpus" / sub).mkdir(parents=True, exist_ok=True)
     n_lz4 = 0
@@ -77,7 +80,39 @@ def main() -> int:
                 struct.pack("<IBB", capacity, 10, 1) + payload
             )
             n_zstd += 2
-    print(f"{len(frames)} frame_prefix seeds, {n_lz4} raw_lz4 seeds, {n_zstd} zstd_diff seeds")
+    shuffle_dir = FUZZ / "corpus" / "shuffle_diff"
+    n_shuffle = 0
+    for ts in (0, 1, 2, 3, 4, 7, 8, 16, 24, 32, 64):
+        for length in (0, 1, 7, 8, 15, 32, 64, 256, 519, 1024):
+            payload = bytes((i * 31 + ts * 7) & 0xFF for i in range(length))
+            extra = (length ^ ts) & 0xFF
+            (shuffle_dir / f"ts{ts}_len{length}").write_bytes(
+                struct.pack("<BB", ts, extra) + payload
+            )
+            n_shuffle += 1
+
+    gzip_dir = FUZZ / "corpus" / "gzip_diff"
+    gzip_payloads = [
+        ("empty", b""),
+        ("hello", b"hello blosc-decode gzip world!"),
+        ("repeat", b"ABCD" * 256),
+        ("mixed", bytes(range(256)) * 4),
+    ]
+    n_gzip = 0
+    for gname, raw in gzip_payloads:
+        gz = gzip.compress(raw, compresslevel=6, mtime=0)
+        # Raw mode (`mode & 1 == 0`) with 2-byte LE capacity header.
+        (gzip_dir / f"{gname}").write_bytes(struct.pack("<BH", 0, len(raw)) + gz)
+        n_gzip += 1
+    # Concatenated two-member gzip seed.
+    gz2 = gzip.compress(b"first-member", mtime=0) + gzip.compress(b"second-member", mtime=0)
+    (gzip_dir / "concat_2members").write_bytes(struct.pack("<BH", 0, 25) + gz2)
+    n_gzip += 1
+
+    print(
+        f"{len(frames)} frame_prefix seeds, {n_lz4} raw_lz4 seeds, {n_zstd} zstd_diff seeds, "
+        f"{n_shuffle} shuffle_diff seeds, {n_gzip} gzip_diff seeds"
+    )
     return 0
 
 

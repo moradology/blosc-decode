@@ -15,11 +15,17 @@
 //!   working limit.
 #![no_main]
 
+use std::cell::RefCell;
+
 use arbitrary::{Arbitrary, Unstructured};
 use blosc_decode::{
-    Chunk, DecodeLimits, Error, PrefixOpen, Scratch, decompress_into, decompress_with,
+    Chunk, DecodeLimits, Error, Header, PrefixOpen, Scratch, decompress_into, decompress_with,
 };
 use libfuzzer_sys::fuzz_target;
+
+thread_local! {
+    static REUSED_SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::new());
+}
 
 /// Keep fuzzing allocations modest.
 const MAX_DECODED: usize = 16 << 20;
@@ -169,17 +175,122 @@ fuzz_target!(|data: &[u8]| {
         n => derived.with_max_working_bytes(n as usize % (derived.max_working_bytes() + 1)),
     };
 
+    // `Header::parse` on the 16-byte prefix must agree with `Header::parse(frame)`,
+    // `Chunk::open`, and `decompress_with`.
+    let parsed_header = Header::parse(frame);
+    if frame.len() >= Header::LEN {
+        assert_eq!(
+            Header::parse(&frame[..Header::LEN]),
+            parsed_header,
+            "Header::parse(&frame[..Header::LEN]) differs from Header::parse(frame)"
+        );
+    } else {
+        assert!(
+            parsed_header.is_err(),
+            "Header::parse accepted frame shorter than Header::LEN"
+        );
+    }
+
     let full = decompress_with(frame, limits);
+    if parsed_header.is_err() {
+        assert!(
+            full.is_err(),
+            "Header::parse rejected frame that decompress_with accepted"
+        );
+    }
+
+    let canary = params.canary ^ 0xA5;
     if let Ok(out) = &full {
         assert!(out.len() <= limits.max_decoded_bytes());
         // `decompress_into` agrees when the destination is exactly the decoded size.
         let mut into = vec![0u8; out.len()];
         assert_eq!(decompress_into(frame, &mut into), Ok(out.len()));
         assert_eq!(&into, out);
+
+        // Reused `Scratch::decompress_into`, short-dst rejection, and `Scratch::shrink_to`.
+        REUSED_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let extra = usize::from(params.dest_tweak >> 1) % 8;
+            let mut buf = vec![canary; 2 * GUARD + out.len() + extra];
+            let n = scratch
+                .decompress_into(frame, &mut buf[GUARD..GUARD + out.len() + extra])
+                .expect("Scratch::decompress_into failed after decompress_with succeeded");
+            assert_eq!(n, out.len());
+            assert_eq!(&buf[GUARD..GUARD + n], out.as_slice());
+            assert!(
+                buf[..GUARD].iter().all(|&b| b == canary)
+                    && buf[GUARD + n..].iter().all(|&b| b == canary),
+                "Scratch::decompress_into corrupted guard or trailing bytes"
+            );
+
+            // Short destination must be rejected without writing any bytes.
+            if !out.is_empty() {
+                let short_len = out.len() - 1 - (usize::from(params.dest_tweak >> 1) % out.len());
+                let mut sbuf = vec![canary; 2 * GUARD + short_len];
+                assert_eq!(
+                    scratch.decompress_into(frame, &mut sbuf[GUARD..GUARD + short_len]),
+                    Err(Error::DecodedLimitExceeded {
+                        declared: out.len(),
+                        limit: short_len,
+                    }),
+                    "Scratch::decompress_into accepted short dst"
+                );
+                assert!(
+                    sbuf.iter().all(|&b| b == canary),
+                    "Scratch::decompress_into wrote into short dst"
+                );
+                assert_eq!(
+                    scratch.decompress_into_with(
+                        frame,
+                        &mut sbuf[GUARD..GUARD + short_len],
+                        limits,
+                    ),
+                    Err(Error::OutputTooSmall {
+                        needed: out.len(),
+                        got: short_len,
+                    }),
+                    "Scratch::decompress_into_with accepted short dst"
+                );
+                assert!(
+                    sbuf.iter().all(|&b| b == canary),
+                    "Scratch::decompress_into_with wrote into short dst"
+                );
+            }
+
+            // `Scratch::shrink_to` with a fuzzed cap must not break subsequent decodes.
+            let shrink_cap = if params.dest_tweak & 2 != 0 {
+                0
+            } else {
+                (params.order_seed as usize) % (out.len().saturating_add(1))
+            };
+            scratch.shrink_to(shrink_cap);
+            let mut after = vec![canary; 2 * GUARD + out.len()];
+            let n2 = scratch
+                .decompress_into(frame, &mut after[GUARD..GUARD + out.len()])
+                .expect("Scratch::decompress_into failed after shrink_to");
+            assert_eq!(n2, out.len());
+            assert_eq!(&after[GUARD..GUARD + n2], out.as_slice());
+            assert!(
+                after[..GUARD].iter().all(|&b| b == canary)
+                    && after[GUARD + n2..].iter().all(|&b| b == canary),
+                "Scratch::decompress_into corrupted guard bytes after shrink_to"
+            );
+        });
+    } else if params.dest_tweak & 2 != 0 {
+        REUSED_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let cap = (params.order_seed as usize) % 4096;
+            scratch.shrink_to(cap);
+        });
     }
 
     match Chunk::open(frame, limits) {
         Ok(dec) => {
+            assert_eq!(
+                parsed_header.as_ref().ok(),
+                Some(dec.header()),
+                "Header::parse disagrees with Chunk::open"
+            );
             let nbytes = dec.header().nbytes();
             let estimate = dec.working_bytes_estimate();
             assert!(estimate <= limits.max_working_bytes());
