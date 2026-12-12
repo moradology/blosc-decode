@@ -26,3 +26,22 @@ cargo +nightly fuzz run zstd_diff corpus/zstd_diff
 For documented spec-invalid inputs where `blosc-decode` intentionally rejects what a C oracle accepts, see [Known oracle disagreements](../README.md#known-oracle-disagreements).
 
 The fuzz crate has its own `[workspace]` and is excluded from the published package.
+
+## Zstd release compatibility check
+
+With uv, nightly Rust and cargo-fuzz installed, run this from the repository root.
+
+```sh
+uv run --python 3.12 fuzz/zstd_matrix.py
+```
+
+The pinned Python binding encodes 1,584 cases with C libzstd across nine
+strategies, checksum and content-size flags, eleven lengths and four input
+distributions. The repeated pattern enables long-distance matching. Another
+8,192 seeded cases vary compression level, repeat period, flags and length.
+
+The integration test checks each frame against its original bytes with both
+blosc-decode and ruzstd, first with defaults and then with SIMD enabled.
+Finally the script replays the same frames through zstd_diff against C libzstd.
+This last step uses corpus replay only. The regular CI fuzz jobs cover mutations.
+Temporary frames and the corpus are removed on exit.
