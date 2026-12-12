@@ -586,6 +586,61 @@ impl Header {
         }
     }
 
+    /// Fill one compressed byte range per logical block, in block index order.
+    ///
+    /// Supply exactly [`Self::nblocks`] entries in `out` and the bytes from
+    /// [`Self::block_table_range`] in `table` (ignored for stored and empty chunks).
+    /// For individual reads use [`Self::block_compressed_range`].
+    ///
+    /// Ordered offsets take O(n) time without allocation. Out-of-order offsets
+    /// take O(n log n) time and one temporary `usize` per block. As with the
+    /// single-block method, equal offsets share the same range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] for the wrong output length,
+    /// [`Error::OutOfPrefix`] for an incomplete table, or [`Error::Corrupt`]
+    /// for an offset outside the payload. Discard partial output on error.
+    pub fn block_compressed_ranges_into(
+        &self,
+        table: &[u8],
+        out: &mut [Range<usize>],
+    ) -> Result<(), Error> {
+        if out.len() != self.nblocks() {
+            return Err(Error::InvalidArgument("expected one range per block"));
+        }
+        if !matches!(self.encoding, Encoding::Compressed { .. }) {
+            for (j, range) in out.iter_mut().enumerate() {
+                *range = self.block_compressed_range(table, j)?;
+            }
+            return Ok(());
+        }
+
+        for (j, range) in out.iter_mut().enumerate() {
+            range.start = self.block_compressed_offset(table, j)?;
+        }
+        if out.is_sorted_by_key(|range| range.start) {
+            let mut next = self.cbytes;
+            let mut end = self.cbytes;
+            for range in out.iter_mut().rev() {
+                if range.start < next {
+                    end = next;
+                    next = range.start;
+                }
+                range.end = end;
+            }
+        } else {
+            // Physical block order can differ from logical order for parallel writers.
+            let mut starts: Vec<_> = out.iter().map(|r| r.start).collect();
+            starts.sort_unstable();
+            for range in out {
+                let next = starts.partition_point(|&start| start <= range.start);
+                range.end = starts.get(next).copied().unwrap_or(self.cbytes);
+            }
+        }
+        Ok(())
+    }
+
     /// Decode block `j` from a disjoint slice `block_bytes` starting at block `j`'s payload
     /// offset (see [`Self::block_compressed_offset`] / [`Self::block_compressed_range`]), writing
     /// the decoded block into `out[..decoded_len]` and returning

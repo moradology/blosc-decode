@@ -1625,3 +1625,55 @@ fn header_disjoint_block_slice_streaming_and_errors() {
         Err(Error::OutputTooSmall { needed: 16, got: 8 })
     ));
 }
+
+#[test]
+fn batch_ranges_match_individual_reads_in_logical_order() {
+    let mut bytes = vec![2, 1, BLOSC_NON_SPLIT, 1];
+    for v in [64u32, 16, 80] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let header = Header::parse(&bytes).unwrap();
+    let mut ranges = [0..0, 0..0, 0..0, 0..0];
+    for offsets in [
+        [32i32, 40, 40, 64],
+        [64, 40, 32, 40],
+        [64, 56, 48, 32],
+        [32, 32, 80, 80],
+    ] {
+        let table: Vec<_> = offsets.into_iter().flat_map(i32::to_le_bytes).collect();
+        header
+            .block_compressed_ranges_into(&table, &mut ranges)
+            .unwrap();
+        for (j, range) in ranges.iter().enumerate() {
+            assert_eq!(*range, header.block_compressed_range(&table, j).unwrap());
+        }
+    }
+    assert!(matches!(
+        header.block_compressed_ranges_into(&[], &mut ranges[..3]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        header.block_compressed_ranges_into(&[32, 0, 0, 0], &mut ranges),
+        Err(Error::OutOfPrefix { block: 1, .. })
+    ));
+    for invalid in [-1i32, 31, 81] {
+        let mut table = [0u8; 16];
+        table[..4].copy_from_slice(&invalid.to_le_bytes());
+        assert!(matches!(
+            header.block_compressed_ranges_into(&table, &mut ranges),
+            Err(Error::Corrupt { block: Some(0), .. })
+        ));
+    }
+    bytes[2] = BLOSC_MEMCPYED;
+    bytes[8..12].copy_from_slice(&20u32.to_le_bytes());
+    Header::parse(&bytes)
+        .unwrap()
+        .block_compressed_ranges_into(&[], &mut ranges)
+        .unwrap();
+    assert_eq!(ranges, [16..36, 36..56, 56..76, 76..80]);
+    bytes[4..8].fill(0);
+    Header::parse(&bytes)
+        .unwrap()
+        .block_compressed_ranges_into(&[], &mut [])
+        .unwrap();
+}
