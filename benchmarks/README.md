@@ -21,12 +21,12 @@ scratch and bitshuffle stay in place. Tests covered every tail for widths
 1–255, untouched destination suffixes, 90 unit tests and the C-Blosc
 oracle (4232 valid frames, 88 LZ4 blocks, 22 malformed cases).
 
-Apple M5, Rust 1.95.0, blosc-decode 8f6035c, deltiff 50c62ac. Release
+Apple M5 with Rust 1.95.0 and native x86_64 Linux with Rust 1.100.1,
+blosc-decode 8f6035c, deltiff 50c62ac. Release
 simd builds, median of seven 16 MiB batches. Values are stock → candidate
 MiB/s for 64 KiB buffers and full C-Blosc LZ4 shuffled frames of repeating
 little-endian integer ramps with reused scratch. The runner also reports
-4 KiB and 1 MiB. x86_64 ran under Rosetta and needs native confirmation
-before making x86 dispatch decisions.
+4 KiB and 1 MiB. These are within-target comparisons. The host CPUs and compilers differ.
 
 |Target|Width|Flat|Frame|
 |---|---:|---:|---:|
@@ -34,7 +34,7 @@ before making x86 dispatch decisions.
 |ARM64|4|40682 → 30937|36322 → 21115|
 |ARM64|8|59149 → 20687|26204 → 15626|
 |ARM64|16|45277 → 2163|24775 → 3745|
-|x86_64 translated|2|42017 → 21344|20476 → 20360|
-|x86_64 translated|4|36308 → 36246|18156 → 18166|
-|x86_64 translated|8|6085 → 13029|7083 → 9687|
-|x86_64 translated|16|6219 → 2244|6324 → 2727|
+|x86_64|2|62908 → 62804|27870 → 27841|
+|x86_64|4|62972 → 62641|28986 → 29249|
+|x86_64|8|43754 → 45782|24476 → 24968|
+|x86_64|16|19378 → 544|11264 → 1138|
