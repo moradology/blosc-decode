@@ -3,7 +3,9 @@ name: Oracle
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
   schedule:
     - cron: "0 6 * * 1"
 
@@ -23,3 +25,21 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: sudo apt-get update && sudo apt-get install -y cmake build-essential
       - run: tests/oracle/run.sh
+  release-check:
+    name: Verify release candidate
+    needs: c-blosc
+    if: always() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Require a successful differential oracle on this revision
+        env:
+          RESULT: ${{ needs.c-blosc.result }}
+        run: test "$RESULT" = success
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify the registry package without publishing
+        run: cargo publish --dry-run
