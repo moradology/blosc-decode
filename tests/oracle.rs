@@ -36,6 +36,20 @@ fn valid_frames_match_reference() {
     for c in &cases {
         let frame = fs::read(dir.join(&c[1])).unwrap();
         let raw = fs::read(dir.join(&c[2])).unwrap();
+        let header = blosc_decode::Header::parse(&frame).unwrap();
+        let table = header.block_table_range().map_or(&[][..], |r| &frame[r]);
+        let mut ranges = vec![0..0; header.nblocks()];
+        header
+            .block_compressed_ranges_into(table, &mut ranges)
+            .unwrap();
+        for (j, range) in ranges.into_iter().enumerate() {
+            assert_eq!(
+                range,
+                header.block_compressed_range(table, j).unwrap(),
+                "{}",
+                c[0]
+            );
+        }
         match decompress_with(&frame, DecodeLimits::new(raw.len())) {
             Ok(got) if got == raw => {}
             Ok(got) => failures.push(format!("{}: {} bytes differ", c[0], mismatch(&got, &raw))),
