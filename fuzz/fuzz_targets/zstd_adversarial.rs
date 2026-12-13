@@ -225,6 +225,94 @@ fn c_stream_decompress(
     }
 }
 
+/// Returns `true` iff every frame in `src` has valid block headers within its original
+/// `block_max_size = min(windowSize, 128 KiB)` and decodes byte-for-byte identically to
+/// `expected` once non-single-segment `Window_Descriptor` bytes are widened to `1 MiB` (`0x50`).
+///
+/// Per RFC 8878 §3.1.1.4, a match offset must stay within `Window_Size` (RFC wording:
+/// "smaller than `Window_Size`"; `blosc-decode` uses the inclusive bound `offset <= Window_Size`
+/// matching `libzstd` at `offset == Window_Size`). C `ZSTD_decompressStream` still enforces
+/// `block_max_size = min(windowSize, 128 KiB)` on every block, but allows
+/// `Window_Size < offset <= out_pos` when historical bytes remain in the caller's contiguous
+/// output buffer or `libzstd`'s `windowSize + blockSizeMax` ring buffer.
+fn blosc_matches_with_widened_window(
+    src: &[u8],
+    expected: &[u8],
+    scratch: &mut ZstdScratch,
+) -> bool {
+    const WIDENED_WINDOW: usize = 1 << 20; // 1 MiB (> MAX_CAP = 128 KiB)
+    const MAX_BLOCK_SIZE: usize = 128 * 1024;
+    let mut widened = src.to_vec();
+    let mut pos = 0usize;
+    let mut any_widened = false;
+    while pos < widened.len() {
+        let rem = &widened[pos..];
+        let mut c_hdr = MaybeUninit::<zstd_sys::ZSTD_FrameHeader>::zeroed();
+        let ret = unsafe {
+            zstd_sys::ZSTD_getFrameHeader(
+                c_hdr.as_mut_ptr(),
+                rem.as_ptr().cast::<c_void>(),
+                rem.len(),
+            )
+        };
+        if ret != 0 {
+            return false;
+        }
+        let c_hdr = unsafe { c_hdr.assume_init() };
+        let fsize = unsafe {
+            zstd_sys::ZSTD_findFrameCompressedSize(rem.as_ptr().cast::<c_void>(), rem.len())
+        };
+        if unsafe { zstd_sys::ZSTD_isError(fsize) } != 0
+            || fsize == 0
+            || pos + fsize > widened.len()
+        {
+            return false;
+        }
+        if c_hdr.frameType == zstd_sys::ZSTD_FrameType_e::ZSTD_frame
+            && rem.len() >= 6
+            && (rem[4] & 0x20) == 0
+            && c_hdr.windowSize < expected.len() as u64
+        {
+            // Verify every block header in this frame already fits its original `block_max_size`
+            // so widening `Window_Descriptor` cannot mask a block-size validation bug.
+            let orig_block_max = (c_hdr.windowSize as usize).min(MAX_BLOCK_SIZE);
+            let mut bpos = c_hdr.headerSize as usize;
+            let frame_end = fsize - if c_hdr.checksumFlag != 0 { 4 } else { 0 };
+            loop {
+                if bpos + 3 > frame_end {
+                    return false;
+                }
+                let bh = u32::from_le_bytes([rem[bpos], rem[bpos + 1], rem[bpos + 2], 0]);
+                let last = (bh & 1) != 0;
+                let btype = (bh >> 1) & 3;
+                let bsize = (bh >> 3) as usize;
+                if btype == 3 || bsize > orig_block_max {
+                    return false;
+                }
+                let payload_len = if btype == 1 { 1 } else { bsize };
+                bpos += 3 + payload_len;
+                if bpos > frame_end {
+                    return false;
+                }
+                if last {
+                    break;
+                }
+            }
+            widened[pos + 5] = 0x50; // exponent = 10 -> 1 << (10 + 10) = 1 MiB
+            any_widened = true;
+        }
+        pos += fsize;
+    }
+    if !any_widened {
+        return false;
+    }
+    let mut buf = vec![0u8; expected.len()];
+    matches!(
+        zstd::decompress_frames_into(&widened, &mut buf, WIDENED_WINDOW, scratch),
+        Ok(n) if n == expected.len() && buf == expected
+    )
+}
+
 /// Returns true iff `src` (possibly concatenated frames) contains a Zstandard frame whose
 /// `ZSTD_getFrameHeader` reports `windowSize > max_window`.
 ///
@@ -625,6 +713,17 @@ fuzz_target!(|data: &[u8]| {
             // `blosc-decode` strictly rejects both per RFC 8878; it must still NEVER accept
             // anything `libzstd` rejects, and must match byte-for-byte whenever both accept.
             (Err(Error::Malformed), Some(_)) if is_fse_or_huf_attack => {}
+            // Per RFC 8878 §3.1.1.4, a match offset must stay within `Window_Size`. `blosc-decode`
+            // strictly rejects `offset > window_size`, whereas C `ZSTD_decompressStream` allows
+            // `window_size < offset <= out_pos` when historical bytes still sit in the output
+            // buffer or `windowSize + blockSizeMax` ring buffer. Verify block headers fit the
+            // original `block_max_size` and widening only `Window_Descriptor` matches C `libzstd`.
+            (Err(Error::Malformed), Some(m))
+                if blosc_matches_with_widened_window(
+                    &src,
+                    &theirs[GUARD..GUARD + m],
+                    &mut ctx.scratch,
+                ) => {}
             (Err(e), Some(m)) => {
                 panic!(
                     "wlog={wlog} cap={cap}: blosc-decode REJECTED ({e:?}) input that C ZSTD_decompressStream decoded to {m} B! src={src:?}"

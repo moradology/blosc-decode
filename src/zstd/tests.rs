@@ -1417,3 +1417,82 @@ fn rejects_single_segment_fcs_exceeding_max_window() {
         Err(Error::WindowTooLarge)
     );
 }
+
+#[test]
+fn rejects_offset_exceeding_window_size_per_rfc8878() {
+    // Regressions from zstd_adversarial (#52):
+    // Both frames declare Window_Descriptor = 0x10 (window_size = 4096) and emit a
+    // 4096-byte RLE block followed by a compressed block containing a match with
+    // `window_size < offset <= match_start`:
+    //   1. offset = 5122 (> 4096, <= 5212), total decoded = 6962 B of 0x98.
+    //   2. offset = 4097 (> 4096, <= 4098), total decoded = 4142 B of 0xFF.
+    // RFC 8878 §3.1.1.4 constrains match offsets to Window_Size (blosc-decode uses the
+    // inclusive `offset <= window_size` bound matching libzstd at offset == window_size).
+    // Widening only Window_Descriptor (0x10 -> 0x50) decodes both to their exact bytes.
+    const CASES: &[(&[u8], usize, u8)] = &[
+        (
+            &[
+                40, 181, 47, 253, 0, 16, 2, 128, 0, 152, 101, 0, 0, 0, 2, 84, 0, 12, 46, 211, 22,
+                80, 22, 0, 16,
+            ],
+            6962,
+            0x98,
+        ),
+        (
+            &[
+                40, 181, 47, 253, 0, 16, 2, 128, 0, 255, 85, 0, 0, 16, 255, 255, 1, 84, 2, 12, 36,
+                17, 64,
+            ],
+            4142,
+            0xFF,
+        ),
+    ];
+
+    let mut dst = vec![0u8; 8192];
+    let mut scratch = ZstdScratch::new();
+    for &(frame, widened_len, fill_byte) in CASES {
+        assert_eq!(
+            decompress_frames_into(frame, &mut dst, 4096, &mut scratch),
+            Err(Error::Malformed)
+        );
+        assert_eq!(
+            decompress_into(frame, &mut dst, 4096, &mut scratch),
+            Err(Error::Malformed)
+        );
+
+        let mut widened = frame.to_vec();
+        widened[5] = 0x50; // exponent = 10 -> 1 << (10 + 10) = 1 MiB window
+        dst.fill(0);
+        assert_eq!(
+            decompress_frames_into(&widened, &mut dst, 1 << 20, &mut scratch),
+            Ok(widened_len)
+        );
+        assert!(dst[..widened_len].iter().all(|&b| b == fill_byte));
+
+        dst.fill(0);
+        assert_eq!(
+            decompress_into(&widened, &mut dst, 1 << 20, &mut scratch),
+            Ok(widened_len)
+        );
+        assert!(dst[..widened_len].iter().all(|&b| b == fill_byte));
+    }
+
+    // Valid boundary control: same frame as case 2, but with offset == 4096 (== window_size)
+    // instead of 4097 (bitstream [13, 64] instead of [17, 64]). Must decode cleanly at wlog=12.
+    const EXACT_WINDOW_CONTROL: &[u8] = &[
+        40, 181, 47, 253, 0, 16, 2, 128, 0, 255, 85, 0, 0, 16, 255, 255, 1, 84, 2, 12, 36, 13, 64,
+    ];
+    dst.fill(0);
+    assert_eq!(
+        decompress_frames_into(EXACT_WINDOW_CONTROL, &mut dst, 4096, &mut scratch),
+        Ok(4142)
+    );
+    assert!(dst[..4142].iter().all(|&b| b == 0xFF));
+
+    dst.fill(0);
+    assert_eq!(
+        decompress_into(EXACT_WINDOW_CONTROL, &mut dst, 4096, &mut scratch),
+        Ok(4142)
+    );
+    assert!(dst[..4142].iter().all(|&b| b == 0xFF));
+}
