@@ -332,9 +332,21 @@ pub(crate) use kani_shims::*;
 
 /// ARM64 (`aarch64`) NEON intrinsic bridge (native `core::arch::aarch64::*` on `aarch64`,
 /// exact-width CBMC memory & lane shims under `cfg(kani)`).
-#[cfg(any(all(target_arch = "aarch64", target_pointer_width = "64"), kani))]
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        target_pointer_width = "64",
+        target_feature = "neon"
+    ),
+    kani
+))]
 pub(crate) mod neon {
-    #[cfg(all(not(kani), target_arch = "aarch64", target_pointer_width = "64"))]
+    #[cfg(all(
+        not(kani),
+        target_arch = "aarch64",
+        target_pointer_width = "64",
+        target_feature = "neon"
+    ))]
     pub(crate) use core::arch::aarch64::*;
 
     #[cfg(kani)]
