@@ -118,7 +118,6 @@ fn malformed_acceptance_report() {
 /// `libdeflate`, which decodes this HDIST=32 raw DEFLATE stream to `b"A"`).
 #[cfg(feature = "zlib")]
 #[test]
-#[ignore = "tracks #48: inflate_raw rejects valid RFC 1951 HDIST=31/32"]
 fn zlib_raw_deflate_accepts_hdist_32_matches_libdeflate_48() {
     let raw: &[u8] = &[
         0x05, 0xdf, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
