@@ -1611,15 +1611,19 @@ struct BlockStreams<'a> {
 }
 
 impl<'a> BlockStreams<'a> {
-    /// Check that `src[..end]` is readable.
+    /// Check that `src[..end]` is readable and within the declared `cbytes` bound.
     fn need(&self, end: Option<usize>, reason: &'static str) -> Result<usize, Error> {
         match end {
+            Some(end) if end > self.cbytes => Err(Error::Corrupt {
+                block: Some(self.block),
+                reason,
+            }),
             Some(end) if end <= self.src.len() => Ok(end),
-            Some(end) if end <= self.cbytes => Err(Error::OutOfPrefix {
+            Some(_) => Err(Error::OutOfPrefix {
                 block: self.block,
                 available: self.src.len(),
             }),
-            _ => Err(Error::Corrupt {
+            None => Err(Error::Corrupt {
                 block: Some(self.block),
                 reason,
             }),

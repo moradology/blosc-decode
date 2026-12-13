@@ -1596,3 +1596,46 @@ fn batch_ranges_match_individual_reads_in_logical_order() {
         .block_compressed_ranges_into(&[], &mut [])
         .unwrap();
 }
+
+#[test]
+fn decode_block_slice_and_prefix_reject_stream_exceeding_declared_cbytes() {
+    // Blosc1 header: version=2, versionlz=1, flags=0 (no shuffle, blosclz), typesize=1,
+    // nbytes=4, blocksize=4, cbytes=24 (16-byte header + 4-byte offset table + 4 bytes payload).
+    // Supply a larger buffer containing an 8-byte verbatim stream `[4, 0, 0, 0, 1, 2, 3, 4]`
+    // that extends 4 bytes past `cbytes = 24`.
+    let mut chunk_buf = Vec::new();
+    chunk_buf.extend_from_slice(&[2, 1, 0, 1]);
+    chunk_buf.extend_from_slice(&4u32.to_le_bytes()); // nbytes
+    chunk_buf.extend_from_slice(&4u32.to_le_bytes()); // blocksize
+    chunk_buf.extend_from_slice(&24u32.to_le_bytes()); // cbytes
+    chunk_buf.extend_from_slice(&20i32.to_le_bytes()); // block 0 offset = 20
+    let block_slice = [4, 0, 0, 0, 1, 2, 3, 4];
+    chunk_buf.extend_from_slice(&block_slice);
+
+    let mut out = [0u8; 4];
+    let mut scratch = Scratch::new();
+
+    // Whole-chunk open validates envelopes and rejects the over-reading stream as Corrupt.
+    assert!(matches!(
+        Chunk::open(&chunk_buf, DecodeLimits::default()),
+        Err(Error::Corrupt { block: Some(0), .. })
+    ));
+
+    // Prefix decode with trailing bytes past cbytes must agree.
+    let PrefixOpen::Ready(prefix_chunk) =
+        Chunk::open_prefix(&chunk_buf, chunk_buf.len(), DecodeLimits::default()).unwrap()
+    else {
+        panic!("expected PrefixOpen::Ready");
+    };
+    assert!(matches!(
+        prefix_chunk.decode_block_into(0, &mut out, &mut scratch),
+        Err(Error::Corrupt { block: Some(0), .. })
+    ));
+
+    // Disjoint block-slice decode with trailing bytes past cbytes must also agree.
+    let header = Header::parse(&chunk_buf).unwrap();
+    assert!(matches!(
+        header.decode_block_slice_into(0, &block_slice, &mut out, &mut scratch),
+        Err(Error::Corrupt { block: Some(0), .. })
+    ));
+}
