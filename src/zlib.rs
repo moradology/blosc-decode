@@ -1082,7 +1082,10 @@ fn inflate_raw(
                 let hclen =
                     read_bits(deflate_src, &mut in_pos, &mut bitbuf, &mut bits, 4)? as usize + 4;
 
-                if hlit > 286 || hdist > 30 {
+                // RFC 1951 §3.2.7: HLIT is in 257..=286; HDIST is 5 bits + 1 (1..=32), where
+                // reserved distance symbols 30 and 31 may appear in the header with zero (or
+                // unused) code lengths and are rejected by `make_offset_entry` if ever emitted.
+                if hlit > 286 {
                     return Err(Error::Malformed);
                 }
 

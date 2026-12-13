@@ -631,3 +631,126 @@ fn raw_deflate_roundtrip() {
     assert_eq!(written, payload.len());
     assert_eq!(out, payload);
 }
+
+#[test]
+fn dynamic_block_accepts_hdist_31_and_32_and_rejects_reserved_distance_codes() {
+    // Minimal LSB bit writer for crafting RFC 1951 dynamic Huffman blocks.
+    struct BitWriter {
+        buf: Vec<u8>,
+        acc: u64,
+        bits: u32,
+    }
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                buf: Vec::new(),
+                acc: 0,
+                bits: 0,
+            }
+        }
+        fn push(&mut self, val: u64, n: u32) {
+            self.acc |= (val & ((1u64 << n) - 1)) << self.bits;
+            self.bits += n;
+            while self.bits >= 8 {
+                self.buf.push((self.acc & 0xFF) as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                self.buf.push((self.acc & 0xFF) as u8);
+            }
+            self.buf
+        }
+    }
+
+    // 1. Exact issue #48 reproducer (HDIST = 32, decodes to "A").
+    let repro: [u8; 46] = [
+        0x05, 0xdf, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x03, 0x00, 0x00, 0x00,
+        0x02,
+    ];
+    let mut scratch = ZlibScratch::new();
+    let mut out = [0u8; 4];
+    let (_, written) = decompress_raw_into(&repro, &mut out, &mut scratch).unwrap();
+    assert_eq!(&out[..written], b"A");
+
+    // Helper: build a dynamic block with custom `hdist` (31 or 32), optional dummy code on
+    // reserved distance symbol `hdist - 1`, and optional match emitting distance symbol 0 or 31.
+    // Precode alphabet: symbols {0, 1, 2} with lengths {1, 2, 2} -> codes 0 -> 0, 1 -> 01 (rev 10),
+    // 2 -> 11 (rev 11). PRECODE_ORDER indices: 0 is at pos 3, 1 at pos 17, 2 at pos 15 -> HCLEN = 18.
+    let build_block = |hdist: usize, reserved_len: u8, emit_reserved_dist: bool| -> Vec<u8> {
+        let mut bw = BitWriter::new();
+        bw.push(1, 1); // BFINAL = 1
+        bw.push(2, 2); // BTYPE = 10 (dynamic)
+        let hlit = 258usize; // symbols 0..=257 (includes lit 'A'=65, EOB=256, len3=257)
+        bw.push((hlit - 257) as u64, 5);
+        bw.push((hdist - 1) as u64, 5);
+        let hclen = 18usize;
+        bw.push((hclen - 4) as u64, 4);
+        let mut pre_lens = [0u8; 19];
+        pre_lens[0] = 1;
+        pre_lens[1] = 2;
+        pre_lens[2] = 2;
+        for &sym in &super::PRECODE_ORDER[..hclen] {
+            bw.push(u64::from(pre_lens[sym]), 3);
+        }
+        let emit_len = |bw: &mut BitWriter, l: u8| match l {
+            0 => bw.push(0b0, 1),
+            1 => bw.push(0b01, 2), // canonical 10 -> LSB 01
+            2 => bw.push(0b11, 2), // canonical 11 -> LSB 11
+            _ => unreachable!(),
+        };
+        // Lit/len tree: 'A'(65) -> len 1 (code 0), EOB(256) -> len 2 (code 10 -> LSB 01),
+        // len3(257) -> len 2 (code 11 -> LSB 11).
+        for sym in 0..hlit {
+            let l = match sym {
+                65 => 1,
+                256 | 257 => 2,
+                _ => 0,
+            };
+            emit_len(&mut bw, l);
+        }
+        // Distance tree: sym 0 -> len 1 (code 0); sym (hdist - 1) -> reserved_len (0 or 1 -> code 1).
+        for sym in 0..hdist {
+            let l = if sym == 0 {
+                1
+            } else if sym == hdist - 1 {
+                reserved_len
+            } else {
+                0
+            };
+            emit_len(&mut bw, l);
+        }
+        // Data: literal 'A' (0), then length-3 match (11) with distance code 0 or 1, then EOB (01).
+        bw.push(0b0, 1); // 'A'
+        bw.push(0b11, 2); // len = 3 (sym 257)
+        bw.push(u64::from(emit_reserved_dist), 1); // dist sym 0 (dist=1) or reserved sym (hdist-1)
+        bw.push(0b01, 2); // EOB (sym 256)
+        bw.finish()
+    };
+
+    // 2. HDIST = 31 and HDIST = 32 with zero-length or unused reserved distance symbols decode "AAAA".
+    for (hdist, reserved_len) in [(31, 0), (32, 0), (31, 1), (32, 1)] {
+        let stream = build_block(hdist, reserved_len, false);
+        let (_, n) = decompress_raw_into(&stream, &mut out, &mut scratch).unwrap();
+        assert_eq!(
+            &out[..n],
+            b"AAAA",
+            "hdist={hdist}, reserved_len={reserved_len}"
+        );
+    }
+
+    // 3. Emitting reserved distance symbol 30 or 31 in the bitstream is rejected as Malformed.
+    for hdist in [31, 32] {
+        let bad = build_block(hdist, 1, true);
+        assert_eq!(
+            decompress_raw_into(&bad, &mut out, &mut scratch),
+            Err(Error::Malformed),
+            "expected Malformed when reserved distance symbol {} is emitted",
+            hdist - 1
+        );
+    }
+}
