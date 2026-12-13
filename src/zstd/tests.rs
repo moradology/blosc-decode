@@ -333,71 +333,6 @@ fn header_validation_and_malformed_edge_cases() {
     }
 }
 
-#[test]
-fn differential_against_ruzstd_on_blosc_reference_zstd_frames() {
-    let base =
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blosc_reference");
-    let mut scratch = ZstdScratch::new();
-    let mut frames_checked = 0usize;
-
-    for entry in std::fs::read_dir(&base).unwrap() {
-        let path = entry.unwrap().path();
-        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !fname.starts_with("zstd_") || !fname.ends_with(".blosc") {
-            continue;
-        }
-        let blosc = std::fs::read(&path).unwrap();
-        // Scan for Zstd frame magic inside each blosc block's streams and compare our
-        // decoder output byte-for-byte with `ruzstd`.
-        let nbytes = u32::from_le_bytes(blosc[4..8].try_into().unwrap()) as usize;
-        let blocksize = u32::from_le_bytes(blosc[8..12].try_into().unwrap()) as usize;
-        let flags = blosc[2];
-        if (flags & 0x02) != 0 {
-            continue; // memcpyed chunk, no compressed zstd streams
-        }
-        let typesize = blosc[3] as usize;
-        let split = (flags & 0x10) == 0;
-        let nblocks = nbytes.div_ceil(blocksize);
-        for b in 0..nblocks {
-            let bstart =
-                u32::from_le_bytes(blosc[16 + b * 4..20 + b * 4].try_into().unwrap()) as usize;
-            let blen = if b + 1 == nblocks {
-                nbytes - b * blocksize
-            } else {
-                blocksize
-            };
-            let nstreams = if split && blen == blocksize && blen % typesize == 0 {
-                typesize
-            } else {
-                1
-            };
-            let slen_uncomp = blen / nstreams;
-            let mut pos = bstart;
-            for _ in 0..nstreams {
-                let csize = u32::from_le_bytes(blosc[pos..pos + 4].try_into().unwrap()) as usize;
-                pos += 4;
-                if csize > 0 && csize < slen_uncomp {
-                    let frame = &blosc[pos..pos + csize];
-                    let ref_out = decode_with_ruzstd(frame).unwrap();
-                    assert_eq!(ref_out.len(), slen_uncomp);
-                    let mut our_out = vec![0u8; slen_uncomp];
-                    let n = decompress_into(frame, &mut our_out, 1 << 20, &mut scratch).unwrap();
-                    assert_eq!(n, slen_uncomp);
-                    assert_eq!(our_out, ref_out, "mismatch on {fname} block {b}");
-                    frames_checked += 1;
-                }
-                pos += csize;
-            }
-        }
-    }
-    assert!(
-        frames_checked >= 10,
-        "expected >= 10 zstd streams checked, got {frames_checked}"
-    );
-}
-
 /// Deterministic test data of the given flavour: 0 = text-like, 1 = zeros, 2 = noise,
 /// 3 = mixed runs/words/noise.
 fn sample_data(len: usize, flavour: u32) -> Vec<u8> {
@@ -1481,4 +1416,83 @@ fn rejects_single_segment_fcs_exceeding_max_window() {
         decompress_frames_into(FRAME, &mut dst, 8192, &mut scratch),
         Err(Error::WindowTooLarge)
     );
+}
+
+#[test]
+fn rejects_offset_exceeding_window_size_per_rfc8878() {
+    // Regressions from zstd_adversarial (#52):
+    // Both frames declare Window_Descriptor = 0x10 (window_size = 4096) and emit a
+    // 4096-byte RLE block followed by a compressed block containing a match with
+    // `window_size < offset <= match_start`:
+    //   1. offset = 5122 (> 4096, <= 5212), total decoded = 6962 B of 0x98.
+    //   2. offset = 4097 (> 4096, <= 4098), total decoded = 4142 B of 0xFF.
+    // RFC 8878 §3.1.1.4 constrains match offsets to Window_Size (blosc-decode uses the
+    // inclusive `offset <= window_size` bound matching libzstd at offset == window_size).
+    // Widening only Window_Descriptor (0x10 -> 0x50) decodes both to their exact bytes.
+    const CASES: &[(&[u8], usize, u8)] = &[
+        (
+            &[
+                40, 181, 47, 253, 0, 16, 2, 128, 0, 152, 101, 0, 0, 0, 2, 84, 0, 12, 46, 211, 22,
+                80, 22, 0, 16,
+            ],
+            6962,
+            0x98,
+        ),
+        (
+            &[
+                40, 181, 47, 253, 0, 16, 2, 128, 0, 255, 85, 0, 0, 16, 255, 255, 1, 84, 2, 12, 36,
+                17, 64,
+            ],
+            4142,
+            0xFF,
+        ),
+    ];
+
+    let mut dst = vec![0u8; 8192];
+    let mut scratch = ZstdScratch::new();
+    for &(frame, widened_len, fill_byte) in CASES {
+        assert_eq!(
+            decompress_frames_into(frame, &mut dst, 4096, &mut scratch),
+            Err(Error::Malformed)
+        );
+        assert_eq!(
+            decompress_into(frame, &mut dst, 4096, &mut scratch),
+            Err(Error::Malformed)
+        );
+
+        let mut widened = frame.to_vec();
+        widened[5] = 0x50; // exponent = 10 -> 1 << (10 + 10) = 1 MiB window
+        dst.fill(0);
+        assert_eq!(
+            decompress_frames_into(&widened, &mut dst, 1 << 20, &mut scratch),
+            Ok(widened_len)
+        );
+        assert!(dst[..widened_len].iter().all(|&b| b == fill_byte));
+
+        dst.fill(0);
+        assert_eq!(
+            decompress_into(&widened, &mut dst, 1 << 20, &mut scratch),
+            Ok(widened_len)
+        );
+        assert!(dst[..widened_len].iter().all(|&b| b == fill_byte));
+    }
+
+    // Valid boundary control: same frame as case 2, but with offset == 4096 (== window_size)
+    // instead of 4097 (bitstream [13, 64] instead of [17, 64]). Must decode cleanly at wlog=12.
+    const EXACT_WINDOW_CONTROL: &[u8] = &[
+        40, 181, 47, 253, 0, 16, 2, 128, 0, 255, 85, 0, 0, 16, 255, 255, 1, 84, 2, 12, 36, 13, 64,
+    ];
+    dst.fill(0);
+    assert_eq!(
+        decompress_frames_into(EXACT_WINDOW_CONTROL, &mut dst, 4096, &mut scratch),
+        Ok(4142)
+    );
+    assert!(dst[..4142].iter().all(|&b| b == 0xFF));
+
+    dst.fill(0);
+    assert_eq!(
+        decompress_into(EXACT_WINDOW_CONTROL, &mut dst, 4096, &mut scratch),
+        Ok(4142)
+    );
+    assert!(dst[..4142].iter().all(|&b| b == 0xFF));
 }

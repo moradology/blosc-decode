@@ -65,7 +65,14 @@ use alloc::vec::Vec;
 pub(crate) mod simd;
 #[cfg(all(
     feature = "simd",
-    any(all(target_arch = "aarch64", target_pointer_width = "64"), kani)
+    any(
+        all(
+            target_arch = "aarch64",
+            target_pointer_width = "64",
+            target_feature = "neon"
+        ),
+        kani
+    )
 ))]
 pub(crate) mod simd_neon;
 #[cfg(all(
@@ -1189,7 +1196,12 @@ fn decode_literals<'a>(
                 feature = "simd",
                 any(
                     all(target_arch = "x86_64", target_pointer_width = "64"),
-                    all(not(kani), target_arch = "aarch64", target_pointer_width = "64"),
+                    all(
+                        not(kani),
+                        target_arch = "aarch64",
+                        target_pointer_width = "64",
+                        target_feature = "neon"
+                    ),
                     all(not(kani), target_arch = "wasm32", target_feature = "simd128")
                 )
             ))]
@@ -1556,7 +1568,8 @@ fn huf_decode_tail(
         not(kani),
         feature = "simd",
         target_arch = "aarch64",
-        target_pointer_width = "64"
+        target_pointer_width = "64",
+        target_feature = "neon"
     ),
     all(
         feature = "simd",
@@ -1631,7 +1644,12 @@ fn ensure_huf_table2(scratch: &mut ZstdScratch) {
         feature = "simd",
         any(
             all(target_arch = "x86_64", target_pointer_width = "64"),
-            all(not(kani), target_arch = "aarch64", target_pointer_width = "64"),
+            all(
+                not(kani),
+                target_arch = "aarch64",
+                target_pointer_width = "64",
+                target_feature = "neon"
+            ),
             all(not(kani), target_arch = "wasm32", target_feature = "simd128")
         )
     )),
@@ -1747,7 +1765,8 @@ fn huf_decode_4streams(
         not(kani),
         feature = "simd",
         target_arch = "aarch64",
-        target_pointer_width = "64"
+        target_pointer_width = "64",
+        target_feature = "neon"
     ))]
     if fast_limit >= 5 {
         let [op0, op1, op2, op3] = if let Some(x2) = table2.filter(|_| fast_limit >= 11) {
@@ -2667,7 +2686,8 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
         not(kani),
         feature = "simd",
         target_arch = "aarch64",
-        target_pointer_width = "64"
+        target_pointer_width = "64",
+        target_feature = "neon"
     ))]
     if seqs_left > 1 && br.ptr >= 8 && out_pos <= fast_limit {
         let mut st = simd_neon::SeqFastState {
@@ -2684,9 +2704,9 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
             of_state,
             ml_state,
         };
-        // SAFETY: NEON is baseline on `aarch64`, `br.ptr` was initialized by `BackBitReader::new`,
-        // `fast_limit <= dst.len().saturating_sub(64)`, and when `HAS_LIT_SLACK` is true
-        // `lits.len() >= limits.lits_len + 64`.
+        // SAFETY: `target_feature = "neon"` is enabled at compile time on `aarch64`, `br.ptr` was
+        // initialized by `BackBitReader::new`, `fast_limit <= dst.len().saturating_sub(64)`, and
+        // when `HAS_LIT_SLACK` is true `lits.len() >= limits.lits_len + 64`.
         unsafe {
             simd_neon::execute_sequences_neon::<HAS_LIT_SLACK, CHECK_WINDOW>(
                 bitstream,

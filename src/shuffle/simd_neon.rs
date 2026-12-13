@@ -389,7 +389,8 @@ pub(crate) unsafe fn unbitshuffle_tiled_planes_neon<const N: usize>(
             }
         }
         let out_slice = &mut dst[tile_idx * 128 * N..(tile_idx + 1) * 128 * N];
-        // SAFETY: NEON is baseline on `aarch64`.
+        // SAFETY: `target_feature = "neon"` is enabled at compile time on `aarch64`
+        // (and guaranteed by this `#[target_feature(enable = "neon")]` caller).
         unsafe {
             match N {
                 2 => unshuffle_planes_2_neon(&tile[0], &tile[1], out_slice),
