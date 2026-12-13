@@ -1020,6 +1020,22 @@ fn scratch_traits_and_reusable_entry_points() {
         scratch.decompress_with(&stored, DecodeLimits::new(16)),
         Ok(b"abcdef".to_vec())
     );
+    assert_eq!(
+        scratch.decompress_with(&stored, DecodeLimits::new(5)),
+        Err(Error::DecodedLimitExceeded {
+            declared: 6,
+            limit: 5,
+        })
+    );
+    // The shared fallible reservation path used by both stored and compressed outputs returns
+    // `DecodedLimitExceeded` instead of aborting when an allocation cannot be satisfied.
+    assert_eq!(
+        reserve_output(usize::MAX),
+        Err(Error::DecodedLimitExceeded {
+            declared: usize::MAX,
+            limit: isize::MAX as usize,
+        })
+    );
 
     // `Scratch::decompress_into` derives decoded limit from `dst.len()`.
     assert_eq!(
