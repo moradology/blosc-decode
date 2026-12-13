@@ -11,7 +11,14 @@ use crate::Error;
 pub(crate) mod simd;
 #[cfg(all(
     feature = "simd",
-    any(all(target_arch = "aarch64", target_pointer_width = "64"), kani)
+    any(
+        all(
+            target_arch = "aarch64",
+            target_pointer_width = "64",
+            target_feature = "neon"
+        ),
+        kani
+    )
 ))]
 pub(crate) mod simd_neon;
 #[cfg(all(
@@ -32,10 +39,11 @@ pub(crate) fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
         not(kani),
         feature = "simd",
         target_arch = "aarch64",
-        target_pointer_width = "64"
+        target_pointer_width = "64",
+        target_feature = "neon"
     ))]
     {
-        // SAFETY: NEON is baseline on `aarch64`.
+        // SAFETY: `target_feature = "neon"` is enabled at compile time on `aarch64`.
         unsafe { simd_neon::unshuffle_planes_2_neon(p0, p1, dst) };
     }
     #[cfg(all(
@@ -52,7 +60,11 @@ pub(crate) fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
         not(kani),
         feature = "simd",
         any(
-            all(target_arch = "aarch64", target_pointer_width = "64"),
+            all(
+                target_arch = "aarch64",
+                target_pointer_width = "64",
+                target_feature = "neon"
+            ),
             all(target_arch = "wasm32", target_feature = "simd128")
         )
     )))]
@@ -70,7 +82,11 @@ pub(crate) fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
     not(kani),
     feature = "simd",
     any(
-        all(target_arch = "aarch64", target_pointer_width = "64"),
+        all(
+            target_arch = "aarch64",
+            target_pointer_width = "64",
+            target_feature = "neon"
+        ),
         all(target_arch = "wasm32", target_feature = "simd128")
     )
 )))]
@@ -86,7 +102,11 @@ fn pair_u8_to_u16<const T: usize>(p0: &[u8; T], p1: &[u8; T], out: &mut [u16; T]
     not(kani),
     feature = "simd",
     any(
-        all(target_arch = "aarch64", target_pointer_width = "64"),
+        all(
+            target_arch = "aarch64",
+            target_pointer_width = "64",
+            target_feature = "neon"
+        ),
         all(target_arch = "wasm32", target_feature = "simd128")
     )
 )))]
@@ -102,7 +122,11 @@ fn pair_u16_to_u32<const T: usize>(lo: &[u16; T], hi: &[u16; T], out: &mut [u32;
     not(kani),
     feature = "simd",
     any(
-        all(target_arch = "aarch64", target_pointer_width = "64"),
+        all(
+            target_arch = "aarch64",
+            target_pointer_width = "64",
+            target_feature = "neon"
+        ),
         all(target_arch = "wasm32", target_feature = "simd128")
     )
 )))]
@@ -118,7 +142,11 @@ fn pair_u32_to_u64<const T: usize>(lo: &[u32; T], hi: &[u32; T], out: &mut [u64;
     not(kani),
     feature = "simd",
     any(
-        all(target_arch = "aarch64", target_pointer_width = "64"),
+        all(
+            target_arch = "aarch64",
+            target_pointer_width = "64",
+            target_feature = "neon"
+        ),
         all(target_arch = "wasm32", target_feature = "simd128")
     )
 )))]
@@ -142,7 +170,11 @@ fn pack_4_tile<const T: usize>(
     not(kani),
     feature = "simd",
     any(
-        all(target_arch = "aarch64", target_pointer_width = "64"),
+        all(
+            target_arch = "aarch64",
+            target_pointer_width = "64",
+            target_feature = "neon"
+        ),
         all(target_arch = "wasm32", target_feature = "simd128")
     )
 )))]
@@ -168,10 +200,11 @@ pub(crate) fn unshuffle_planes_4(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], dst
         not(kani),
         feature = "simd",
         target_arch = "aarch64",
-        target_pointer_width = "64"
+        target_pointer_width = "64",
+        target_feature = "neon"
     ))]
     {
-        // SAFETY: NEON is baseline on `aarch64`.
+        // SAFETY: `target_feature = "neon"` is enabled at compile time on `aarch64`.
         unsafe { simd_neon::unshuffle_planes_4_neon(p0, p1, p2, p3, dst) };
     }
     #[cfg(all(
@@ -188,7 +221,11 @@ pub(crate) fn unshuffle_planes_4(p0: &[u8], p1: &[u8], p2: &[u8], p3: &[u8], dst
         not(kani),
         feature = "simd",
         any(
-            all(target_arch = "aarch64", target_pointer_width = "64"),
+            all(
+                target_arch = "aarch64",
+                target_pointer_width = "64",
+                target_feature = "neon"
+            ),
             all(target_arch = "wasm32", target_feature = "simd128")
         )
     )))]
@@ -237,10 +274,11 @@ pub(crate) fn unshuffle_planes_8(planes: [&[u8]; 8], dst: &mut [u8]) {
         not(kani),
         feature = "simd",
         target_arch = "aarch64",
-        target_pointer_width = "64"
+        target_pointer_width = "64",
+        target_feature = "neon"
     ))]
     {
-        // SAFETY: NEON is baseline on `aarch64`.
+        // SAFETY: `target_feature = "neon"` is enabled at compile time on `aarch64`.
         unsafe { simd_neon::unshuffle_planes_8_neon(planes, dst) };
     }
     #[cfg(all(
@@ -257,7 +295,11 @@ pub(crate) fn unshuffle_planes_8(planes: [&[u8]; 8], dst: &mut [u8]) {
         not(kani),
         feature = "simd",
         any(
-            all(target_arch = "aarch64", target_pointer_width = "64"),
+            all(
+                target_arch = "aarch64",
+                target_pointer_width = "64",
+                target_feature = "neon"
+            ),
             all(target_arch = "wasm32", target_feature = "simd128")
         )
     )))]
@@ -301,10 +343,11 @@ pub(crate) fn unshuffle_planes_16(planes: [&[u8]; 16], dst: &mut [u8]) {
         not(kani),
         feature = "simd",
         target_arch = "aarch64",
-        target_pointer_width = "64"
+        target_pointer_width = "64",
+        target_feature = "neon"
     ))]
     {
-        // SAFETY: NEON is baseline on `aarch64`.
+        // SAFETY: `target_feature = "neon"` is enabled at compile time on `aarch64`.
         unsafe { simd_neon::unshuffle_planes_16_neon(planes, dst) };
     }
     #[cfg(all(
@@ -321,7 +364,11 @@ pub(crate) fn unshuffle_planes_16(planes: [&[u8]; 16], dst: &mut [u8]) {
         not(kani),
         feature = "simd",
         any(
-            all(target_arch = "aarch64", target_pointer_width = "64"),
+            all(
+                target_arch = "aarch64",
+                target_pointer_width = "64",
+                target_feature = "neon"
+            ),
             all(target_arch = "wasm32", target_feature = "simd128")
         )
     )))]
@@ -640,14 +687,15 @@ pub(crate) fn unbitshuffle_tiled_planes<const N: usize>(
         not(kani),
         feature = "simd",
         target_arch = "aarch64",
-        target_pointer_width = "64"
+        target_pointer_width = "64",
+        target_feature = "neon"
     ))]
     if matches!(N, 2 | 4 | 8 | 16) {
         assert!(byte_planes.iter().all(|p| n_groups <= p.len() / 8));
         assert!(n_groups <= dst.len() / N / 8);
-        // SAFETY: NEON is baseline on `aarch64`, `N` is non-zero (`2 | 4 | 8 | 16`), and the
-        // assertions above guarantee each plane has `>= 8 * n_groups` bytes and
-        // `dst.len() >= n_groups * 8 * N` without overflow.
+        // SAFETY: `target_feature = "neon"` is enabled at compile time on `aarch64`, `N` is
+        // non-zero (`2 | 4 | 8 | 16`), and the assertions above guarantee each plane has
+        // `>= 8 * n_groups` bytes and `dst.len() >= n_groups * 8 * N` without overflow.
         unsafe { simd_neon::unbitshuffle_tiled_planes_neon::<N>(byte_planes, dst, n_groups) };
         return;
     }
@@ -917,10 +965,11 @@ fn transpose_bit_plane_batch32(planes: &[&[u8]; 8], byte_dst: &mut [u8]) {
         not(kani),
         feature = "simd",
         target_arch = "aarch64",
-        target_pointer_width = "64"
+        target_pointer_width = "64",
+        target_feature = "neon"
     ))]
     {
-        // SAFETY: NEON is baseline on `aarch64`.
+        // SAFETY: `target_feature = "neon"` is enabled at compile time on `aarch64`.
         unsafe { simd_neon::transpose_bit_plane_neon(planes, byte_dst) };
     }
     #[cfg(all(
@@ -937,7 +986,11 @@ fn transpose_bit_plane_batch32(planes: &[&[u8]; 8], byte_dst: &mut [u8]) {
         not(kani),
         feature = "simd",
         any(
-            all(target_arch = "aarch64", target_pointer_width = "64"),
+            all(
+                target_arch = "aarch64",
+                target_pointer_width = "64",
+                target_feature = "neon"
+            ),
             all(target_arch = "wasm32", target_feature = "simd128")
         )
     )))]
