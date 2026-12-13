@@ -134,58 +134,6 @@ fn blosc_block_decoder_bounds_oversized_blocksize_header() {
     assert!(decompress_with(&delta_frame, DecodeLimits::new(64)).is_err());
 }
 
-#[cfg(feature = "zstd")]
-#[test]
-fn blosc_hostile_streams_error_without_panicking() {
-    let lz4 = include_bytes!("../../tests/fixtures/blosc_split/steps_i32.lz4_bitshuffle.blosc");
-    let blosclz =
-        include_bytes!("../../tests/fixtures/blosc_split/steps_i32.blosclz_shuffle.blosc");
-    let steps = include_bytes!("../../tests/fixtures/blosc_split/steps_i32.raw.bin");
-
-    // A single-segment Zstd frame with one RLE block of 64 bytes.
-    let zstd_frame = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 64, 0x03, 0x02, 0, 42];
-    let nbytes = 64u32;
-    let bstart = Header::LEN as u32 + 4;
-    let frame_size = zstd_frame.len() as u32;
-    let cbytes = bstart + 4 + frame_size;
-    let mut zstd = vec![2, 1, BLOSC_NON_SPLIT | (COMP_ZSTD << 5), 1];
-    for value in [nbytes, nbytes, cbytes, bstart, frame_size] {
-        zstd.extend_from_slice(&value.to_le_bytes());
-    }
-    zstd.extend_from_slice(&zstd_frame);
-
-    for (_name, encoded, raw) in [
-        ("lz4", lz4.as_slice(), steps.as_slice()),
-        ("blosclz", blosclz.as_slice(), steps.as_slice()),
-        ("zstd", zstd.as_slice(), [42u8; 64].as_slice()),
-    ] {
-        assert_eq!(
-            decompress_with(encoded, DecodeLimits::new(raw.len())).unwrap(),
-            raw
-        );
-        for len in (Header::LEN..=encoded.len()).step_by(7) {
-            let _ = decompress_with(&encoded[..len], DecodeLimits::new(raw.len()));
-        }
-
-        let mut corrupted = encoded.to_vec();
-        for offset in (Header::LEN..encoded.len()).step_by(5) {
-            corrupted[offset] ^= 0xff;
-            let _ = decompress_with(&corrupted, DecodeLimits::new(raw.len()));
-            corrupted[offset] ^= 0xff;
-        }
-
-        // Header fields: version, flags, typesize, nbytes, blocksize, cbytes.
-        for offset in 0..Header::LEN {
-            let original = corrupted[offset];
-            for value in [0x00, 0x01, 0x02, 0x7f, 0x80, 0xff] {
-                corrupted[offset] = value;
-                let _ = decompress_with(&corrupted, DecodeLimits::new(raw.len()));
-            }
-            corrupted[offset] = original;
-        }
-    }
-}
-
 #[test]
 #[ignore = "manual benchmark requiring /tmp/blosc_bench/*.blosc fixtures"]
 fn bench_blosc_throughput_4mb() {
@@ -254,23 +202,6 @@ fn zstd_rle_64(byte: u8) -> [u8; 10] {
     [0x28, 0xb5, 0x2f, 0xfd, 0x20, 64, 0x03, 0x02, 0, byte]
 }
 
-#[cfg(all(feature = "zlib", feature = "zstd"))]
-fn reference_fixtures() -> Vec<(String, Vec<u8>, Vec<u8>)> {
-    let dir =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blosc_reference");
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|e| e == "blosc") {
-            let raw = std::fs::read(path.with_extension("raw")).unwrap();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            out.push((name, std::fs::read(&path).unwrap(), raw));
-        }
-    }
-    assert!(out.len() > 40);
-    out
-}
-
 #[cfg(feature = "zstd")]
 #[test]
 fn working_limit_is_enforced_before_allocation() {
@@ -315,48 +246,20 @@ fn working_limit_is_enforced_before_allocation() {
     );
 }
 
+#[cfg(feature = "zstd")]
 #[test]
-#[cfg(all(feature = "zlib", feature = "zstd"))]
-fn working_estimate_bounds_actual_allocations_and_legacy_limit_admits_fixtures() {
-    for (name, encoded, raw) in reference_fixtures() {
-        // The derived limit for an exact decoded size never rejects a valid frame.
-        let dec = Chunk::open(&encoded, DecodeLimits::new(raw.len()))
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let estimate = dec.working_bytes_estimate();
-        assert!(
-            estimate <= DecodeLimits::new(raw.len()).max_working_bytes(),
-            "{name}"
-        );
-
-        if let Some(memcpy) = dec.stored_bytes() {
-            assert_eq!(memcpy, raw, "{name}");
-            assert_eq!(estimate, raw.len(), "{name}");
-            continue;
-        }
-        // Output + scratch actually allocated stays within the estimate.
-        let mut out = vec![0u8; dec.header().nbytes()];
-        let mut scratch = Scratch::new();
-        for j in 0..dec.nblocks() {
-            let range = dec.block_range(j).unwrap();
-            dec.decode_block_into(j, &mut out[range], &mut scratch)
-                .unwrap();
-        }
-        assert_eq!(out, raw, "{name}");
-        assert!(
-            scratch.block_scratch.capacity() <= dec.max_block_len(),
-            "{name}"
-        );
-        assert!(out.len() + scratch.allocated_bytes() <= estimate, "{name}");
-        assert_eq!(
-            decompress_with(
-                &encoded,
-                DecodeLimits::new(raw.len()).with_max_working_bytes(estimate)
-            )
-            .unwrap(),
-            raw,
-            "{name}"
-        );
+fn block_scratch_capacity_stays_bounded_by_max_block_len() {
+    let buf = zstd_chunk(&zstd_rle_64(7), 64, 4, BLOSC_DOSHUFFLE);
+    let dec = Chunk::open(&buf, DecodeLimits::new(64)).unwrap();
+    let mut out = vec![0u8; dec.header().nbytes()];
+    let mut scratch = Scratch::new();
+    for j in 0..dec.nblocks() {
+        let range = dec.block_range(j).unwrap();
+        dec.decode_block_into(j, &mut out[range], &mut scratch)
+            .unwrap();
     }
+    assert_eq!(out, [7u8; 64]);
+    assert!(scratch.block_scratch.capacity() <= dec.max_block_len());
 }
 
 #[cfg(feature = "zstd")]
@@ -1019,6 +922,22 @@ fn scratch_traits_and_reusable_entry_points() {
     assert_eq!(
         scratch.decompress_with(&stored, DecodeLimits::new(16)),
         Ok(b"abcdef".to_vec())
+    );
+    assert_eq!(
+        scratch.decompress_with(&stored, DecodeLimits::new(5)),
+        Err(Error::DecodedLimitExceeded {
+            declared: 6,
+            limit: 5,
+        })
+    );
+    // The shared fallible reservation path used by both stored and compressed outputs returns
+    // `DecodedLimitExceeded` instead of aborting when an allocation cannot be satisfied.
+    assert_eq!(
+        reserve_output(usize::MAX),
+        Err(Error::DecodedLimitExceeded {
+            declared: usize::MAX,
+            limit: isize::MAX as usize,
+        })
     );
 
     // `Scratch::decompress_into` derives decoded limit from `dst.len()`.

@@ -883,7 +883,9 @@ impl Scratch {
     pub fn decompress_with(&mut self, src: &[u8], limits: DecodeLimits) -> Result<Vec<u8>, Error> {
         let chunk = Chunk::open(src, limits)?;
         if let Some(stored) = chunk.stored_bytes() {
-            return Ok(stored.to_vec());
+            let mut out = reserve_output(stored.len())?;
+            out.extend_from_slice(stored);
+            return Ok(out);
         }
         let mut out = alloc_output(chunk.header.nbytes)?;
         chunk.decode_into(&mut out, self)?;
@@ -1706,10 +1708,10 @@ pub fn decompress_with(src: &[u8], limits: DecodeLimits) -> Result<Vec<u8>, Erro
     Scratch::new().decompress_with(src, limits)
 }
 
-/// Allocate a zeroed output buffer of `len` bytes, failing instead of panicking when `len`
-/// exceeds `Vec`'s capacity limit (`isize::MAX`, reachable on 32-bit targets) or the
-/// allocator refuses.
-fn alloc_output(len: usize) -> Result<Vec<u8>, Error> {
+/// Reserve an empty `Vec<u8>` with exact capacity `len`, failing instead of panicking when `len`
+/// exceeds `Vec`'s capacity limit (`isize::MAX`, reachable on 32-bit targets) or the allocator
+/// refuses.
+fn reserve_output(len: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     if out.try_reserve_exact(len).is_err() {
         return Err(Error::DecodedLimitExceeded {
@@ -1717,6 +1719,13 @@ fn alloc_output(len: usize) -> Result<Vec<u8>, Error> {
             limit: isize::MAX as usize,
         });
     }
+    Ok(out)
+}
+
+/// Allocate a zeroed output buffer of `len` bytes, failing instead of panicking on allocation
+/// failure.
+fn alloc_output(len: usize) -> Result<Vec<u8>, Error> {
+    let mut out = reserve_output(len)?;
     out.resize(len, 0);
     Ok(out)
 }

@@ -5,7 +5,7 @@
 
 #![cfg(all(feature = "zlib", feature = "zstd"))]
 
-use blosc_decode::{DecodeLimits, Header, Scratch, decompress_with};
+use blosc_decode::{Chunk, DecodeLimits, Header, Scratch, decompress_with};
 
 macro_rules! reference_cases {
     ($($name:ident),* $(,)?) => {
@@ -101,3 +101,58 @@ reference_cases!(
     legacy_split_128_elems,
     both_shuffle_flags_typesize_4,
 );
+
+fn reference_fixtures() -> Vec<(String, Vec<u8>, Vec<u8>)> {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blosc_reference");
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "blosc") {
+            let raw = std::fs::read(path.with_extension("raw")).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            out.push((name, std::fs::read(&path).unwrap(), raw));
+        }
+    }
+    assert!(out.len() > 40);
+    out
+}
+
+#[test]
+fn working_estimate_bounds_actual_allocations_and_legacy_limit_admits_fixtures() {
+    for (name, encoded, raw) in reference_fixtures() {
+        // The derived limit for an exact decoded size never rejects a valid frame.
+        let dec = Chunk::open(&encoded, DecodeLimits::new(raw.len()))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let estimate = dec.working_bytes_estimate();
+        assert!(
+            estimate <= DecodeLimits::new(raw.len()).max_working_bytes(),
+            "{name}"
+        );
+
+        if let Some(memcpy) = dec.stored_bytes() {
+            assert_eq!(memcpy, raw, "{name}");
+            assert_eq!(estimate, raw.len(), "{name}");
+            continue;
+        }
+        // Output + scratch actually allocated stays within the estimate.
+        let mut out = vec![0u8; dec.header().nbytes()];
+        let mut scratch = Scratch::new();
+        for j in 0..dec.nblocks() {
+            let range = dec.block_range(j).unwrap();
+            dec.decode_block_into(j, &mut out[range], &mut scratch)
+                .unwrap();
+        }
+        assert_eq!(out, raw, "{name}");
+        assert!(out.len() + scratch.allocated_bytes() <= estimate, "{name}");
+        assert_eq!(
+            decompress_with(
+                &encoded,
+                DecodeLimits::new(raw.len()).with_max_working_bytes(estimate)
+            )
+            .unwrap(),
+            raw,
+            "{name}"
+        );
+    }
+}

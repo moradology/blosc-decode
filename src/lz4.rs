@@ -717,16 +717,17 @@ fn copy_lz4_sequences(
     while !src.is_empty() {
         let sequence = parse_lz4_sequence(src)?;
         let written = out.len() - start;
-        if sequence.literals.len() > max_out - written {
+        if sequence.literals.len() > max_out.checked_sub(written)? {
             return None;
         }
         out.extend_from_slice(sequence.literals);
         if let Some((offset, match_len)) = sequence.back_reference {
             let written = out.len() - start;
+            let remaining = max_out.checked_sub(written)?;
             if offset == 0
                 || offset > written
-                || max_out < LASTLITERALS
-                || match_len > max_out - LASTLITERALS - written
+                || remaining < MFLIMIT
+                || match_len > remaining.saturating_sub(LASTLITERALS)
             {
                 return None;
             }
@@ -765,7 +766,10 @@ pub fn decompress_append(
         return Err(Error::Malformed);
     }
     let start = out.len();
-    if src.len() >= max_out.saturating_sub(max_out / 10) && is_literal_heavy_lz4_block(src) {
+    if max_out > 0
+        && src.len() >= max_out.saturating_sub(max_out / 10)
+        && is_literal_heavy_lz4_block(src)
+    {
         if let Some(written) = copy_lz4_sequences(src, out, max_out) {
             return Ok(written);
         }

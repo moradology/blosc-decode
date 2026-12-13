@@ -625,3 +625,81 @@ fn decompress_append_literal_heavy_and_match_blocks_match_decompress_into() {
     assert_eq!(decompress_append(&[], &mut out3, 64), Err(Error::Malformed));
     assert_eq!(out3, b"keep");
 }
+
+#[test]
+fn decompress_append_small_max_out_does_not_underflow_and_matches_decompress_into() {
+    // Regression for #35: previously `max_out - LASTLITERALS - written` underflowed when
+    // `max_out == 5` and `written == 1`.
+    let underflow_src = [0x13, b'A', 1, 0, 0x50, b'B', b'C', b'D', b'E', b'F'];
+    for max_out in 0..=20 {
+        let mut out = b"keep".to_vec();
+        let append_res = decompress_append(&underflow_src, &mut out, max_out);
+        let mut dst = vec![0u8; max_out];
+        let into_res = decompress_into(&underflow_src, &mut dst);
+        assert_eq!(
+            append_res, into_res,
+            "mismatch at max_out={max_out} for underflow_src"
+        );
+        match append_res {
+            Ok(n) => {
+                assert!(n <= max_out);
+                assert_eq!(&out[..4], b"keep");
+                assert_eq!(&out[4..], &dst[..n]);
+            }
+            Err(_) => assert_eq!(out, b"keep"),
+        }
+    }
+
+    // Regression for #37: last match starts 9 bytes before end (< MFLIMIT = 12).
+    // `decompress_append` must agree with `decompress_into` across capacities around MFLIMIT.
+    let short_tail_src = [0x10, b'A', 1, 0, 0x50, b'B', b'C', b'D', b'E', b'F'];
+    for max_out in [9, 10, 11, 12, 13, 14, 16] {
+        let mut out = b"hdr".to_vec();
+        let append_res = decompress_append(&short_tail_src, &mut out, max_out);
+        let mut dst = vec![0u8; max_out];
+        let into_res = decompress_into(&short_tail_src, &mut dst);
+        assert_eq!(
+            append_res, into_res,
+            "MFLIMIT mismatch at max_out={max_out}"
+        );
+        match append_res {
+            Ok(n) => assert_eq!(&out[3..], &dst[..n]),
+            Err(_) => assert_eq!(out, b"hdr"),
+        }
+    }
+
+    // Zero-capacity parity: malformed nonzero-match-len token at max_out == 0.
+    for token in 0x01u8..=0x0f {
+        let mut out = b"keep".to_vec();
+        let append_res = decompress_append(&[token], &mut out, 0);
+        let into_res = decompress_into(&[token], &mut []);
+        assert_eq!(
+            append_res, into_res,
+            "max_out=0 mismatch for token={token:#x}"
+        );
+        assert_eq!(out, b"keep");
+    }
+
+    // Exercise fast-path match decoding across the exact MFLIMIT boundary (38 B compressed,
+    // 39 B decoded, last match starts at offset 30 -> needs max_out >= 30 + 12 = 42).
+    let fast_match_src = encode_single_match_block(&[b'A'; 30], 1, 4, b"12345");
+    assert!(fast_match_src.len() >= 42 - 42 / 10);
+    for max_out in [39, 40, 41, 42] {
+        let mut out = b"pre:".to_vec();
+        let append_res = decompress_append(&fast_match_src, &mut out, max_out);
+        let mut dst = vec![0u8; max_out];
+        let into_res = decompress_into(&fast_match_src, &mut dst);
+        assert_eq!(
+            append_res, into_res,
+            "fast-path MFLIMIT mismatch at max_out={max_out}"
+        );
+        if max_out < 42 {
+            assert!(append_res.is_err());
+            assert_eq!(out, b"pre:");
+        } else {
+            assert_eq!(append_res, Ok(39));
+            assert_eq!(&out[..4], b"pre:");
+            assert_eq!(&out[4..], &dst[..39]);
+        }
+    }
+}

@@ -9,10 +9,9 @@ description = "Pure-Rust, safe Blosc 1.x decoder (blosclz, lz4, zlib, zstd) with
 readme = "README.md"
 keywords = ["blosc", "decompression", "zarr", "numcodecs", "wasm"]
 categories = ["compression", "encoding", "wasm", "no-std"]
-# Ship the library sources, the unit-test modules (`src/*/tests.rs`, declared with
-# `#[cfg(test)] mod tests;` in the library) and the fixtures they read, so `cargo test --lib`
-# passes on the unpacked crate. CI checks this. The integration tests and `fuzz/` stay in the
-# repository.
+# Ship the library sources and unit-test modules (`src/*/tests.rs`, declared with
+# `#[cfg(test)] mod tests;` in the library) so `cargo test --lib` passes on the unpacked crate.
+# CI checks this. The integration tests, binary test fixtures, and `fuzz/` stay in the repository.
 include = [
     "/Cargo.toml",
     "/LICENSE",
@@ -40,7 +39,6 @@ include = [
     "/src/zstd/tests.rs",
     "/src/kani_proofs.rs",
     "/src/simd_intrinsics.rs",
-    "/tests/fixtures/",
 ]
 
 [package.metadata.docs.rs]
