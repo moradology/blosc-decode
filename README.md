@@ -118,7 +118,7 @@ fn main() -> Result<(), zstd::Error> {
 
 ## Verification & trust boundaries
 
-By default (and with `--no-default-features`), the crate compiles with `#![forbid(unsafe_code)]`. All `unsafe` code lives behind `--features simd` on 64-bit `x86_64` (`src/shuffle/simd.rs`, `src/zlib/simd.rs`, `src/zstd/simd.rs`), 64-bit `aarch64` (`src/shuffle/simd_neon.rs`, `src/zlib/simd_neon.rs`, `src/zstd/simd_neon.rs`), and `wasm32` (`src/shuffle/simd_wasm128.rs`, `src/zlib/simd_wasm128.rs`, `src/zstd/simd_wasm128.rs`).
+By default (and with `--no-default-features`), the crate compiles with `#![forbid(unsafe_code)]`, so no `unsafe` is compiled. With `--features simd`, `unsafe` appears in two places: the SIMD kernels themselves, on 64-bit `x86_64` (`src/shuffle/simd.rs`, `src/zlib/simd.rs`, `src/zstd/simd.rs`), 64-bit `aarch64` (`src/shuffle/simd_neon.rs`, `src/zlib/simd_neon.rs`, `src/zstd/simd_neon.rs`), and `wasm32` (`src/shuffle/simd_wasm128.rs`, `src/zlib/simd_wasm128.rs`, `src/zstd/simd_wasm128.rs`); and the `unsafe { ... }` blocks that dispatch to them from the portable code in `src/shuffle.rs`, `src/zlib.rs`, and `src/zstd.rs`. Each dispatch site carries a `// SAFETY:` comment, and the preconditions the kernels rely on are checked with release-mode `assert!`s. Under `cfg(kani)` only, `src/kani_proofs.rs` (the proof harnesses) and the Kani intrinsic shims in `src/simd_intrinsics.rs` also contain `unsafe`; in normal `--features simd` builds `src/simd_intrinsics.rs` just re-exports `core::arch` and `src/kani_proofs.rs` is not compiled.
 
 The `simd` code is covered by three complementary checks, each with explicit limits:
 

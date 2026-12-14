@@ -2,11 +2,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{
-    Error, HUF_MAX_LOG, HUF_TABLE_SIZE, LL_BASELINE, LL_DEFAULT_DIST, LL_EXTRA_BITS, LL_MAX_LOG,
-    ML_BASELINE, ML_DEFAULT_DIST, ML_EXTRA_BITS, OF_DEFAULT_DIST, PREDEFINED_LL_TABLE,
-    PREDEFINED_ML_TABLE, PREDEFINED_OF_TABLE, SeqFseEntry, SeqKind, ZstdScratch,
-    build_const_seq_fse, build_fse_table, copy_match_short_offset, decode_huffman_tree,
-    decompress_frames_into, decompress_into, huf_decode_1stream, validate_frame_header, xxh64,
+    Error, HUF_MAX_LOG, HUF_TABLE_SIZE, LITERALS_SLACK, LL_BASELINE, LL_DEFAULT_DIST,
+    LL_EXTRA_BITS, LL_MAX_LOG, ML_BASELINE, ML_DEFAULT_DIST, ML_EXTRA_BITS, OF_DEFAULT_DIST,
+    PREDEFINED_LL_TABLE, PREDEFINED_ML_TABLE, PREDEFINED_OF_TABLE, SeqFseEntry, SeqKind, SeqLimits,
+    ZstdScratch, build_const_seq_fse, build_fse_table, copy_match_short_offset,
+    decode_huffman_tree, decompress_frames_into, decompress_into, execute_sequences,
+    huf_decode_1stream, validate_frame_header, xxh64,
 };
 
 /// Helper: build a single-segment Zstd frame with optional checksum from raw block bytes.
@@ -1566,4 +1567,55 @@ fn literal_overrun_beyond_output_end_is_malformed() {
         let result = decompress_into(&frame, &mut out, usize::MAX, &mut ZstdScratch::new());
         assert_eq!(result, Err(Error::Malformed), "{num_seqs} sequences");
     }
+}
+
+/// Calls `execute_sequences` with a 1-sequence bitstream so only the entry preconditions matter.
+fn run_execute_sequences<const HAS_LIT_SLACK: bool>(
+    lits: &[u8],
+    lits_len: usize,
+) -> Result<usize, Error> {
+    let scratch = ZstdScratch::new();
+    let mut dst = vec![0u8; 256];
+    let limits = SeqLimits {
+        lits_len,
+        block_limit: dst.len(),
+        max_offset: dst.len(),
+    };
+    let mut rep = [1usize, 4, 8];
+    // Bitstream content is irrelevant: preconditions are asserted before it is parsed.
+    execute_sequences::<HAS_LIT_SLACK, false>(
+        &[0x80],
+        1,
+        lits,
+        &mut dst,
+        0,
+        limits,
+        &mut rep,
+        &scratch.seq,
+    )
+}
+
+// The SIMD sequence kernels rely on these preconditions for unchecked literal reads, so they
+// are `assert!` (not `debug_assert!`) and must fire in release builds too.
+#[test]
+#[should_panic(expected = "assertion failed")]
+fn execute_sequences_rejects_lits_len_past_slice() {
+    let lits = [0u8; 8];
+    let _ = run_execute_sequences::<false>(&lits, lits.len() + 1);
+}
+
+#[test]
+#[should_panic(expected = "assertion failed")]
+fn execute_sequences_rejects_missing_literal_slack() {
+    let lits = [0u8; 8 + LITERALS_SLACK - 1];
+    let _ = run_execute_sequences::<true>(&lits, 8);
+}
+
+#[test]
+fn execute_sequences_accepts_exact_preconditions() {
+    // Boundary cases: `lits_len == lits.len()` without slack, exactly `LITERALS_SLACK` with slack.
+    let lits = [0u8; 8];
+    let _ = run_execute_sequences::<false>(&lits, lits.len());
+    let lits = [0u8; 8 + LITERALS_SLACK];
+    let _ = run_execute_sequences::<true>(&lits, 8);
 }

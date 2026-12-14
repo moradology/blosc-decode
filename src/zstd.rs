@@ -2621,8 +2621,8 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
     rep: &mut [usize; 3],
     t: &SeqTables,
 ) -> Result<usize, Error> {
-    debug_assert!(limits.lits_len <= lits.len());
-    debug_assert!(!HAS_LIT_SLACK || lits.len() >= limits.lits_len + LITERALS_SLACK);
+    assert!(limits.lits_len <= lits.len());
+    assert!(!HAS_LIT_SLACK || lits.len() >= limits.lits_len + LITERALS_SLACK);
     let mut br = BackBitReader::new(bitstream)?;
     if br.bits_remaining() < isize::from(t.ll.log) + isize::from(t.of.log) + isize::from(t.ml.log) {
         return Err(Error::Malformed);
