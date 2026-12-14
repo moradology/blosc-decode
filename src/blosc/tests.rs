@@ -234,15 +234,45 @@ fn working_limit_is_enforced_before_allocation() {
     let shuffled = zstd_chunk(&zstd_rle_64(7), 64, 4, BLOSC_DOSHUFFLE);
     let dec = Chunk::open(&shuffled, DecodeLimits::new(64)).unwrap();
     assert_eq!(dec.working_bytes_estimate(), required + 64);
+}
 
-    // The default working cap is tighter than the derived one.
+/// Regression for #59: `default()` agrees with `new(DEFAULT_MAX_DECODED_BYTES)` and admits a
+/// single-block 128 MiB shuffled zstd chunk.
+#[cfg(feature = "zstd")]
+#[test]
+fn default_limits_match_new_and_admit_128_mib_shuffled_zstd() {
+    let default = DecodeLimits::default();
     assert_eq!(
-        DecodeLimits::default().max_working_bytes(),
-        DecodeLimits::DEFAULT_MAX_WORKING_BYTES
+        default,
+        DecodeLimits::new(DecodeLimits::DEFAULT_MAX_DECODED_BYTES)
     );
-    assert!(
-        DecodeLimits::new(DecodeLimits::DEFAULT_MAX_DECODED_BYTES).max_working_bytes()
-            > DecodeLimits::DEFAULT_MAX_WORKING_BYTES
+    let n = DecodeLimits::DEFAULT_MAX_DECODED_BYTES;
+    let header = Header {
+        nbytes: n,
+        blocksize: n,
+        ..Header::parse(&zstd_chunk(&zstd_rle_64(7), 64, 4, BLOSC_DOSHUFFLE)).unwrap()
+    };
+    let required = working_bytes_estimate(&header);
+    assert!(required > n * 2);
+    assert!(required <= default.max_working_bytes());
+    assert!(Chunk::check_limits(&header, default).is_ok());
+}
+
+/// Regression for #59: a too-small `dst` is `OutputTooSmall` for the plain and `_with` forms.
+#[test]
+fn decompress_into_short_dst_is_output_too_small() {
+    let mut buf = vec![2u8, 1, BLOSC_MEMCPYED, 1];
+    for v in [6u32, 6, 22] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf.extend_from_slice(b"abcdef");
+    let want = Err(Error::OutputTooSmall { needed: 6, got: 5 });
+    let mut out = [0u8; 5];
+    assert_eq!(decompress_into(&buf, &mut out), want);
+    assert_eq!(Scratch::new().decompress_into(&buf, &mut out), want);
+    assert_eq!(
+        Scratch::new().decompress_into_with(&buf, &mut out, DecodeLimits::default()),
+        want
     );
 }
 
@@ -589,10 +619,7 @@ fn stored_chunks_decode_block_by_block() {
     assert_eq!(&all, b"0123456789");
     assert_eq!(
         decompress_into(&buf, &mut all[..9]),
-        Err(Error::DecodedLimitExceeded {
-            declared: 10,
-            limit: 9
-        })
+        Err(Error::OutputTooSmall { needed: 10, got: 9 })
     );
 }
 
@@ -943,10 +970,7 @@ fn scratch_traits_and_reusable_entry_points() {
     // `Scratch::decompress_into` derives decoded limit from `dst.len()`.
     assert_eq!(
         scratch.decompress_into(&stored, &mut out[..5]),
-        Err(Error::DecodedLimitExceeded {
-            declared: 6,
-            limit: 5,
-        })
+        Err(Error::OutputTooSmall { needed: 6, got: 5 })
     );
 
     // `Scratch::decompress_into_with` enforces explicit limits before `dst.len()`.

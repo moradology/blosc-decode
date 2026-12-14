@@ -78,9 +78,11 @@ impl DecodeLimits {
     /// Header-declared sizes above the limit are rejected *before* any allocation happens.
     pub const DEFAULT_MAX_DECODED_BYTES: usize = 128 * 1024 * 1024;
 
-    /// Default cap on the total working memory of a decode: 256 MiB.
+    /// Historical cap on the total working memory of a decode: 256 MiB.
     ///
-    /// Working memory is the decoded output plus filter scratch plus sub-codec workspace.
+    /// No longer used by [`DecodeLimits::default`], which derives its working cap from
+    /// [`Self::DEFAULT_MAX_DECODED_BYTES`] via [`Self::new`] (256 MiB rejected valid 128 MiB
+    /// shuffled zstd chunks). Kept for source compatibility.
     pub const DEFAULT_MAX_WORKING_BYTES: usize = 256 * 1024 * 1024;
 
     /// Limits with the given decoded-size cap and a working-memory cap derived from it.
@@ -125,12 +127,9 @@ impl DecodeLimits {
 }
 
 impl Default for DecodeLimits {
-    /// [`Self::DEFAULT_MAX_DECODED_BYTES`] decoded, [`Self::DEFAULT_MAX_WORKING_BYTES`] working.
+    /// Equivalent to [`DecodeLimits::new`]`(`[`Self::DEFAULT_MAX_DECODED_BYTES`]`)`.
     fn default() -> Self {
-        Self {
-            max_decoded_bytes: Self::DEFAULT_MAX_DECODED_BYTES,
-            max_working_bytes: Self::DEFAULT_MAX_WORKING_BYTES,
-        }
+        Self::new(Self::DEFAULT_MAX_DECODED_BYTES)
     }
 }
 
@@ -906,7 +905,16 @@ impl Scratch {
     ///
     /// As for [`decompress_with`].
     pub fn decompress_into(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-        Chunk::open(src, DecodeLimits::new(dst.len()))?.decode_into(dst, self)
+        let got = dst.len();
+        match Chunk::open(src, DecodeLimits::new(got)) {
+            // `dst.len()` is the decoded limit, so a declared size above it just means `dst`
+            // is too small, matching `decompress_into_with`.
+            Err(Error::DecodedLimitExceeded { declared, .. }) => Err(Error::OutputTooSmall {
+                needed: declared,
+                got,
+            }),
+            opened => opened?.decode_into(dst, self),
+        }
     }
 
     /// Decompress a Blosc 1.x buffer into `dst` under explicit [`DecodeLimits`], reusing this
@@ -1734,7 +1742,7 @@ fn alloc_output(len: usize) -> Result<Vec<u8>, Error> {
 ///
 /// `dst.len()` is the decoded-size limit (the working-memory limit is derived from it as by
 /// [`DecodeLimits::new`]), so a buffer that does not fit fails with
-/// [`Error::DecodedLimitExceeded`] before anything is decoded. To reuse scratch buffers and
+/// [`Error::OutputTooSmall`] before anything is decoded. To reuse scratch buffers and
 /// sub-codec state across calls, use [`Scratch::decompress_into`] (or
 /// [`Scratch::decompress_into_with`] for explicit [`DecodeLimits`]).
 ///
