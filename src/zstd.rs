@@ -133,8 +133,6 @@ pub enum Error {
     /// The destination buffer is too small for the decoded payload (or for the
     /// `Frame_Content_Size` the header declares).
     OutputTooSmall,
-    /// The literals workspace could not be allocated.
-    AllocationFailed,
     /// The input is truncated or contains a malformed frame header, block header, Huffman
     /// tree, FSE table, sequence or bitstream.
     Malformed,
@@ -154,12 +152,13 @@ pub enum Error {
     /// Bytes follow the end of the frame (use [`decompress_frames_into`] for concatenated
     /// frames).
     TrailingData,
+    /// The literals workspace could not be allocated.
+    AllocationFailed,
 }
 
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            Self::AllocationFailed => "zstd literals allocation failed",
             Self::OutputTooSmall => "zstd output buffer too small",
             Self::Malformed => "malformed or truncated zstd frame",
             Self::BadMagic => "not a zstd frame (bad magic number)",
@@ -169,6 +168,7 @@ impl core::fmt::Display for Error {
             Self::WindowTooLarge => "zstd frame window exceeds the configured cap",
             Self::ContentSizeMismatch => "zstd decoded size differs from Frame_Content_Size",
             Self::TrailingData => "trailing bytes after zstd frame",
+            Self::AllocationFailed => "zstd literals allocation failed",
         })
     }
 }
