@@ -100,10 +100,20 @@ fuzz_target!(|data: &[u8]| {
                 // Intentional: blosc-decode::zlib rejects trailing bytes after the zlib trailer.
             }
             (Ok(n), None) => {
-                panic!(
-                    "cap={cap}: blosc-decode::zlib ACCEPTED ({n} B) input that zlib-rs REJECTS! src_len={}",
-                    src.len()
-                );
+                // Intentional RFC 1951 divergence (PR #50): blosc-decode accepts valid dynamic
+                // DEFLATE blocks with HDIST 31 or 32 (`hdist_code >= 30`), which zlib-rs rejects.
+                let is_hdist_31_32 = src.len() >= 4 && {
+                    let bits = u16::from_le_bytes([src[2], src[3]]);
+                    let btype = (bits >> 1) & 0b11;
+                    let hdist_code = (bits >> 8) & 0x1f;
+                    btype == 2 && hdist_code >= 30
+                };
+                if !is_hdist_31_32 {
+                    panic!(
+                        "cap={cap}: blosc-decode::zlib ACCEPTED ({n} B) input that zlib-rs REJECTS! src_len={}",
+                        src.len()
+                    );
+                }
             }
             (Err(e), Some((ref_bytes, consumed))) => {
                 panic!(
