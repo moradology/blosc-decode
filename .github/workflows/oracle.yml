@@ -13,6 +13,9 @@ env:
   CARGO_TERM_COLOR: always
   RUST_MIN_STACK: 8388608
 
+permissions:
+  contents: read
+
 jobs:
   c-blosc:
     # Fresh frames from pinned c-blosc 1.21.7 (python-blosc 1.11.3) and liblz4 (lz4 4.4.4),
@@ -20,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5

@@ -15,6 +15,7 @@ categories = ["compression", "encoding", "wasm", "no-std"]
 include = [
     "/Cargo.toml",
     "/LICENSE",
+    "/NOTICE",
     "/README.md",
     "/src/lib.rs",
     "/src/blosc.rs",

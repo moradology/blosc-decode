@@ -1,0 +1,15 @@
+blosc-decode
+Copyright (c) 2026 Nathan Zimmerman
+Licensed under the MIT License (see LICENSE).
+
+blosc-decode is a Rust decoder for the Blosc 1.x container format. Its format
+handling follows the format specification and reference behavior of c-blosc,
+which is used as a differential-testing oracle and is not a dependency.
+
+c-blosc: https://github.com/Blosc/c-blosc
+Copyright (c) 2009-2018 Francesc Alted
+Copyright (c) 2019- The Blosc Development Team
+Licensed under the BSD 3-Clause License.
+
+"Blosc" is used here only to identify the format this crate decodes. This
+project is not affiliated with or endorsed by the Blosc Development Team.
