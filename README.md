@@ -4,9 +4,18 @@
 [![Lean 4](https://img.shields.io/badge/Lean%204-108%20theorems%20(0%20sorry)-blueviolet)](proofs/lean/)
 [![Kani](https://img.shields.io/badge/Kani-53%20harnesses-brightgreen)](src/kani_proofs.rs)
 
-Pure-Rust decoder for Blosc 1.x containers — the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs. Zero runtime dependencies, `#![forbid(unsafe_code)]` by default, `no_std + alloc` compatible, and builds for `wasm32-unknown-unknown`. An opt-in `simd` feature adds `x86_64` AVX2/BMI1/BMI2, `aarch64` NEON, and `wasm32` `simd128` kernels. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+Pure-Rust decoder for Blosc 1.x containers — the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs. Zero runtime dependencies, `#![forbid(unsafe_code)]` by default, `no_std + alloc` compatible, and builds for `wasm32-unknown-unknown`. An opt-in `simd` feature adds `x86_64` AVX2/BMI1/BMI2, `aarch64` NEON, and `wasm32` `simd128` kernels.
 
-Not yet published to crates.io.
+Useful wherever Blosc-compressed chunks need to be read without a C toolchain: Zarr readers, browser/WASM viewers for gridded geospatial and scientific data, and embedded or `no_std` targets.
+
+Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+
+Not yet published to crates.io. Until then, depend on the Git repository:
+
+```toml
+[dependencies]
+blosc-decode = { git = "https://github.com/moradology/blosc-decode" }
+```
 
 ## What it does
 
@@ -105,7 +114,7 @@ fn main() -> Result<(), zstd::Error> {
 
 By default (and with `--no-default-features`), the crate compiles with `#![forbid(unsafe_code)]`. All `unsafe` code lives behind `--features simd` on 64-bit `x86_64` (`src/shuffle/simd.rs`, `src/zlib/simd.rs`, `src/zstd/simd.rs`), 64-bit `aarch64` (`src/shuffle/simd_neon.rs`, `src/zlib/simd_neon.rs`, `src/zstd/simd_neon.rs`), and `wasm32` (`src/shuffle/simd_wasm128.rs`, `src/zlib/simd_wasm128.rs`, `src/zstd/simd_wasm128.rs`).
 
-We use three complementary checks for the `simd` code, each with explicit limits:
+The `simd` code is covered by three complementary checks, each with explicit limits:
 
 ### Kani ([`src/kani_proofs.rs`](src/kani_proofs.rs))
 - **How it runs:** 53 harnesses run in CI via `cargo kani --all-features` (5 table/packing helpers + 16 `x86_64` AVX2/BMI2 harnesses + 16 `aarch64` NEON harnesses + 16 `wasm32` `simd128` harnesses). Under `#[cfg(kani)]`, [`src/simd_intrinsics.rs`](src/simd_intrinsics.rs) replaces `core::arch::x86_64`, `core::arch::aarch64`, and `core::arch::wasm32` intrinsics with exact-width memory and alignment shims (`read_unaligned`/`write_unaligned` on `[u8; 8]`, `[u8; 16]`, and `[u8; 32]`, 16-byte-aligned `read::<__m128i>` for `_mm_load_si128`, and exact `_bzhi_u64` / `_mm_shuffle_epi8` / `vqtbl1q_u8` / `u8x16_swizzle` / `u8x16_shuffle` / broadcast semantics). Non-Kani builds re-export `core::arch::x86_64::*`, `core::arch::aarch64::*`, and `core::arch::wasm32::*` directly with no wrapper.
@@ -135,7 +144,7 @@ Every intentional disagreement between `blosc-decode` and a C reference oracle i
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). See [NOTICE](NOTICE) for attribution of the Blosc format (c-blosc, BSD-3-Clause).
 
 ## Release verification
 
