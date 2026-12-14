@@ -133,6 +133,8 @@ pub enum Error {
     /// The destination buffer is too small for the decoded payload (or for the
     /// `Frame_Content_Size` the header declares).
     OutputTooSmall,
+    /// The literals workspace could not be allocated.
+    AllocationFailed,
     /// The input is truncated or contains a malformed frame header, block header, Huffman
     /// tree, FSE table, sequence or bitstream.
     Malformed,
@@ -157,6 +159,7 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
+            Self::AllocationFailed => "zstd literals allocation failed",
             Self::OutputTooSmall => "zstd output buffer too small",
             Self::Malformed => "malformed or truncated zstd frame",
             Self::BadMagic => "not a zstd frame (bad magic number)",
@@ -428,13 +431,17 @@ impl ZstdScratch {
     /// grows (exactly, to the largest literals section seen), so a warm scratch never
     /// reallocates.
     #[inline]
-    fn prepare_literals_buf(&mut self, len: usize) {
-        let needed = len + LITERALS_SLACK;
+    fn prepare_literals_buf(&mut self, len: usize) -> Result<(), Error> {
+        let needed = len
+            .checked_add(LITERALS_SLACK)
+            .ok_or(Error::AllocationFailed)?;
         if self.literals_buf.len() < needed {
             self.literals_buf
-                .reserve_exact(needed - self.literals_buf.len());
+                .try_reserve_exact(needed - self.literals_buf.len())
+                .map_err(|_| Error::AllocationFailed)?;
             self.literals_buf.resize(needed, 0);
         }
+        Ok(())
     }
 }
 
@@ -1134,7 +1141,7 @@ fn decode_literals<'a>(
                 let Some(&byte) = src.get(hdr_len) else {
                     return Err(Error::Malformed);
                 };
-                scratch.prepare_literals_buf(regen_size);
+                scratch.prepare_literals_buf(regen_size)?;
                 scratch.literals_buf[..regen_size].fill(byte);
                 Ok((LiteralsSource::Scratch(regen_size), hdr_len + 1))
             }
@@ -1216,7 +1223,7 @@ fn decode_literals<'a>(
                 };
                 out_slice
             } else {
-                scratch.prepare_literals_buf(regen_size);
+                scratch.prepare_literals_buf(regen_size)?;
                 &mut scratch.literals_buf[..regen_size]
             };
 
