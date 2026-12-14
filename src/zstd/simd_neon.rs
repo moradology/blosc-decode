@@ -559,9 +559,9 @@ pub(crate) unsafe fn execute_sequences_neon<const HAS_LIT_SLACK: bool, const CHE
     if out_pos > dst_fast_limit {
         return Ok(());
     }
-    debug_assert!(ll_state < (1 << LL_MAX_LOG));
-    debug_assert!(of_state < (1 << OF_MAX_LOG));
-    debug_assert!(ml_state < (1 << ML_MAX_LOG));
+    assert!(ll_state < (1 << LL_MAX_LOG));
+    assert!(of_state < (1 << OF_MAX_LOG));
+    assert!(ml_state < (1 << ML_MAX_LOG));
 
     while seq_idx < last_seq && br_ptr >= 8 {
         // SAFETY: Validated FSE tables keep `ll_state < 512`, `of_state < 256`, `ml_state < 512`.
