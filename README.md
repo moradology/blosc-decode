@@ -6,15 +6,62 @@
 
 Pure-Rust decoder for Blosc 1.x containers — the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs. Zero runtime dependencies, `#![forbid(unsafe_code)]` by default, `no_std + alloc` compatible, and builds for `wasm32-unknown-unknown`. An opt-in `simd` feature adds `x86_64` AVX2/BMI1/BMI2, `aarch64` NEON, and `wasm32` `simd128` kernels.
 
+**Built for untrusted, remote data:** `Chunk::open_prefix` returns `PrefixOpen::NeedMore { min_len }` so you can open a chunk from ranged object-storage reads (S3/GCS/HTTP) fetching exactly the bytes needed; `DecodeLimits` caps output *and* estimated working memory before anything is allocated; and short or undersized buffers produce errors, never panics or out-of-bounds access.
+
 Useful wherever Blosc-compressed chunks need to be read without a C toolchain: Zarr readers, browser/WASM viewers for gridded geospatial and scientific data, and embedded or `no_std` targets.
 
 Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-Not yet published to crates.io. Until then, depend on the Git repository:
+## Example
 
 ```toml
 [dependencies]
-blosc-decode = { git = "https://github.com/moradology/blosc-decode" }
+blosc-decode = "0.1"
+```
+
+```rust
+use blosc_decode::{Chunk, DecodeLimits, Error, PrefixOpen, Scratch, decompress};
+
+// A 24-byte Blosc 1.x chunk: 16-byte header + 8 stored (MEMCPYED) bytes.
+// Real chunks from c-blosc / numcodecs / Zarr work the same way.
+const CHUNK: [u8; 24] = [
+    2, 1, 0x02, 1,         // version, versionlz, flags (MEMCPYED), typesize
+    8, 0, 0, 0,            // nbytes
+    8, 0, 0, 0,            // blocksize
+    24, 0, 0, 0,           // cbytes
+    b'b', b'l', b'o', b's', b'c', b'-', b'r', b's',
+];
+
+fn main() -> Result<(), Error> {
+    // 1. One-shot: allocates and returns the decoded bytes (default limits).
+    assert_eq!(decompress(&CHUNK)?, b"blosc-rs");
+
+    // 2. Reusable scratch + caller-owned output: no steady-state allocation.
+    let mut scratch = Scratch::new();
+    let mut out = [0u8; 8];
+    let n = scratch.decompress_into(&CHUNK, &mut out)?;
+    assert_eq!(&out[..n], b"blosc-rs");
+
+    // 3. Block-level access to a chunk.
+    let chunk = Chunk::open(&CHUNK, DecodeLimits::default())?;
+    chunk.decode_block_into(0, &mut out, &mut scratch)?;
+    assert_eq!(&out, b"blosc-rs");
+
+    // 4. Ranged reads: open from only the bytes fetched so far. `NeedMore`
+    //    reports the exact byte count to fetch next; no over-reading.
+    let mut have = 4;
+    loop {
+        match Chunk::open_prefix(&CHUNK[..have], CHUNK.len(), DecodeLimits::default())? {
+            PrefixOpen::NeedMore { min_len } => have = min_len, // ranged GET for `min_len` bytes
+            PrefixOpen::Ready(_) => break, // header + block-offset table validated against limits
+        }
+    }
+    // Fetch the blocks you need (here: the whole chunk), then decode them.
+    let chunk = Chunk::open(&CHUNK, DecodeLimits::default())?;
+    chunk.decode_block_into(0, &mut out, &mut scratch)?;
+    assert_eq!(&out, b"blosc-rs");
+    Ok(())
+}
 ```
 
 ## What it does
@@ -39,47 +86,6 @@ blosc-decode = { git = "https://github.com/moradology/blosc-decode" }
 `blosclz`, `lz4`/`lz4hc`, and both shuffle filters are always built. A WASM build that only needs `lz4`/`blosclz` can use `default-features = false`. Buffers requiring a disabled sub-codec fail with `Error::Unsupported(Unsupported::CodecDisabled(_))`.
 
 MSRV: Rust 1.88. CI covers stable, 1.88, `ubuntu-24.04-arm`, `wasm32-unknown-unknown`, and `thumbv7em-none-eabihf` (`no_std + alloc`).
-
-## Example
-
-```rust
-use blosc_decode::{Chunk, DecodeLimits, Error, Header, PrefixOpen, Scratch, decompress, decompress_with};
-
-fn main() -> Result<(), Error> {
-    let mut buf = vec![2u8, 1, 0x02, 1]; // version, versionlz, MEMCPYED, typesize
-    buf.extend_from_slice(&3u32.to_le_bytes()); // nbytes
-    buf.extend_from_slice(&3u32.to_le_bytes()); // blocksize
-    buf.extend_from_slice(&19u32.to_le_bytes()); // cbytes
-    buf.extend_from_slice(b"abc");
-
-    // Whole-buffer decoding, with default or explicit limits.
-    assert_eq!(decompress(&buf)?, b"abc");
-    assert_eq!(decompress_with(&buf, DecodeLimits::new(1 << 20))?, b"abc");
-
-    // Reuse a `Scratch` across chunks for zero steady-state allocations.
-    let mut scratch = Scratch::new();
-    let mut out = [0u8; 3];
-    for chunk_bytes in [&buf, &buf] {
-        let n = scratch.decompress_into(chunk_bytes, &mut out)?;
-        assert_eq!(&out[..n], b"abc");
-    }
-    scratch.shrink_to(1 << 20); // cap retained block staging memory while keeping codec tables
-
-    // Inspect the header without decoding.
-    let header = Header::parse(&buf[..Header::LEN])?;
-    assert_eq!((header.nbytes(), header.nblocks()), (3, 1));
-
-    // Block-by-block decoding from a prefix of a chunk.
-    match Chunk::open_prefix(&buf[..8], buf.len(), DecodeLimits::default())? {
-        PrefixOpen::NeedMore { min_len } => assert_eq!(min_len, Header::LEN),
-        PrefixOpen::Ready(_) => unreachable!(),
-    }
-    let chunk = Chunk::open(&buf, DecodeLimits::default())?;
-    chunk.decode_block_into(0, &mut out, &mut scratch)?;
-    assert_eq!(&out, b"abc");
-    Ok(())
-}
-```
 
 ## Standalone `zstd` and `zlib`
 
@@ -146,14 +152,4 @@ Every intentional disagreement between `blosc-decode` and a C reference oracle i
 
 [MIT](LICENSE). See [NOTICE](NOTICE) for attribution of the Blosc format (c-blosc, BSD-3-Clause).
 
-## Release verification
-
-Run the [oracle workflow](https://github.com/moradology/blosc-decode/actions/workflows/oracle.yml)
-manually on the candidate revision before tagging. Require a successful
-**Verify release candidate** job on that same commit and its `v*` tag before
-publishing. The job requires the independent comparison to pass and runs
-`cargo publish --dry-run`. It does not publish.
-
-Keep reference versions pinned and inputs reproducible. When updating a
-reference, review fixture differences and document any tolerance or intentional
-deviation alongside the comparison.
+Maintainers: see [RELEASING.md](RELEASING.md) for release verification.
