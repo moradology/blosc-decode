@@ -78,18 +78,6 @@ pub(crate) fn unshuffle_planes_2(p0: &[u8], p1: &[u8], dst: &mut [u8]) {
 }
 
 /// Interleave two fixed-size byte tiles into a `u16` tile (LE byte order).
-#[cfg(not(all(
-    not(kani),
-    feature = "simd",
-    any(
-        all(
-            target_arch = "aarch64",
-            target_pointer_width = "64",
-            target_feature = "neon"
-        ),
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )
-)))]
 #[inline(always)]
 fn pair_u8_to_u16<const T: usize>(p0: &[u8; T], p1: &[u8; T], out: &mut [u16; T]) {
     for i in 0..T {
@@ -98,18 +86,6 @@ fn pair_u8_to_u16<const T: usize>(p0: &[u8; T], p1: &[u8; T], out: &mut [u16; T]
 }
 
 /// Interleave two fixed-size `u16` tiles into a `u32` tile (LE byte order).
-#[cfg(not(all(
-    not(kani),
-    feature = "simd",
-    any(
-        all(
-            target_arch = "aarch64",
-            target_pointer_width = "64",
-            target_feature = "neon"
-        ),
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )
-)))]
 #[inline(always)]
 fn pair_u16_to_u32<const T: usize>(lo: &[u16; T], hi: &[u16; T], out: &mut [u32; T]) {
     for i in 0..T {
@@ -138,18 +114,6 @@ fn pair_u32_to_u64<const T: usize>(lo: &[u32; T], hi: &[u32; T], out: &mut [u64;
 }
 
 /// Interleave four fixed-size byte tiles into a `u32` tile.
-#[cfg(not(all(
-    not(kani),
-    feature = "simd",
-    any(
-        all(
-            target_arch = "aarch64",
-            target_pointer_width = "64",
-            target_feature = "neon"
-        ),
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )
-)))]
 #[inline(always)]
 fn pack_4_tile<const T: usize>(
     p0: &[u8; T],
@@ -493,6 +457,40 @@ pub fn unshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// Unshuffle element sizes that are multiples of 4 by interleaving four byte planes at a time
+/// through [`pack_4_tile`], writing each packed `u32` into its 4-byte lane of every element.
+fn unshuffle_planes_multiple_of_4(src: &[u8], dst: &mut [u8], count: usize, elem_size: usize) {
+    const T: usize = 64;
+    let full = count / T * T;
+    let mut words = [0u32; T];
+
+    for g in 0..elem_size / 4 {
+        let plane = |b: usize| &src[(4 * g + b) * count..(4 * g + b + 1) * count];
+        let (p0, p1, p2, p3) = (plane(0), plane(1), plane(2), plane(3));
+        let (c0, c1, c2, c3) = (
+            p0.as_chunks::<T>().0,
+            p1.as_chunks::<T>().0,
+            p2.as_chunks::<T>().0,
+            p3.as_chunks::<T>().0,
+        );
+        for (t, (((a, b), c), d)) in c0.iter().zip(c1).zip(c2).zip(c3).enumerate() {
+            pack_4_tile(a, b, c, d, &mut words);
+            let base = t * T;
+            for (j, &w) in words.iter().enumerate() {
+                let o = (base + j) * elem_size + 4 * g;
+                dst[o..o + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        for i in full..count {
+            let o = i * elem_size + 4 * g;
+            dst[o] = p0[i];
+            dst[o + 1] = p1[i];
+            dst[o + 2] = p2[i];
+            dst[o + 3] = p3[i];
+        }
+    }
+}
+
 pub(crate) fn unshuffle_slice(src: &[u8], dst: &mut [u8], elem_size: usize) {
     debug_assert_eq!(src.len(), dst.len());
     debug_assert!(elem_size >= 1);
@@ -515,6 +513,9 @@ pub(crate) fn unshuffle_slice(src: &[u8], dst: &mut [u8], elem_size: usize) {
             core::array::from_fn(|b| &src[b * count..(b + 1) * count]),
             dst,
         ),
+        _ if elem_size.is_multiple_of(4) => {
+            unshuffle_planes_multiple_of_4(src, dst, count, elem_size)
+        }
         _ => {
             for i in 0..count {
                 for b in 0..elem_size {
