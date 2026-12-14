@@ -84,8 +84,8 @@ pub mod zlib;
 pub mod zstd;
 
 pub use blosc::{
-    Chunk, Compressor, DecodeLimits, Encoding, Filter, Header, PrefixOpen, Scratch, decompress,
-    decompress_into, decompress_with,
+    Block, Chunk, Compressor, DecodeLimits, Encoding, Filter, Header, PrefixOpen, Scratch,
+    decompress, decompress_into, decompress_with,
 };
 pub use error::{Error, HeaderError, Unsupported};
 

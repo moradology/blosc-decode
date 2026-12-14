@@ -528,6 +528,12 @@ impl Header {
     /// offset strictly greater than block `j`'s offset, or [`Self::cbytes`] if block `j` is the
     /// last block in the payload. For [`Encoding::Stored`] chunks, `table` is ignored.
     ///
+    /// # Performance
+    ///
+    /// Each call scans the whole offset table (O(`nblocks`)), so calling it for every block
+    /// of a chunk is O(`nblocks`²). To get the ranges of many or all blocks, use
+    /// [`Self::block_compressed_ranges_into`], which does one pass.
+    ///
     /// # Errors
     ///
     /// [`Error::BlockOutOfRange`] if `j >= nblocks()`, [`Error::OutOfPrefix`] if `table` is
@@ -955,6 +961,37 @@ impl Scratch {
     }
 }
 
+/// A `Copy` handle to one block of a [`Chunk`], from [`Chunk::blocks`].
+#[derive(Debug, Clone, Copy)]
+pub struct Block<'a> {
+    chunk: Chunk<'a>,
+    index: usize,
+}
+
+impl Block<'_> {
+    /// The block's index within the chunk.
+    #[inline]
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Byte range of the decoded chunk output that this block produces.
+    #[inline]
+    pub fn range(&self) -> Range<usize> {
+        self.chunk.block_range(self.index).unwrap_or(0..0)
+    }
+
+    /// Decode this block into `dst[..len]` and return `len = self.range().len()`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Chunk::decode_block_into`].
+    #[inline]
+    pub fn decode_into(&self, dst: &mut [u8], scratch: &mut Scratch) -> Result<usize, Error> {
+        self.chunk.decode_block_into(self.index, dst, scratch)
+    }
+}
+
 /// Result of [`Chunk::open_prefix`].
 #[derive(Debug, Clone, Copy)]
 pub enum PrefixOpen<'a> {
@@ -1227,6 +1264,104 @@ impl<'a> Chunk<'a> {
                 Ok(bsize)
             }
         }
+    }
+
+    /// Iterate over [`Block`] handles, one per block in index order.
+    ///
+    /// Each [`Block`] is `Copy` and knows its index and decoded byte range, so it can be sent
+    /// to a worker and decoded there independently.
+    ///
+    /// ```
+    /// use blosc_decode::{Chunk, DecodeLimits, Scratch};
+    /// let mut buf = vec![2u8, 1, 0x02, 1]; // stored chunk, typesize 1, blocksize 4
+    /// for v in [6u32, 4, 22] {
+    ///     buf.extend_from_slice(&v.to_le_bytes());
+    /// }
+    /// buf.extend_from_slice(b"abcdef");
+    /// let chunk = Chunk::open(&buf, DecodeLimits::default())?;
+    /// let mut scratch = Scratch::new();
+    /// let mut out = vec![0u8; 6];
+    /// for block in chunk.blocks() {
+    ///     let r = block.range();
+    ///     block.decode_into(&mut out[r], &mut scratch)?;
+    /// }
+    /// assert_eq!(&out, b"abcdef");
+    /// # Ok::<(), blosc_decode::Error>(())
+    /// ```
+    pub fn blocks(&self) -> impl ExactSizeIterator<Item = Block<'a>> + Clone + '_ {
+        let chunk = *self;
+        (0..self.nblocks).map(move |index| Block { chunk, index })
+    }
+
+    /// Decode items `items.start..items.end` (in units of [`Header::typesize`]) into
+    /// `dst[..len]` and return `len = (items.end - items.start) * typesize`.
+    ///
+    /// Only the blocks overlapping the range are decoded. An empty range returns `Ok(0)`.
+    ///
+    /// ```
+    /// use blosc_decode::{Chunk, DecodeLimits, Scratch};
+    /// let mut buf = vec![2u8, 1, 0x02, 2]; // stored chunk, typesize 2, blocksize 4
+    /// for v in [8u32, 4, 24] {
+    ///     buf.extend_from_slice(&v.to_le_bytes());
+    /// }
+    /// buf.extend_from_slice(b"aabbccdd");
+    /// let chunk = Chunk::open(&buf, DecodeLimits::default())?;
+    /// let mut out = [0u8; 4];
+    /// let n = chunk.decode_items_into(1..3, &mut out, &mut Scratch::new())?;
+    /// assert_eq!(&out[..n], b"bbcc");
+    /// # Ok::<(), blosc_decode::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if `items.start > items.end` or `items.end` exceeds the
+    /// chunk's item count (`nbytes / typesize`), [`Error::OutputTooSmall`] if `dst` is shorter
+    /// than the requested bytes, else the errors of [`Self::decode_block_into`].
+    pub fn decode_items_into(
+        &self,
+        items: Range<usize>,
+        dst: &mut [u8],
+        scratch: &mut Scratch,
+    ) -> Result<usize, Error> {
+        let ts = self.header.typesize();
+        let total_items = self.header.nbytes / ts.max(1);
+        if items.start > items.end || items.end > total_items {
+            return Err(Error::InvalidArgument("item range out of bounds"));
+        }
+        // In bounds: end * ts <= nbytes.
+        let start = items.start * ts;
+        let end = items.end * ts;
+        let len = end - start;
+        let Some(dst) = dst.get_mut(..len) else {
+            return Err(Error::OutputTooSmall {
+                needed: len,
+                got: dst.len(),
+            });
+        };
+        if len == 0 {
+            return Ok(0);
+        }
+        let bs = self.header.blocksize.max(1);
+        let mut tmp: Vec<u8> = Vec::new();
+        for j in start / bs..=(end - 1) / bs {
+            let Some(br) = self.block_range(j) else {
+                return Err(Error::BlockOutOfRange {
+                    index: j,
+                    nblocks: self.nblocks,
+                });
+            };
+            let lo = start.max(br.start);
+            let hi = end.min(br.end);
+            let out = &mut dst[lo - start..hi - start];
+            if lo == br.start && hi == br.end {
+                self.decode_block_into(j, out, scratch)?;
+            } else {
+                tmp.resize(br.len(), 0);
+                self.decode_block_into(j, &mut tmp, scratch)?;
+                out.copy_from_slice(&tmp[lo - br.start..hi - br.start]);
+            }
+        }
+        Ok(len)
     }
 
     /// Decode the whole chunk into `out[..nbytes]` and return `nbytes`.
