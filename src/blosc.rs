@@ -636,7 +636,9 @@ impl Header {
             }
         } else {
             // Physical block order can differ from logical order for parallel writers.
-            let mut starts: Vec<_> = out.iter().map(|r| r.start).collect();
+            let mut starts = Vec::new();
+            reserve_work(&mut starts, out.len())?;
+            starts.extend(out.iter().map(|r| r.start));
             starts.sort_unstable();
             for range in out {
                 let next = starts.partition_point(|&start| start <= range.start);
@@ -947,18 +949,24 @@ impl Scratch {
     /// Grow the block scratch to at least `len` bytes, allocating exactly (no amortized
     /// doubling) so its capacity stays within the working-memory estimate.
     fn ensure_len(&mut self, len: usize) -> Result<(), Error> {
-        if self.block_scratch.len() < len {
-            let have = self.block_scratch.len();
-            if self.block_scratch.try_reserve_exact(len - have).is_err() {
-                return Err(Error::WorkingLimitExceeded {
-                    required: len,
-                    limit: isize::MAX as usize,
-                });
-            }
-            self.block_scratch.resize(len, 0);
-        }
-        Ok(())
+        grow_buffer(&mut self.block_scratch, len)
     }
+}
+
+fn reserve_work<T>(buf: &mut Vec<T>, len: usize) -> Result<(), Error> {
+    buf.try_reserve_exact(len.saturating_sub(buf.len()))
+        .map_err(|_| Error::WorkingLimitExceeded {
+            required: len.saturating_mul(core::mem::size_of::<T>()),
+            limit: isize::MAX as usize,
+        })
+}
+
+fn grow_buffer(buf: &mut Vec<u8>, len: usize) -> Result<(), Error> {
+    if buf.len() < len {
+        reserve_work(buf, len)?;
+        buf.resize(len, 0);
+    }
+    Ok(())
 }
 
 /// A `Copy` handle to one block of a [`Chunk`], from [`Chunk::blocks`].
@@ -1035,6 +1043,7 @@ pub struct Chunk<'a> {
     src: &'a [u8],
     header: Header,
     nblocks: usize,
+    ordered: bool,
 }
 
 impl<'a> Chunk<'a> {
@@ -1058,8 +1067,8 @@ impl<'a> Chunk<'a> {
             }
             .into());
         };
-        let chunk = Self::new(src, header);
-        if let Encoding::Compressed { .. } = header.encoding {
+        let chunk = Self::new(src, header, limits)?;
+        if chunk.ordered && matches!(header.encoding, Encoding::Compressed { .. }) {
             for j in 0..chunk.nblocks {
                 chunk.check_block_envelope(j)?;
             }
@@ -1073,13 +1082,16 @@ impl<'a> Chunk<'a> {
     /// compressed chunk the block-offset table. Otherwise the chunk is
     /// [`PrefixOpen::Ready`]; check [`Chunk::block_available`] before decoding a block, since
     /// blocks past the prefix fail with [`Error::OutOfPrefix`]. Unlike [`Chunk::open`], stream
-    /// envelopes are validated per block, as they are decoded. Bytes of `prefix` beyond
+    /// envelopes are validated per block for ordered tables. Reordered tables are
+    /// checked for overlapping envelopes at open. Bytes of `prefix` beyond
     /// `stored_len` are ignored.
     ///
     /// # Errors
     ///
     /// The errors of [`Chunk::open`] that the header alone reveals (with `stored_len` taking
     /// the place of `src.len()`), reported as soon as the header is available.
+    /// Reordered tables can also return [`Error::Corrupt`] or [`Error::WorkingLimitExceeded`]
+    /// while validating physical order with four temporary bytes per block.
     pub fn open_prefix(
         prefix: &'a [u8],
         stored_len: usize,
@@ -1112,17 +1124,49 @@ impl<'a> Chunk<'a> {
                 return Ok(PrefixOpen::NeedMore { min_len: table_end });
             }
         }
-        Ok(PrefixOpen::Ready(Self::new(src, header)))
+        Ok(PrefixOpen::Ready(Self::new(src, header, limits)?))
     }
 
     /// A chunk over its readable bytes `src` (which must hold the header, and the block-offset
     /// table if compressed).
-    fn new(src: &'a [u8], header: Header) -> Self {
-        Self {
+    fn new(src: &'a [u8], header: Header, limits: DecodeLimits) -> Result<Self, Error> {
+        let mut chunk = Self {
             src,
             header,
             nblocks: header.nblocks(),
+            ordered: true,
+        };
+        if let Some(table) = header.block_table_range() {
+            let offsets = src[table.clone()].as_chunks::<4>().0;
+            let offset = |j: u32| u32::from_le_bytes(offsets[j as usize]);
+            let indices = 0..chunk.nblocks as u32;
+            chunk.ordered = indices.clone().is_sorted_by_key(offset);
+            if !chunk.ordered {
+                // Parallel writers can permute blocks. Validate once in physical order
+                // instead of scanning the table on every random-access decode.
+                if table.len() > limits.max_working_bytes {
+                    return Err(Error::WorkingLimitExceeded {
+                        required: table.len(),
+                        limit: limits.max_working_bytes,
+                    });
+                }
+                let mut order = Vec::new();
+                reserve_work(&mut order, chunk.nblocks)?;
+                order.extend(indices);
+                order.sort_unstable_by_key(|&j| offset(j));
+                let mut end = header.cbytes;
+                for j in order.into_iter().rev() {
+                    let mut streams = chunk.parse_block_streams(j as usize)?;
+                    streams.cbytes = end;
+                    end = streams.pos;
+                    match streams.validate() {
+                        Ok(()) | Err(Error::OutOfPrefix { .. }) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
         }
+        Ok(chunk)
     }
 
     fn check_limits(header: &Header, limits: DecodeLimits) -> Result<(), Error> {
@@ -1356,7 +1400,7 @@ impl<'a> Chunk<'a> {
             if lo == br.start && hi == br.end {
                 self.decode_block_into(j, out, scratch)?;
             } else {
-                tmp.resize(br.len(), 0);
+                grow_buffer(&mut tmp, br.len())?;
                 self.decode_block_into(j, &mut tmp, scratch)?;
                 out.copy_from_slice(&tmp[lo - br.start..hi - br.start]);
             }
@@ -1407,17 +1451,14 @@ impl<'a> Chunk<'a> {
             nblocks: self.nblocks,
         })?;
         let bsize = range.len();
-        // `j < nblocks`, and the table (`Header::table_end`) is inside `src`.
-        let off_pos = Header::LEN + 4 * j;
-        let &off_bytes = self
-            .src
-            .get(off_pos..)
-            .and_then(|s| s.first_chunk::<4>())
-            .ok_or(corrupt("truncated block offset"))?;
-        let bstart = i32::from_le_bytes(off_bytes);
-        let table_end = Header::LEN + 4 * self.nblocks;
-        if bstart < 0 || (bstart as usize) < table_end || (bstart as usize) > self.header.cbytes {
-            return Err(corrupt("block offset outside the compressed payload"));
+        let table = &self.src[Header::LEN..];
+        let bstart = self.header.block_compressed_offset(table, j)?;
+        let mut bound = self.header.cbytes;
+        if self.ordered && j + 1 < self.nblocks {
+            // An invalid later offset must not hide a readable prefix block.
+            if let Ok(next) = self.header.block_compressed_offset(table, j + 1) {
+                bound = next;
+            }
         }
         let is_split = self.is_split_block(bsize);
         let typesize = self.header.typesize();
@@ -1428,9 +1469,9 @@ impl<'a> Chunk<'a> {
         let nstreams = if is_split { typesize } else { 1 };
         Ok(BlockStreams {
             src: self.src,
-            cbytes: self.header.cbytes,
+            cbytes: bound,
             block: j,
-            pos: bstart as usize,
+            pos: bstart,
             remaining: nstreams,
             nstreams,
             stream_uncomp: bsize / nstreams,
@@ -1439,11 +1480,7 @@ impl<'a> Chunk<'a> {
 
     /// Check block `j`'s offset and every stream envelope (cheap; touches no payload).
     fn check_block_envelope(&self, j: usize) -> Result<(), Error> {
-        let mut streams = self.parse_block_streams(j)?;
-        while streams.remaining > 0 {
-            streams.next_stream()?;
-        }
-        Ok(())
+        self.parse_block_streams(j)?.validate()
     }
 
     /// Whether a block of `bsize` bytes was split into `typesize` streams.
@@ -1743,7 +1780,7 @@ enum StreamSlice<'a> {
 struct BlockStreams<'a> {
     /// The readable part of the chunk.
     src: &'a [u8],
-    /// True compressed size: reads past it are corrupt, reads past `src` but within it are
+    /// Physical block end: reads past it are corrupt, reads past `src` but within it are
     /// out of the prefix.
     cbytes: usize,
     block: usize,
@@ -1754,6 +1791,13 @@ struct BlockStreams<'a> {
 }
 
 impl<'a> BlockStreams<'a> {
+    fn validate(mut self) -> Result<(), Error> {
+        while self.remaining > 0 {
+            self.next_stream()?;
+        }
+        Ok(())
+    }
+
     /// Check that `src[..end]` is readable and within the declared `cbytes` bound.
     fn need(&self, end: Option<usize>, reason: &'static str) -> Result<usize, Error> {
         match end {
@@ -1966,6 +2010,7 @@ fn zstd_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Result<us
         E::OutputTooSmall => "zstd output exceeds expected block/stream size",
         E::BadChecksum => "zstd content checksum mismatch",
         E::UnsupportedDictionary => "zstd frame requires an unsupported dictionary",
+        E::AllocationFailed => "zstd literals allocation failed",
         E::WindowTooLarge => "zstd frame window exceeds stream cap",
         E::ContentSizeMismatch => "zstd frame content size does not match the stream size",
         E::Malformed | E::BadMagic | E::SkippableFrame | E::TrailingData => "malformed zstd frame",

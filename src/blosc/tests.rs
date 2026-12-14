@@ -1762,3 +1762,61 @@ fn decode_items_into_empty_chunk() {
             .is_err()
     );
 }
+
+#[test]
+fn partial_item_buffer_growth_is_fallible() {
+    let mut tmp = vec![1; 8];
+    assert_eq!(
+        grow_buffer(&mut tmp, usize::MAX),
+        Err(Error::WorkingLimitExceeded {
+            required: usize::MAX,
+            limit: isize::MAX as usize,
+        })
+    );
+    assert_eq!(tmp, [1; 8]);
+}
+
+#[test]
+fn block_envelopes_stop_at_the_next_physical_offset() {
+    for next in [24u32, 26, 32] {
+        let mut buf = two_block_verbatim_chunk();
+        buf[20..24].copy_from_slice(&next.to_le_bytes());
+        // A valid zero run inside the first stream would otherwise be decoded again.
+        buf[28..36].fill(0);
+        assert!(matches!(decompress(&buf), Err(Error::Corrupt { .. })));
+        let PrefixOpen::Ready(chunk) =
+            Chunk::open_prefix(&buf[..28], buf.len(), DecodeLimits::default()).unwrap()
+        else {
+            panic!("complete table")
+        };
+        assert!(!chunk.block_available(0));
+        assert!(matches!(
+            chunk.decode_items_into(1..2, &mut [0], &mut Scratch::new()),
+            Err(Error::Corrupt { block: Some(0), .. })
+        ));
+    }
+}
+
+#[test]
+fn reordered_blocks_must_be_disjoint() {
+    let mut buf = two_block_verbatim_chunk();
+    buf[16..24].rotate_left(4);
+    assert_eq!(decompress(&buf).unwrap(), [[2; 8], [1; 8]].concat());
+    let PrefixOpen::Ready(chunk) =
+        Chunk::open_prefix(&buf[..36], buf.len(), DecodeLimits::default()).unwrap()
+    else {
+        panic!("complete table")
+    };
+    assert!(!chunk.block_available(0));
+    assert!(chunk.block_available(1));
+
+    buf[24..28].copy_from_slice(&9u32.to_le_bytes());
+    assert!(matches!(
+        decompress(&buf),
+        Err(Error::Corrupt { block: Some(1), .. })
+    ));
+    assert!(matches!(
+        Chunk::open_prefix(&buf[..28], buf.len(), DecodeLimits::default()),
+        Err(Error::Corrupt { block: Some(1), .. })
+    ));
+}

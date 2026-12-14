@@ -152,6 +152,8 @@ pub enum Error {
     /// Bytes follow the end of the frame (use [`decompress_frames_into`] for concatenated
     /// frames).
     TrailingData,
+    /// The literals workspace could not be allocated.
+    AllocationFailed,
 }
 
 impl core::fmt::Display for Error {
@@ -166,6 +168,7 @@ impl core::fmt::Display for Error {
             Self::WindowTooLarge => "zstd frame window exceeds the configured cap",
             Self::ContentSizeMismatch => "zstd decoded size differs from Frame_Content_Size",
             Self::TrailingData => "trailing bytes after zstd frame",
+            Self::AllocationFailed => "zstd literals allocation failed",
         })
     }
 }
@@ -428,13 +431,17 @@ impl ZstdScratch {
     /// grows (exactly, to the largest literals section seen), so a warm scratch never
     /// reallocates.
     #[inline]
-    fn prepare_literals_buf(&mut self, len: usize) {
-        let needed = len + LITERALS_SLACK;
+    fn prepare_literals_buf(&mut self, len: usize) -> Result<(), Error> {
+        let needed = len
+            .checked_add(LITERALS_SLACK)
+            .ok_or(Error::AllocationFailed)?;
         if self.literals_buf.len() < needed {
             self.literals_buf
-                .reserve_exact(needed - self.literals_buf.len());
+                .try_reserve_exact(needed - self.literals_buf.len())
+                .map_err(|_| Error::AllocationFailed)?;
             self.literals_buf.resize(needed, 0);
         }
+        Ok(())
     }
 }
 
@@ -1134,7 +1141,7 @@ fn decode_literals<'a>(
                 let Some(&byte) = src.get(hdr_len) else {
                     return Err(Error::Malformed);
                 };
-                scratch.prepare_literals_buf(regen_size);
+                scratch.prepare_literals_buf(regen_size)?;
                 scratch.literals_buf[..regen_size].fill(byte);
                 Ok((LiteralsSource::Scratch(regen_size), hdr_len + 1))
             }
@@ -1216,7 +1223,7 @@ fn decode_literals<'a>(
                 };
                 out_slice
             } else {
-                scratch.prepare_literals_buf(regen_size);
+                scratch.prepare_literals_buf(regen_size)?;
                 &mut scratch.literals_buf[..regen_size]
             };
 

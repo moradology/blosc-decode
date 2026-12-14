@@ -1619,3 +1619,11 @@ fn execute_sequences_accepts_exact_preconditions() {
     let lits = [0u8; 8 + LITERALS_SLACK];
     let _ = run_execute_sequences::<true>(&lits, 8);
 }
+
+#[test]
+fn literals_capacity_overflow_is_fallible() {
+    assert_eq!(
+        ZstdScratch::new().prepare_literals_buf(isize::MAX as usize),
+        Err(Error::AllocationFailed)
+    );
+}
