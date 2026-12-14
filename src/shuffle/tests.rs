@@ -111,6 +111,46 @@ fn unshuffle_matches_the_plain_loop() {
     }
 }
 
+/// Multiples of 4 other than 4/8/16 take the tiled `pack_4_tile` path; check it against the plain
+/// loop and against an explicit shuffle roundtrip, across short, non-tile-multiple and large inputs.
+#[test]
+fn unshuffle_multiples_of_four_match_plain_loop_and_roundtrip() {
+    let input = xorshift_bytes(1_048_583);
+    for elem_size in [12usize, 20, 24, 28, 32, 36] {
+        let lens = (0..=3 * elem_size * 64 + 7)
+            .chain([
+                elem_size * 63,
+                elem_size * 64,
+                elem_size * 65,
+                elem_size * 129 + 3,
+                4096,
+                65_537,
+                1_048_583,
+            ])
+            .filter(|&l| l <= input.len());
+        for len in lens {
+            let src = &input[..len];
+            let got = super::unshuffle_bytes(src, elem_size).unwrap();
+            assert_eq!(
+                got,
+                legacy_unshuffle_bytes(src, elem_size).unwrap(),
+                "parity elem_size={elem_size} len={len}",
+            );
+
+            // Roundtrip: shuffle the output by hand and compare with the input.
+            let count = len / elem_size;
+            let mut reshuffled = vec![0u8; len];
+            for i in 0..count {
+                for b in 0..elem_size {
+                    reshuffled[b * count + i] = got[i * elem_size + b];
+                }
+            }
+            reshuffled[count * elem_size..].copy_from_slice(&got[count * elem_size..]);
+            assert_eq!(reshuffled, src, "roundtrip elem_size={elem_size} len={len}");
+        }
+    }
+}
+
 /// For an element count that is a multiple of 8 the bitwise loop is the inverse of what
 /// c-blosc writes. For any other count it is only what the standalone `bitshuffle` codec
 /// did before (Blosc never reaches that case), so those lengths pin that the codec's
