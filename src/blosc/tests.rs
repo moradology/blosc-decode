@@ -1663,3 +1663,102 @@ fn decode_block_slice_and_prefix_reject_stream_exceeding_declared_cbytes() {
         Err(Error::Corrupt { block: Some(0), .. })
     ));
 }
+
+fn stored_items_chunk(typesize: u8, blocksize: u32, data: &[u8]) -> Vec<u8> {
+    let mut buf = vec![2u8, 1, BLOSC_MEMCPYED, typesize];
+    for v in [data.len() as u32, blocksize, 16 + data.len() as u32] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf.extend_from_slice(data);
+    buf
+}
+
+#[test]
+fn blocks_yields_copy_handles() {
+    let buf = stored_items_chunk(1, 4, b"0123456789");
+    let chunk = Chunk::open(&buf, DecodeLimits::new(10)).unwrap();
+    let blocks: Vec<_> = chunk.blocks().collect();
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(chunk.blocks().len(), 3);
+    let mut out = vec![0u8; 10];
+    let mut scratch = Scratch::new();
+    for (i, b) in blocks.iter().enumerate() {
+        let b2 = *b; // Copy
+        assert_eq!(b2.index(), i);
+        assert_eq!(b.range(), chunk.block_range(i).unwrap());
+        assert_eq!(
+            b.decode_into(&mut out[b.range()], &mut scratch),
+            Ok(b.range().len())
+        );
+    }
+    assert_eq!(&out, b"0123456789");
+    let mut small = [0u8; 1];
+    assert_eq!(
+        blocks[0].decode_into(&mut small, &mut scratch),
+        Err(Error::OutputTooSmall { needed: 4, got: 1 })
+    );
+}
+
+#[test]
+fn decode_items_into_cases() {
+    // typesize 2, blocksize 4 bytes (2 items), 5 items => blocks of 4,4,2 bytes.
+    let buf = stored_items_chunk(2, 4, b"aabbccddee");
+    let chunk = Chunk::open(&buf, DecodeLimits::new(10)).unwrap();
+    let mut s = Scratch::new();
+    let mut out = [0u8; 10];
+
+    // single block, exact
+    assert_eq!(chunk.decode_items_into(2..4, &mut out, &mut s), Ok(4));
+    assert_eq!(&out[..4], b"ccdd");
+    // within a single block (partial)
+    assert_eq!(chunk.decode_items_into(1..2, &mut out, &mut s), Ok(2));
+    assert_eq!(&out[..2], b"bb");
+    // spanning multiple blocks with partial ends
+    assert_eq!(chunk.decode_items_into(1..5, &mut out, &mut s), Ok(8));
+    assert_eq!(&out[..8], b"bbccddee");
+    // whole chunk
+    assert_eq!(chunk.decode_items_into(0..5, &mut out, &mut s), Ok(10));
+    assert_eq!(&out, b"aabbccddee");
+    // empty ranges (including at the end)
+    assert_eq!(chunk.decode_items_into(3..3, &mut [], &mut s), Ok(0));
+    assert_eq!(chunk.decode_items_into(5..5, &mut [], &mut s), Ok(0));
+    // out of bounds
+    assert!(matches!(
+        chunk.decode_items_into(0..6, &mut out, &mut s),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        chunk.decode_items_into(6..6, &mut out, &mut s),
+        Err(Error::InvalidArgument(_))
+    ));
+    #[allow(clippy::reversed_empty_ranges)]
+    let rev = 3..2;
+    assert!(matches!(
+        chunk.decode_items_into(rev, &mut out, &mut s),
+        Err(Error::InvalidArgument(_))
+    ));
+    // short dst
+    assert_eq!(
+        chunk.decode_items_into(1..5, &mut out[..7], &mut s),
+        Err(Error::OutputTooSmall { needed: 8, got: 7 })
+    );
+}
+
+#[test]
+fn decode_items_into_empty_chunk() {
+    let mut buf = vec![2u8, 1, BLOSC_MEMCPYED, 4];
+    for v in [0u32, 4, 16] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    let chunk = Chunk::open(&buf, DecodeLimits::new(0)).unwrap();
+    assert_eq!(chunk.blocks().count(), 0);
+    assert_eq!(
+        chunk.decode_items_into(0..0, &mut [], &mut Scratch::new()),
+        Ok(0)
+    );
+    assert!(
+        chunk
+            .decode_items_into(0..1, &mut [0; 4], &mut Scratch::new())
+            .is_err()
+    );
+}
