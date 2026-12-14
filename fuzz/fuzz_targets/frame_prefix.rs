@@ -229,9 +229,9 @@ fuzz_target!(|data: &[u8]| {
                 let mut sbuf = vec![canary; 2 * GUARD + short_len];
                 assert_eq!(
                     scratch.decompress_into(frame, &mut sbuf[GUARD..GUARD + short_len]),
-                    Err(Error::DecodedLimitExceeded {
-                        declared: out.len(),
-                        limit: short_len,
+                    Err(Error::OutputTooSmall {
+                        needed: out.len(),
+                        got: short_len,
                     }),
                     "Scratch::decompress_into accepted short dst"
                 );
