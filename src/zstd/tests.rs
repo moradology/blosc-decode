@@ -1496,3 +1496,74 @@ fn rejects_offset_exceeding_window_size_per_rfc8878() {
     );
     assert!(dst[..4142].iter().all(|&b| b == 0xFF));
 }
+
+#[test]
+fn huf_4streams_x1_matches_scalar_on_asymmetric_streams() {
+    // Regression for #49: the 4X1 SIMD fastloops store 4 symbols per stream as one `u32`,
+    // which must be built with `from_ne_bytes` (not `from_le_bytes`) so byte order survives
+    // on big-endian targets. Four 2-bit symbols, no double-symbol table, so `table2 = None`
+    // forces the X1 path; every stream gets a distinct, non-palindromic symbol pattern.
+    let mut table = [0u16; HUF_TABLE_SIZE];
+    for (i, e) in table.iter_mut().enumerate() {
+        // Prefix `00` -> 10, `01` -> 11, `10` -> 12, `11` -> 13.
+        *e = ((10 + (i >> (HUF_MAX_LOG - 2))) as u16) << 8 | 2;
+    }
+    let per_stream = 96usize;
+    let mut expected = Vec::new();
+    let mut streams = Vec::new();
+    for s in 0..4usize {
+        let syms: Vec<u8> = (0..per_stream)
+            .map(|i| 10 + ((i * (s + 1) + i / 3 + s) % 4) as u8)
+            .collect();
+        streams.push(build_back_bitstream(
+            &syms
+                .iter()
+                .map(|&b| (u32::from(b - 10), 2u8))
+                .collect::<Vec<_>>(),
+        ));
+        expected.extend_from_slice(&syms);
+    }
+    // Scalar reference, stream by stream.
+    for (s, st) in streams.iter().enumerate() {
+        let mut out = vec![0u8; per_stream];
+        huf_decode_1stream(st, &mut out, &table).unwrap();
+        assert_eq!(
+            out,
+            expected[s * per_stream..(s + 1) * per_stream],
+            "stream {s}"
+        );
+    }
+    let mut payload = Vec::new();
+    for st in &streams[..3] {
+        payload.extend_from_slice(&(st.len() as u16).to_le_bytes());
+    }
+    for st in &streams {
+        payload.extend_from_slice(st);
+    }
+    let mut out = vec![0xFFu8; expected.len()];
+    super::huf_decode_4streams(&payload, &mut out, &table, None).unwrap();
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn literal_overrun_beyond_output_end_is_malformed() {
+    // Regression for #44: a sequence that overruns both the literals section and the output
+    // buffer (with a nonzero offset) is Malformed, matching `execute_sequence_exact`. With 8
+    // sequences the first one is decoded by the SIMD fastloop (when enabled); with 1 it goes
+    // straight to the scalar path.
+    let prefix = [7u8; 16];
+    let out_len = 1000;
+    for num_seqs in [1usize, 8] {
+        let seqs = vec![(1, 8, 4099); num_seqs];
+        let block = raw_literals_rle_block(&[], &seqs);
+        let mut blocks = Vec::new();
+        push_block_header(&mut blocks, false, 0, prefix.len());
+        blocks.extend_from_slice(&prefix);
+        push_block_header(&mut blocks, true, 2, block.len());
+        blocks.extend_from_slice(&block);
+        let frame = make_frame(out_len, None, &blocks);
+        let mut out = vec![0u8; out_len];
+        let result = decompress_into(&frame, &mut out, usize::MAX, &mut ZstdScratch::new());
+        assert_eq!(result, Err(Error::Malformed), "{num_seqs} sequences");
+    }
+}

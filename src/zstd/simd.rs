@@ -238,21 +238,21 @@ pub(crate) unsafe fn huf_decode_4streams_x1_avx2(
                 let s34 = step_x1!(c3);
 
                 o0.cast::<u32>()
-                    .write_unaligned(u32::from_le_bytes([s00, s01, s02, s03]));
+                    .write_unaligned(u32::from_ne_bytes([s00, s01, s02, s03]));
                 *o0.add(4) = s04;
 
                 let o1 = o0.add(part);
                 o1.cast::<u32>()
-                    .write_unaligned(u32::from_le_bytes([s10, s11, s12, s13]));
+                    .write_unaligned(u32::from_ne_bytes([s10, s11, s12, s13]));
                 *o1.add(4) = s14;
 
                 o2.cast::<u32>()
-                    .write_unaligned(u32::from_le_bytes([s20, s21, s22, s23]));
+                    .write_unaligned(u32::from_ne_bytes([s20, s21, s22, s23]));
                 *o2.add(4) = s24;
 
                 let o3 = o2.add(part);
                 o3.cast::<u32>()
-                    .write_unaligned(u32::from_le_bytes([s30, s31, s32, s33]));
+                    .write_unaligned(u32::from_ne_bytes([s30, s31, s32, s33]));
                 *o3.add(4) = s34;
 
                 o0 = o0.add(5);
@@ -428,7 +428,7 @@ pub(crate) unsafe fn huf_decode_4streams_x2_avx2(
         ($c:ident, $o:ident) => {{
             let e = *tbl.add(($c >> 53) as usize);
             $c = $c.wrapping_shl(e);
-            $o.cast::<u16>().write_unaligned((e >> 8) as u16);
+            $o.cast::<u16>().write_unaligned(((e >> 8) as u16).to_le());
             $o = $o.add((e >> 24) as usize);
         }};
     }
@@ -737,12 +737,20 @@ pub(crate) unsafe fn execute_sequences_avx2<const HAS_LIT_SLACK: bool, const CHE
             match_start_pos
         };
 
-        if lit_end > lits_len || offset.wrapping_sub(1) >= max_lookback {
-            return Err(if seq_end > dst_len && offset != 0 {
+        // Same check order as `execute_sequence_exact`: literal overrun, then output
+        // overrun, then offset validity.
+        if lit_end > lits_len {
+            return Err(Error::Malformed);
+        }
+        if seq_end > block_limit {
+            return Err(if seq_end > dst_len {
                 Error::OutputTooSmall
             } else {
                 Error::Malformed
             });
+        }
+        if offset.wrapping_sub(1) >= max_lookback {
+            return Err(Error::Malformed);
         }
 
         if seq_end <= dst_fast_limit {
