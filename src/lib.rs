@@ -35,6 +35,8 @@
 //!   [`Header::block_compressed_ranges_into`] /
 //!   [`Header::decode_block_slice_into`] decode individual blocks from disjoint slices without
 //!   retaining earlier blocks in memory.
+//! * [`StreamingBloscDecoder`] accepts arbitrary input fragments and emits blocks to a
+//!   sink or caller-owned destination, optionally using a [`CodecProvider`].
 //! * [`Chunk`] decodes block by block, from the whole chunk ([`Chunk::open`]) or from a
 //!   prefix of it ([`Chunk::open_prefix`]).
 //! * [`lz4::decompress_into`] decodes raw LZ4 blocks and [`shuffle`] holds the inverse
@@ -84,8 +86,8 @@ pub mod zlib;
 pub mod zstd;
 
 pub use blosc::{
-    Block, Chunk, Compressor, DecodeLimits, Encoding, Filter, Header, PrefixOpen, Scratch,
-    decompress, decompress_into, decompress_with,
+    Block, Chunk, CodecProvider, Compressor, DecodeLimits, Encoding, Filter, Header, PrefixOpen,
+    Scratch, StreamingBloscDecoder, decompress, decompress_into, decompress_with,
 };
 pub use error::{Error, HeaderError, Unsupported};
 

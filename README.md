@@ -64,6 +64,55 @@ fn main() -> Result<(), Error> {
 }
 ```
 
+## Streaming input
+
+Feed arbitrary fragments, including partial header and offset words. The sink
+receives blocks in physical order. Use each decoded byte range to place its
+data, since parallel writers can permute blocks.
+
+```rust
+use blosc_decode::{DecodeLimits, StreamingBloscDecoder};
+
+let chunk = [2, 1, 2, 1, 8, 0, 0, 0, 4, 0, 0, 0, 24, 0, 0, 0,
+             0, 1, 2, 3, 4, 5, 6, 7];
+let mut decoder = StreamingBloscDecoder::new(
+    DecodeLimits::new(1 << 30).with_max_working_bytes(8 << 20)
+);
+let mut window = [0; 3]; // keep only decoded bytes 3..6
+for part in chunk.chunks(3) {
+    let consumed = decoder.push(part, |range, bytes| {
+        let lo = range.start.max(3);
+        let hi = range.end.min(6);
+        if lo < hi {
+            window[lo-3..hi-3].copy_from_slice(&bytes[lo-range.start..hi-range.start]);
+        }
+        Ok(())
+    })?;
+    assert_eq!(consumed, part.len());
+}
+assert_eq!(decoder.finish()?, 8);
+assert_eq!(window, [3, 4, 5]);
+decoder.reset(); // reuse allocations for the next chunk
+# Ok::<(), blosc_decode::Error>(())
+```
+
+Use `push_into` with a full caller-owned destination to skip the sink buffer.
+Both methods stop at `cbytes` and return input consumed. Check `finish()` at EOF.
+A later error leaves previously delivered blocks intact. Reset before retrying.
+
+The working limit covers filter and built-in codec scratch, one block of sink
+output, fragmented input (up to twice the decoded block length plus 64 bytes),
+and 8 bytes per compressed block for the offset and index. Complete blocks
+borrow input directly. Set the working limit explicitly for tight budgets,
+especially for fragmented single-block chunks. For range reads with no internal
+table, use `Header::block_compressed_range` and `Header::decode_block_slice_into`.
+
+Implement `CodecProvider` to share a decoder with other formats. Pass it to
+`push_with_codec` or `push_into_with_codec` from the first fragment. Return
+`None` to fall back to the built-in codec. With Cargo features disabled, supply
+the corresponding decoder yourself. For disjoint blocks, pair
+`Header::parse_for_external_codec` with `Header::decode_block_slice_into_with_codec`.
+
 ## What it does
 
 - **Compressors:** `blosclz`, `lz4` / `lz4hc` (matching `lz4` 1.10.0 acceptance rules, except that spec-invalid zero match offsets are rejected (C `LZ4_decompress_safe` 1.10.0 reads from the unwritten destination position)), `zlib` (1-shot RFC 1950/1951), and `zstd` (1-shot RFC 8878). All codecs are implemented in-crate with no C dependencies.
