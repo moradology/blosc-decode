@@ -779,16 +779,16 @@ const ZSTD_KANI_ML_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::ML_MAX_LO
         nb_add_bits: 2,
         nb_bits: 2,
     };
-    // State 1: match_len in 33..=40 (hits >32 loop)
+    // State 1: match_len in 17..=20 (hits >16 loop; tail fits cleanly in unwind(8))
     t[1] = SeqFseEntry {
-        base_value: 33,
+        base_value: 17,
         next_state: 0,
-        nb_add_bits: 3,
+        nb_add_bits: 2,
         nb_bits: 2,
     };
-    // State 2: match_len in 33..=36 (hits >32 loop; fits in unwind(8) even on 2-seq fallback)
+    // State 2: match_len in 25..=28 (hits 24B period + <=4B tail in copy_small_offset, fits unwind(8))
     t[2] = SeqFseEntry {
-        base_value: 33,
+        base_value: 25,
         next_state: 0,
         nb_add_bits: 2,
         nb_bits: 2,
