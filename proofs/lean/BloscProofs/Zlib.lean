@@ -33,11 +33,30 @@ theorem refill_fast_ptr_recurrence (b : Nat) (hb : b ≤ 63) :
   unfold refillBits refillAdvance
   omega
 
-/-- Tighter advance bound when `b ≥ b_min`. -/
-theorem refill_advance_le_of_ge (b b_min : Nat) (hlo : b_min ≤ b) :
-    refillAdvance b ≤ (63 - b_min) / 8 := by
-  unfold refillAdvance
+/-- Exact `u32` wrapping-subtraction preservation of the low-6-bit counter:
+    when `bits` holds an arbitrary `u32` whose low 6 bits are `b = (bits &&& 63#32).toNat`
+    and `entry` is a packed `u32` entry whose low byte `c = (entry &&& 255#32).toNat`
+    satisfies `c ≤ b`, subtracting the full `u32` entry leaves `((bits - entry) &&& 63#32).toNat = b - c`. -/
+theorem u32_wrapping_sub_mod64 (bits entry : BitVec 32)
+    (hc : (entry &&& 255#32).toNat ≤ (bits &&& 63#32).toNat) :
+    ((bits - entry) &&& 63#32).toNat = (bits &&& 63#32).toNat - (entry &&& 255#32).toNat := by
+  have hbits := bits.isLt
+  have hentry := entry.isLt
+  simp only [BitVec.toNat_and, BitVec.toNat_sub, BitVec.toNat_ofNat] at hc ⊢
+  change (4294967296 - entry.toNat + bits.toNat) % 4294967296 &&& (2 ^ 6 - 1) =
+    (bits.toNat &&& (2 ^ 6 - 1)) - (entry.toNat &&& (2 ^ 8 - 1))
+  have hc' : entry.toNat &&& (2 ^ 8 - 1) ≤ bits.toNat &&& (2 ^ 6 - 1) := hc
+  simp only [Nat.and_two_pow_sub_one_eq_mod] at hc' ⊢
   omega
+
+/-- Exact 6-bit bitwise equivalence of Rust's `refill_ptr` counter update:
+    `((!bits) & 63) >> 3 = refillAdvance (bits & 63)` and
+    `(bits | 56) & 63 = refillBits (bits & 63)` for all 64 low-6-bit states. -/
+theorem refill_bitwise_mod64_equiv :
+    ∀ b : BitVec 6,
+      (b ||| 56#6).toNat = refillBits b.toNat ∧
+      ((~~~b) >>> 3).toNat = refillAdvance b.toNat := by
+  decide
 
 /-! ## 2. DEFLATE Fastloop Bit-Consumption & Input-Advance Bounds -/
 
@@ -187,10 +206,19 @@ def CodePath.guardAdvance (p : CodePath) (b : Nat) : Nat :=
   | .direct _ => 0
   | .subtable _ => if b < 48 then refillAdvance b else 0
 
-/-- One complete match iteration. The fourth root literal takes the separate
+/-- Tighter advance bound when `b ≥ b_min`. -/
+theorem refill_advance_le_of_ge (b b_min : Nat) (hlo : b_min ≤ b) :
+    refillAdvance b ≤ (63 - b_min) / 8 := by
+  unfold refillAdvance
+  omega
+
+/-- One complete match iteration matching Rust's single post-match refill
+    (`src/zlib/simd.rs:578–590`). The fourth root literal takes the separate
     continue path in `fastloop_four_literals`. Here `used` is the sum of the
-    shifts of the preceding literal entries (each at most 11). Byte offsets are from
-    the loop head. Each load address uses the advance of its predecessor. -/
+    shifts of the preceding literal entries (each at most 11). Byte offsets are
+    from the loop head: the post-match 8-byte refill reads at `a₁ + a₂`, ending
+    at `≤ 13 ≤ 33` (≥ 20 bytes slack). When `rem < 11`, Rust refills before
+    preloading the next 11-bit root entry; when `rem ≥ 11`, it preloads first. -/
 theorem fastloop_match_refills
     (b₀ lextra dextra : Nat) (literals : List Nat) (len dist : CodePath)
     (hb : 56 ≤ b₀ ∧ b₀ ≤ 63) (hk : literals.length ≤ 3)
@@ -204,13 +232,11 @@ theorem fastloop_match_refills
     let b₂ := b₁ + 8 * a₂
     let cost := len.cost 11 lextra + dist.cost 9 dextra
     let rem := b₂ - cost
-    let a₃ := if rem < 11 then refillAdvance rem else 0
-    let preload := rem + 8 * a₃
-    let finalOffset := a₁ + a₂ + a₃
+    let preload := if rem < 11 then refillBits rem else rem
     used ≤ b₀ ∧ cost ≤ b₂ ∧
-      8 ≤ 18 ∧ a₁ + 8 ≤ 18 ∧ a₁ + a₂ + 8 ≤ 18 ∧ finalOffset + 8 ≤ 18 ∧
-      18 ≤ 33 ∧ 11 ≤ preload ∧ 56 ≤ refillBits preload ∧ refillBits preload ≤ 63 ∧
-      b₀ + 8 * (finalOffset + refillAdvance preload) = used + cost + refillBits preload := by
+      8 ≤ 13 ∧ a₁ + 8 ≤ 13 ∧ a₁ + a₂ + 8 ≤ 13 ∧ 13 ≤ 33 ∧
+      11 ≤ preload ∧ 56 ≤ refillBits rem ∧ refillBits rem ≤ 63 ∧
+      b₀ + 8 * (a₁ + a₂ + refillAdvance rem) = used + cost + refillBits rem := by
   have hu : literals.sum ≤ 11 * literals.length := by
     clear hk
     induction literals with

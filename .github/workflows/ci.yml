@@ -211,4 +211,4 @@ jobs:
         run: |
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo kani --all-features --output-format terse -j 2 ${{ matrix.harnesses }}
+          cargo kani --all-features --output-format terse -j 1 ${{ matrix.harnesses }}
