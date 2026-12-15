@@ -147,9 +147,14 @@ fn main() -> Result<(), zstd::Error> {
     // A frame declaring a 5-byte content size: a raw block "hi", then an RLE block "!!!".
     let frame = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 5, 0x10, 0, 0, b'h', b'i', 0x1B, 0, 0, b'!'];
     const MAX_WINDOW: usize = 8 << 20; // reject frames that declare a larger window
+    const MAX_OUTPUT: usize = 16 << 20; // limit output to 16 MiB
 
     let size = zstd::validate_frame_header(&frame, MAX_WINDOW)?.content_size().unwrap_or(0);
-    let mut out = vec![0u8; size as usize];
+    let size = usize::try_from(size).map_err(|_| zstd::Error::OutputTooSmall)?;
+    if size > MAX_OUTPUT {
+        return Err(zstd::Error::OutputTooSmall);
+    }
+    let mut out = vec![0u8; size];
     let mut scratch = ZstdScratch::new(); // reuse across frames: no allocations once warm
     let n = zstd::decompress_into(&frame, &mut out, MAX_WINDOW, &mut scratch)?;
     assert_eq!(&out[..n], b"hi!!!");
