@@ -223,6 +223,7 @@ impl fmt::Display for Compressor {
 }
 
 /// The shuffle filter a compressed buffer applies (c-blosc never applies both).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Filter {
     /// No filter.
@@ -259,6 +260,7 @@ impl fmt::Display for Filter {
 }
 
 /// How the payload of a Blosc buffer is stored.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
     /// Zero decoded bytes; there is nothing to read.
