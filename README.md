@@ -1,7 +1,7 @@
 # `blosc-decode`
 
 [![CI](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml/badge.svg)](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml)
-[![Lean 4](https://img.shields.io/badge/Lean%204-108%20theorems%20(0%20sorry)-blueviolet)](proofs/lean/)
+[![Lean 4](https://img.shields.io/badge/Lean%204-108%20theorems%20(0%20sorry)-blueviolet)](https://github.com/moradology/blosc-decode/tree/main/proofs/lean/)
 [![Kani](https://img.shields.io/badge/Kani-53%20harnesses-brightgreen)](src/kani_proofs.rs)
 
 Pure-Rust decoder for Blosc 1.x containers — the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs. Zero runtime dependencies, `#![forbid(unsafe_code)]` by default, `no_std + alloc` compatible, and builds for `wasm32-unknown-unknown`. An opt-in `simd` feature adds `x86_64` AVX2/BMI1/BMI2, `aarch64` NEON, and `wasm32` `simd128` kernels.
@@ -16,7 +16,7 @@ Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
 ```toml
 [dependencies]
-blosc-decode = "0.1"
+blosc-decode = "0.2"
 ```
 
 ```rust
@@ -140,9 +140,13 @@ MSRV: Rust 1.88. CI covers stable, 1.88, `ubuntu-24.04-arm`, `wasm32-unknown-unk
 
 With the default `zstd` feature:
 
-```rust,ignore
+```rust
+# #[cfg(not(feature = "zstd"))]
+# fn main() {}
+# #[cfg(feature = "zstd")]
 use blosc_decode::zstd::{self, ZstdScratch};
 
+# #[cfg(feature = "zstd")]
 fn main() -> Result<(), zstd::Error> {
     // A frame declaring a 5-byte content size: a raw block "hi", then an RLE block "!!!".
     let frame = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 5, 0x10, 0, 0, b'h', b'i', 0x1B, 0, 0, b'!'];
@@ -178,12 +182,12 @@ The `simd` code is covered by three complementary checks, each with explicit lim
 - **What Kani proves:** absence of out-of-bounds pointer reads/writes, alignment violations, out-of-bounds slice indexing, panics, and integer overflow when symbolically executing the actual `unsafe` kernels across `shuffle`, `zlib`, and `zstd` (`x86_64` AVX2, `aarch64` NEON, and `wasm32` `simd128`) **within each harness's finite buffer sizes and loop unwind bounds**.
 - **What Kani does not prove:** inputs larger than the per-harness buffer/unwind bounds, RFC/byte-for-byte functional equivalence of decoded output, LLVM `x86_64`/`aarch64`/`wasm32` code generation, or CPU microarchitecture.
 
-### Lean 4 ([`proofs/lean/`](proofs/lean/))
+### Lean 4 ([`proofs/lean/`](https://github.com/moradology/blosc-decode/tree/main/proofs/lean/))
 - **How it runs:** 108 theorems (`0 sorry`, zero external dependencies, axiom-audited in CI with `lake build && lake env lean check_axioms.lean`).
 - **What Lean proves:** unbounded mathematical invariants for arbitrary input sizes beyond Kani's finite unwind bounds — wild-copy slack margins, FSE state-table bounds, Huffman bit-budget bounds, shuffle plane arithmetic, and modulo-64 bit-counter equivalence.
 - **What Lean does not prove:** **there is no mechanical extraction or refinement proof connecting the Lean model to the Rust source.** If the Rust implementation drifts from the modeled formulas, Lean alone will not detect it; Kani and differential testing cover the Rust code itself.
 
-### Differential testing & fuzzing ([`fuzz/`](fuzz/README.md))
+### Differential testing & fuzzing ([`fuzz/`](https://github.com/moradology/blosc-decode/blob/main/fuzz/README.md))
 - Unit, integration, and oracle tests compare decoded output and rejection behavior against `c-blosc`, `libzstd`, `ruzstd`, `flate2`/`zlib`, and `lz4` 1.10.0.
 - Nine `libFuzzer` + AddressSanitizer targets run in CI (`fuzz-smoke`), including differential fuzzing against C `libzstd`, `ruzstd`, `zlib`, `gzip`, `lz4`, and scalar `shuffle`/`bitshuffle` references under `--features simd`.
 
@@ -203,4 +207,4 @@ Every intentional disagreement between `blosc-decode` and a C reference oracle i
 
 [MIT](LICENSE). See [NOTICE](NOTICE) for attribution of the Blosc format (c-blosc, BSD-3-Clause).
 
-Maintainers: see [RELEASING.md](RELEASING.md) for release verification.
+Maintainers: see [RELEASING.md](https://github.com/moradology/blosc-decode/blob/main/RELEASING.md) for release verification.

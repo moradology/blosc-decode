@@ -1102,12 +1102,16 @@ fn readme_zstd_example_matches_module_doctest() {
     let readme = include_str!("../../README.md");
     let module = include_str!("../zstd.rs");
     let block = readme
-        .split("```rust,ignore\n")
-        .nth(1)
-        .and_then(|rest| rest.split("```").next())
+        .split("```rust\n")
+        .skip(1)
+        .filter_map(|rest| rest.split_once("```").map(|(code, _)| code))
+        .find(|code| code.contains("zstd::decompress_into"))
         .unwrap();
-    assert!(block.contains("zstd::decompress_into"));
-    for line in block.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in block
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("# "))
+    {
         assert!(
             module.contains(&format!("//! {line}\n"))
                 || module.contains(&format!("//! # {line}\n")),

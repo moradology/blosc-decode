@@ -116,9 +116,8 @@ pub(crate) fn has_avx2() -> bool {
     }
 }
 
-/// Compiles and runs the README examples as doctests under every feature set. The README's
-/// standalone `zstd` snippet is marked `ignore` there because it needs the `zstd` feature; the
-/// same code runs as the `zstd` module's doctest, and a `zstd` unit test keeps the two in sync.
+/// Run the README examples as doctests. The standalone zstd example gates itself
+/// on the zstd feature.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
