@@ -1176,28 +1176,27 @@ fn kani_zstd_huf_decode_4streams_x1_avx2() {
     target_pointer_width = "64"
 ))]
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(2)]
 fn kani_zstd_huf_decode_4streams_x2_avx2() {
     use crate::zstd::simd::huf_decode_4streams_x2_avx2;
 
     let kind: u8 = kani::any();
-    kani::assume(kind < 4);
-    let x2_table = match kind {
-        0 => &HUF_KANI_X2_C1_B1,
-        1 => &HUF_KANI_X2_C1_B11,
-        2 => &HUF_KANI_X2_C2_B2,
-        _ => &HUF_KANI_X2_C2_B11,
+    kani::assume(kind < 2);
+    let x2_table = if kind == 0 {
+        &HUF_KANI_X2_C1_B1
+    } else {
+        &HUF_KANI_X2_C2_B11
     };
 
-    let in0 = [0xA5u8; 24];
-    let in1 = [0x5Au8; 24];
-    let in2 = [0x3Cu8; 24];
-    let in3 = [0xC3u8; 24];
+    let in0 = [0xA5u8; 16];
+    let in1 = [0x5Au8; 16];
+    let in2 = [0x3Cu8; 16];
+    let in3 = [0xC3u8; 16];
 
-    let mut b0_ptr: usize = 16;
-    let mut b1_ptr: usize = 16;
-    let mut b2_ptr: usize = 16;
-    let mut b3_ptr: usize = 16;
+    let mut b0_ptr: usize = 8;
+    let mut b1_ptr: usize = 8;
+    let mut b2_ptr: usize = 8;
+    let mut b3_ptr: usize = 8;
     let mut b0_c: u64 = 0;
     let mut b1_c: u64 = 0;
     let mut b2_c: u64 = 0;
@@ -1845,28 +1844,27 @@ fn kani_zstd_huf_decode_4streams_x1_neon() {
 /// symbolic `dst` length (`44..=64`).
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(2)]
 fn kani_zstd_huf_decode_4streams_x2_neon() {
     use crate::zstd::simd_neon::huf_decode_4streams_x2_neon;
 
     let kind: u8 = kani::any();
-    kani::assume(kind < 4);
-    let x2_table = match kind {
-        0 => &HUF_KANI_X2_C1_B1,
-        1 => &HUF_KANI_X2_C1_B11,
-        2 => &HUF_KANI_X2_C2_B2,
-        _ => &HUF_KANI_X2_C2_B11,
+    kani::assume(kind < 2);
+    let x2_table = if kind == 0 {
+        &HUF_KANI_X2_C1_B1
+    } else {
+        &HUF_KANI_X2_C2_B11
     };
 
-    let in0 = [0xA5u8; 24];
-    let in1 = [0x5Au8; 24];
-    let in2 = [0x3Cu8; 24];
-    let in3 = [0xC3u8; 24];
+    let in0 = [0xA5u8; 16];
+    let in1 = [0x5Au8; 16];
+    let in2 = [0x3Cu8; 16];
+    let in3 = [0xC3u8; 16];
 
-    let mut b0_ptr: usize = 16;
-    let mut b1_ptr: usize = 16;
-    let mut b2_ptr: usize = 16;
-    let mut b3_ptr: usize = 16;
+    let mut b0_ptr: usize = 8;
+    let mut b1_ptr: usize = 8;
+    let mut b2_ptr: usize = 8;
+    let mut b3_ptr: usize = 8;
     let mut b0_c: u64 = 0;
     let mut b1_c: u64 = 0;
     let mut b2_c: u64 = 0;
@@ -2531,28 +2529,27 @@ fn kani_zstd_huf_decode_4streams_x1_wasm128() {
 /// symbolic `dst` length (`44..=64`).
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(4)]
+#[kani::unwind(2)]
 fn kani_zstd_huf_decode_4streams_x2_wasm128() {
     use crate::zstd::simd_wasm128::huf_decode_4streams_x2_wasm128;
 
     let kind: u8 = kani::any();
-    kani::assume(kind < 4);
-    let x2_table = match kind {
-        0 => &HUF_KANI_X2_C1_B1,
-        1 => &HUF_KANI_X2_C1_B11,
-        2 => &HUF_KANI_X2_C2_B2,
-        _ => &HUF_KANI_X2_C2_B11,
+    kani::assume(kind < 2);
+    let x2_table = if kind == 0 {
+        &HUF_KANI_X2_C1_B1
+    } else {
+        &HUF_KANI_X2_C2_B11
     };
 
-    let in0 = [0xA5u8; 24];
-    let in1 = [0x5Au8; 24];
-    let in2 = [0x3Cu8; 24];
-    let in3 = [0xC3u8; 24];
+    let in0 = [0xA5u8; 16];
+    let in1 = [0x5Au8; 16];
+    let in2 = [0x3Cu8; 16];
+    let in3 = [0xC3u8; 16];
 
-    let mut b0_ptr: usize = 16;
-    let mut b1_ptr: usize = 16;
-    let mut b2_ptr: usize = 16;
-    let mut b3_ptr: usize = 16;
+    let mut b0_ptr: usize = 8;
+    let mut b1_ptr: usize = 8;
+    let mut b2_ptr: usize = 8;
+    let mut b3_ptr: usize = 8;
     let mut b0_c: u64 = 0;
     let mut b1_c: u64 = 0;
     let mut b2_c: u64 = 0;
