@@ -5,6 +5,9 @@
 //! `zlib`) or `zstd` (in-crate decoder, feature `zstd`), and applies the header's `shuffle` or
 //! `bitshuffle` inverse filter.
 
+mod stream;
+pub use stream::{CodecProvider, StreamingBloscDecoder};
+
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Range;
@@ -176,7 +179,7 @@ pub enum Compressor {
 impl Compressor {
     /// Map the header's compressor code, rejecting codes (or feature-gated codecs) this build
     /// cannot decode.
-    fn from_code(code: u8) -> Result<Self, Unsupported> {
+    fn from_code(code: u8, external: bool) -> Result<Self, Unsupported> {
         let compressor = match code {
             COMP_BLOSCLZ => Self::BloscLz,
             COMP_LZ4 => Self::Lz4,
@@ -185,7 +188,7 @@ impl Compressor {
             COMP_SNAPPY => return Err(Unsupported::Snappy),
             other => return Err(Unsupported::UnknownCompressor(other)),
         };
-        if compressor.is_enabled() {
+        if external || compressor.is_enabled() {
             Ok(compressor)
         } else {
             Err(Unsupported::CodecDisabled(compressor))
@@ -315,6 +318,17 @@ impl Header {
     /// # Ok::<(), blosc_decode::Error>(())
     /// ```
     pub fn parse(src: &[u8]) -> Result<Self, Error> {
+        Self::parse_impl(src, false)
+    }
+
+    /// Like [`Self::parse`], allowing known compressors even when their Cargo
+    /// feature is disabled. Use [`Self::decode_block_slice_into_with_codec`]
+    /// to supply the missing decoder. Other format checks are unchanged.
+    pub fn parse_for_external_codec(src: &[u8]) -> Result<Self, Error> {
+        Self::parse_impl(src, true)
+    }
+
+    fn parse_impl(src: &[u8], external: bool) -> Result<Self, Error> {
         let Some(hdr) = src.first_chunk::<{ Self::LEN }>() else {
             return Err(HeaderError::Truncated { len: src.len() }.into());
         };
@@ -347,7 +361,7 @@ impl Header {
                 }
                 Encoding::Stored
             } else {
-                let compressor = Compressor::from_code(flags >> 5)?;
+                let compressor = Compressor::from_code(flags >> 5, external)?;
                 if versionlz != BLOSC_CODEC_VERSION_FORMAT {
                     return Err(Unsupported::CodecVersion(versionlz).into());
                 }
@@ -676,6 +690,21 @@ impl Header {
         out: &mut [u8],
         scratch: &mut Scratch,
     ) -> Result<(usize, usize), Error> {
+        self.decode_block_slice_into_with_codec(j, block_bytes, out, scratch, None)
+    }
+
+    /// Like [`Self::decode_block_slice_into`] with an optional [`CodecProvider`].
+    /// Only the supplied block and output slices need to be resident. No offset
+    /// table is allocated. On [`Error::OutOfPrefix`], retrying can invoke the
+    /// provider again for streams that were already complete.
+    pub fn decode_block_slice_into_with_codec(
+        &self,
+        j: usize,
+        block_bytes: &[u8],
+        out: &mut [u8],
+        scratch: &mut Scratch,
+        provider: Option<&mut dyn CodecProvider>,
+    ) -> Result<(usize, usize), Error> {
         let Some(range) = self.block_range(j) else {
             return Err(Error::BlockOutOfRange {
                 index: j,
@@ -724,7 +753,7 @@ impl Header {
                     stream_uncomp: bsize / nstreams,
                 };
                 let consumed = decode_compressed_block_streams(
-                    self, j, streams, out, scratch, compressor, filter,
+                    self, streams, out, scratch, compressor, filter, provider,
                 )?;
                 Ok((bsize, consumed))
             }
@@ -1500,12 +1529,12 @@ impl<'a> Chunk<'a> {
         let streams = self.parse_block_streams(j)?;
         decode_compressed_block_streams(
             &self.header,
-            j,
             streams,
             out,
             scratch,
             compressor,
             filter,
+            None,
         )?;
         Ok(())
     }
@@ -1515,13 +1544,14 @@ impl<'a> Chunk<'a> {
 /// `streams.pos` after reading the block's streams.
 fn decode_compressed_block_streams(
     header: &Header,
-    j: usize,
     mut streams: BlockStreams<'_>,
     out: &mut [u8],
     scratch: &mut Scratch,
     compressor: Compressor,
     filter: Filter,
+    mut provider: Option<&mut dyn CodecProvider>,
 ) -> Result<usize, Error> {
+    let j = streams.block;
     let bsize = out.len();
     let typesize = header.typesize();
     let BlockStreams {
@@ -1608,6 +1638,7 @@ fn decode_compressed_block_streams(
                         comp_slice,
                         stream_dst,
                         &mut scratch.codecs,
+                        &mut provider,
                     ) {
                         return Err(Error::Codec {
                             compressor,
@@ -1710,9 +1741,13 @@ fn decode_compressed_block_streams(
             // Stored verbatim because compression did not shrink it.
             StreamSlice::Verbatim(comp_slice) => stream_dst.copy_from_slice(comp_slice),
             StreamSlice::Compressed(comp_slice) => {
-                if let Err(reason) =
-                    decompress_blosc_stream(compressor, comp_slice, stream_dst, &mut scratch.codecs)
-                {
+                if let Err(reason) = decompress_blosc_stream(
+                    compressor,
+                    comp_slice,
+                    stream_dst,
+                    &mut scratch.codecs,
+                    &mut provider,
+                ) {
                     return Err(Error::Codec {
                         compressor,
                         block: j,
@@ -1964,22 +1999,31 @@ fn decompress_blosc_stream(
     src: &[u8],
     dst: &mut [u8],
     #[allow(unused_variables)] codecs: &mut CodecScratch,
+    provider: &mut Option<&mut dyn CodecProvider>,
 ) -> Result<(), &'static str> {
-    let written = match compressor {
-        Compressor::BloscLz => decompress_blosclz(src, dst)?,
-        Compressor::Lz4 => crate::lz4::decompress_into(src, dst).map_err(|e| match e {
-            crate::lz4::Error::OutputTooSmall => "lz4 output exceeds expected block/stream size",
-            crate::lz4::Error::Malformed => "malformed lz4 block",
-        })?,
-        #[cfg(feature = "zlib")]
-        Compressor::Zlib => inflate_zlib_into(src, dst, codecs)?,
-        #[cfg(feature = "zstd")]
-        Compressor::Zstd => zstd_into(src, dst, codecs)?,
-        // `Header::parse` rejects sub-codecs whose feature is disabled.
-        #[cfg(not(feature = "zlib"))]
-        Compressor::Zlib => return Err("zlib feature disabled"),
-        #[cfg(not(feature = "zstd"))]
-        Compressor::Zstd => return Err("zstd feature disabled"),
+    let written = match provider
+        .as_deref_mut()
+        .and_then(|p| p.decode(compressor, src, dst))
+    {
+        Some(result) => result?,
+        None => match compressor {
+            Compressor::BloscLz => decompress_blosclz(src, dst)?,
+            Compressor::Lz4 => crate::lz4::decompress_into(src, dst).map_err(|e| match e {
+                crate::lz4::Error::OutputTooSmall => {
+                    "lz4 output exceeds expected block/stream size"
+                }
+                crate::lz4::Error::Malformed => "malformed lz4 block",
+            })?,
+            #[cfg(feature = "zlib")]
+            Compressor::Zlib => inflate_zlib_into(src, dst, codecs)?,
+            #[cfg(feature = "zstd")]
+            Compressor::Zstd => zstd_into(src, dst, codecs)?,
+            // A streaming provider may decline a disabled codec.
+            #[cfg(not(feature = "zlib"))]
+            Compressor::Zlib => return Err("zlib feature disabled"),
+            #[cfg(not(feature = "zstd"))]
+            Compressor::Zstd => return Err("zstd feature disabled"),
+        },
     };
     if written != dst.len() {
         return Err("decoded length mismatch");

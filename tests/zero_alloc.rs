@@ -455,3 +455,113 @@ fn disjoint_block_slice_decode_zero_alloc_warm() {
         "warm disjoint block decode allocated {allocs} times ({bytes} B)"
     );
 }
+
+/// cargo test --release --test zero_alloc streaming_throughput -- --ignored --nocapture
+/// Repeat one real split LZ4+bitshuffle block so every cold allocation stays
+/// live through the last block. For this workload the sum of allocation sizes
+/// therefore equals peak live bytes (no codec allocations or temporary sort).
+#[test]
+#[ignore = "release benchmark"]
+fn streaming_throughput() {
+    use blosc_decode::{StreamingBloscDecoder, decompress};
+    use std::{hint::black_box, time::Instant};
+
+    let fixture = include_bytes!("fixtures/blosc_reference/lz4_bitshuffle_i4_19387_bs65536.blosc");
+    let word = |i| u32::from_le_bytes(fixture[i..i + 4].try_into().unwrap()) as usize;
+    let payload = &fixture[word(16)..word(20)];
+    let count = 256;
+    let size = word(8) * count;
+    let start = 16 + 4 * count;
+    let mut input = fixture[..4].to_vec();
+    for n in [size, word(8), start + count * payload.len()]
+        .into_iter()
+        .chain((0..count).map(|j| start + j * payload.len()))
+    {
+        input.extend_from_slice(&(n as u32).to_le_bytes());
+    }
+    input.extend(payload.repeat(count));
+    let (expected, _, whole) = measure_allocs(|| decompress(&input).unwrap());
+    let mut out = vec![0; size];
+    let mut scratch = Scratch::new();
+    let (_, _, into) = measure_allocs(|| scratch.decompress_into(&input, &mut out).unwrap());
+    assert_eq!(out, expected);
+    assert_eq!(whole, size + into);
+    assert_eq!(into, scratch.allocated_bytes());
+    let mut decoder = StreamingBloscDecoder::new(DecodeLimits::default());
+    let stream = |d: &mut StreamingBloscDecoder, verify: bool| {
+        d.reset();
+        for part in input.chunks(4096) {
+            d.push(part, |r, b| {
+                if verify {
+                    assert_eq!(b, &expected[r]);
+                }
+                black_box(b);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(d.finish().unwrap(), size);
+    };
+    let (_, _, peak) = measure_allocs(|| stream(&mut decoder, true));
+    assert_eq!(peak, decoder.allocated_bytes());
+    assert_eq!(measure_allocs(|| stream(&mut decoder, false)).1, 0);
+    println!(
+        "input={} output={size} block={} payload={} blocks={count}",
+        input.len(),
+        word(8),
+        payload.len()
+    );
+    let time = |name: &str, bytes, run: &mut dyn FnMut()| {
+        let mut samples = [0.0; 7];
+        for rate in &mut samples {
+            let start = Instant::now();
+            for _ in 0..10 {
+                run();
+            }
+            *rate = 10.0 * size as f64 / 1048576.0 / start.elapsed().as_secs_f64();
+        }
+        samples.sort_by(f64::total_cmp);
+        println!("{name}: peak={bytes} B median={:.2} MiB/s", samples[3]);
+    };
+    time("decompress", whole, &mut || {
+        black_box(decompress(black_box(&input)).unwrap());
+    });
+    time("Scratch::decompress_into", into, &mut || {
+        scratch
+            .decompress_into(black_box(&input), black_box(&mut out))
+            .unwrap();
+    });
+    let mut direct = StreamingBloscDecoder::new(DecodeLimits::default());
+    let push_into = |d: &mut StreamingBloscDecoder, dst: &mut [u8]| {
+        d.reset();
+        for part in input.chunks(4096) {
+            d.push_into(part, dst).unwrap();
+        }
+        assert_eq!(d.finish().unwrap(), size);
+    };
+    out.fill(0);
+    let (_, _, direct_peak) = measure_allocs(|| push_into(&mut direct, &mut out));
+    assert_eq!(out, expected);
+    assert_eq!(direct_peak, direct.allocated_bytes());
+    assert_eq!(measure_allocs(|| push_into(&mut direct, &mut out)).1, 0);
+    time("push_into", direct_peak, &mut || {
+        push_into(&mut direct, black_box(&mut out))
+    });
+    time("push", peak, &mut || stream(&mut decoder, false));
+}
+
+#[test]
+fn streaming_reuses_table_and_fragment_buffers() {
+    use blosc_decode::StreamingBloscDecoder;
+    let input = include_bytes!("fixtures/blosc_reference/lz4_bitshuffle_i4_19387_bs65536.blosc");
+    let mut d = StreamingBloscDecoder::new(DecodeLimits::default());
+    let mut run = || {
+        d.reset();
+        for part in input.chunks(37) {
+            d.push(part, |_, _| Ok(())).unwrap();
+        }
+        d.finish().unwrap()
+    };
+    let n = run();
+    assert_eq!(measure_allocs(run), (n, 0, 0));
+}

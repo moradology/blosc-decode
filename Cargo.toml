@@ -19,6 +19,7 @@ include = [
     "/README.md",
     "/src/lib.rs",
     "/src/blosc.rs",
+    "/src/blosc/stream.rs",
     "/src/error.rs",
     "/src/lz4.rs",
     "/src/shuffle.rs",
