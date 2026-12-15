@@ -839,43 +839,33 @@ const ZSTD_KANI_LONG_ML_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::ML_M
     }; 1 << ML_MAX_LOG]
 };
 
-/// Mixed 1-symbol Huffman table cycling `nb_bits` across `1`, `6`, and `11`.
+/// Constant 1-symbol Huffman tables covering boundary `nb_bits` (`1`, `6`, `11`).
+/// Selecting among constant tables avoids a 2048-way symbolic array mux per lookup in CBMC
+/// while still verifying all 3 widths across multiple batch iterations.
 #[cfg(all(feature = "zstd", feature = "simd"))]
-const HUF_KANI_X1_TABLE: [u16; crate::zstd::HUF_TABLE_SIZE] = {
-    use crate::zstd::HUF_TABLE_SIZE;
-    let mut t = [0u16; HUF_TABLE_SIZE];
-    let mut i = 0;
-    while i < HUF_TABLE_SIZE {
-        let nb = match i % 3 {
-            0 => 1u16,
-            1 => 6u16,
-            _ => 11u16,
-        };
-        t[i] = ((0x41u16 + (i % 26) as u16) << 8) | nb;
-        i += 1;
-    }
-    t
-};
+const HUF_KANI_X1_T1: [u16; crate::zstd::HUF_TABLE_SIZE] =
+    [(0x41u16 << 8) | 1; crate::zstd::HUF_TABLE_SIZE];
+#[cfg(all(feature = "zstd", feature = "simd"))]
+const HUF_KANI_X1_T6: [u16; crate::zstd::HUF_TABLE_SIZE] =
+    [(0x42u16 << 8) | 6; crate::zstd::HUF_TABLE_SIZE];
+#[cfg(all(feature = "zstd", feature = "simd"))]
+const HUF_KANI_X1_T11: [u16; crate::zstd::HUF_TABLE_SIZE] =
+    [(0x43u16 << 8) | 11; crate::zstd::HUF_TABLE_SIZE];
 
-/// Mixed 2-symbol Huffman table cycling `(count, nb_bits)` across `(1, 1)`, `(1, 11)`,
-/// `(2, 2)`, and `(2, 11)`.
+/// Constant 2-symbol Huffman tables covering boundary `(count, nb_bits)` pairs:
+/// `(1, 1)`, `(1, 11)`, `(2, 2)`, and `(2, 11)`.
 #[cfg(all(feature = "zstd", feature = "simd"))]
-const HUF_KANI_X2_TABLE: [u32; crate::zstd::HUF_TABLE_SIZE] = {
-    use crate::zstd::HUF_TABLE_SIZE;
-    let mut t = [0u32; HUF_TABLE_SIZE];
-    let mut i = 0;
-    while i < HUF_TABLE_SIZE {
-        let (cnt, nb) = match i & 3 {
-            0 => (1u32, 1u32),
-            1 => (1u32, 11u32),
-            2 => (2u32, 2u32),
-            _ => (2u32, 11u32),
-        };
-        t[i] = (cnt << 24) | (0x43u32 << 16) | (0x42u32 << 8) | nb;
-        i += 1;
-    }
-    t
-};
+const HUF_KANI_X2_C1_B1: [u32; crate::zstd::HUF_TABLE_SIZE] =
+    [(1u32 << 24) | (0x42u32 << 8) | 1; crate::zstd::HUF_TABLE_SIZE];
+#[cfg(all(feature = "zstd", feature = "simd"))]
+const HUF_KANI_X2_C1_B11: [u32; crate::zstd::HUF_TABLE_SIZE] =
+    [(1u32 << 24) | (0x42u32 << 8) | 11; crate::zstd::HUF_TABLE_SIZE];
+#[cfg(all(feature = "zstd", feature = "simd"))]
+const HUF_KANI_X2_C2_B2: [u32; crate::zstd::HUF_TABLE_SIZE] =
+    [(2u32 << 24) | (0x43u32 << 16) | (0x42u32 << 8) | 2; crate::zstd::HUF_TABLE_SIZE];
+#[cfg(all(feature = "zstd", feature = "simd"))]
+const HUF_KANI_X2_C2_B11: [u32; crate::zstd::HUF_TABLE_SIZE] =
+    [(2u32 << 24) | (0x43u32 << 16) | (0x42u32 << 8) | 11; crate::zstd::HUF_TABLE_SIZE];
 
 /// Executes real `zstd::simd::execute_sequences_avx2::<true, false>` (`HAS_LIT_SLACK = true`)
 /// across 2 consecutive sequences (so iteration 0's FSE transitions index iteration 1's tables),
@@ -1108,7 +1098,13 @@ fn kani_zstd_execute_sequences_avx2_long_bits() {
 fn kani_zstd_huf_decode_4streams_x1_avx2() {
     use crate::zstd::simd::huf_decode_4streams_x1_avx2;
 
-    let table = &HUF_KANI_X1_TABLE;
+    let kind: u8 = kani::any();
+    kani::assume(kind < 3);
+    let table = match kind {
+        0 => &HUF_KANI_X1_T1,
+        1 => &HUF_KANI_X1_T6,
+        _ => &HUF_KANI_X1_T11,
+    };
 
     let in0 = [0xA5u8; 24];
     let in1 = [0x5Au8; 24];
@@ -1181,7 +1177,14 @@ fn kani_zstd_huf_decode_4streams_x1_avx2() {
 fn kani_zstd_huf_decode_4streams_x2_avx2() {
     use crate::zstd::simd::huf_decode_4streams_x2_avx2;
 
-    let x2_table = &HUF_KANI_X2_TABLE;
+    let kind: u8 = kani::any();
+    kani::assume(kind < 4);
+    let x2_table = match kind {
+        0 => &HUF_KANI_X2_C1_B1,
+        1 => &HUF_KANI_X2_C1_B11,
+        2 => &HUF_KANI_X2_C2_B2,
+        _ => &HUF_KANI_X2_C2_B11,
+    };
 
     let in0 = [0xA5u8; 24];
     let in1 = [0x5Au8; 24];
@@ -1763,7 +1766,13 @@ fn kani_zstd_execute_sequences_neon_long_bits() {
 fn kani_zstd_huf_decode_4streams_x1_neon() {
     use crate::zstd::simd_neon::huf_decode_4streams_x1_neon;
 
-    let table = &HUF_KANI_X1_TABLE;
+    let kind: u8 = kani::any();
+    kani::assume(kind < 3);
+    let table = match kind {
+        0 => &HUF_KANI_X1_T1,
+        1 => &HUF_KANI_X1_T6,
+        _ => &HUF_KANI_X1_T11,
+    };
 
     let in0 = [0xA5u8; 24];
     let in1 = [0x5Au8; 24];
@@ -1831,7 +1840,14 @@ fn kani_zstd_huf_decode_4streams_x1_neon() {
 fn kani_zstd_huf_decode_4streams_x2_neon() {
     use crate::zstd::simd_neon::huf_decode_4streams_x2_neon;
 
-    let x2_table = &HUF_KANI_X2_TABLE;
+    let kind: u8 = kani::any();
+    kani::assume(kind < 4);
+    let x2_table = match kind {
+        0 => &HUF_KANI_X2_C1_B1,
+        1 => &HUF_KANI_X2_C1_B11,
+        2 => &HUF_KANI_X2_C2_B2,
+        _ => &HUF_KANI_X2_C2_B11,
+    };
 
     let in0 = [0xA5u8; 24];
     let in1 = [0x5Au8; 24];
@@ -2430,7 +2446,13 @@ fn kani_zstd_execute_sequences_wasm128_long_bits() {
 fn kani_zstd_huf_decode_4streams_x1_wasm128() {
     use crate::zstd::simd_wasm128::huf_decode_4streams_x1_wasm128;
 
-    let table = &HUF_KANI_X1_TABLE;
+    let kind: u8 = kani::any();
+    kani::assume(kind < 3);
+    let table = match kind {
+        0 => &HUF_KANI_X1_T1,
+        1 => &HUF_KANI_X1_T6,
+        _ => &HUF_KANI_X1_T11,
+    };
 
     let in0 = [0xA5u8; 24];
     let in1 = [0x5Au8; 24];
@@ -2498,7 +2520,14 @@ fn kani_zstd_huf_decode_4streams_x1_wasm128() {
 fn kani_zstd_huf_decode_4streams_x2_wasm128() {
     use crate::zstd::simd_wasm128::huf_decode_4streams_x2_wasm128;
 
-    let x2_table = &HUF_KANI_X2_TABLE;
+    let kind: u8 = kani::any();
+    kani::assume(kind < 4);
+    let x2_table = match kind {
+        0 => &HUF_KANI_X2_C1_B1,
+        1 => &HUF_KANI_X2_C1_B11,
+        2 => &HUF_KANI_X2_C2_B2,
+        _ => &HUF_KANI_X2_C2_B11,
+    };
 
     let in0 = [0xA5u8; 24];
     let in1 = [0x5Au8; 24];
