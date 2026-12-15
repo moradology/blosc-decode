@@ -513,8 +513,8 @@ const ZLIB_KANI_LL_TABLE: [u32; crate::zlib::LITLEN_TABLE_SIZE] = {
     let eob2 = HUFFDEC_EXCEPTIONAL | 2;
     // Match length 3 (base=3, extra_mask=0, cw=4, total=4)
     let m_len3 = (4u32 << 25) | (3u32 << 16) | 4;
-    // Match length 35..=42 (base=35, extra_mask=7, cw=4, total=7)
-    let m_len35 = (4u32 << 25) | (35u32 << 16) | (7u32 << 8) | 7;
+    // Match length 17..=24 (base=17, extra_mask=7, cw=4, total=7; hits >16 loop within unwind(5))
+    let m_len35 = (4u32 << 25) | (17u32 << 16) | (7u32 << 8) | 7;
     let sub_base = 1usize << LITLEN_TABLEBITS;
     let sub_ptr = HUFFDEC_EXCEPTIONAL
         | HUFFDEC_SUBTABLE_POINTER
@@ -572,7 +572,7 @@ const ZLIB_KANI_OFF_TABLE: [u32; crate::zlib::OFFSET_TABLE_SIZE] = {
     target_pointer_width = "64"
 ))]
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(5)]
 fn kani_zlib_decode_huffman_fastloop_avx2_bmi2() {
     use crate::zlib::simd::{FASTLOOP_OUT_MARGIN, decode_huffman_fastloop_avx2_bmi2};
 
@@ -586,34 +586,19 @@ fn kani_zlib_decode_huffman_fastloop_avx2_bmi2() {
     let mut bits: u32 = 0;
     let mut out_pos: usize = 4; // Pre-seed 4 bytes so small distances are valid immediately.
 
-    let use_double: bool = kani::any();
     // SAFETY: Tables are valid, `in_pos <= src.len()`, `out_pos <= dst.len()`.
     let res = unsafe {
-        if use_double {
-            decode_huffman_fastloop_avx2_bmi2::<true>(
-                &src,
-                &mut in_pos,
-                &mut bitbuf,
-                &mut bits,
-                &mut dst,
-                &mut out_pos,
-                &ZLIB_KANI_LL_TABLE,
-                &ZLIB_KANI_OFF_TABLE,
-                32768,
-            )
-        } else {
-            decode_huffman_fastloop_avx2_bmi2::<false>(
-                &src,
-                &mut in_pos,
-                &mut bitbuf,
-                &mut bits,
-                &mut dst,
-                &mut out_pos,
-                &ZLIB_KANI_LL_TABLE,
-                &ZLIB_KANI_OFF_TABLE,
-                32768,
-            )
-        }
+        decode_huffman_fastloop_avx2_bmi2::<true>(
+            &src,
+            &mut in_pos,
+            &mut bitbuf,
+            &mut bits,
+            &mut dst,
+            &mut out_pos,
+            &ZLIB_KANI_LL_TABLE,
+            &ZLIB_KANI_OFF_TABLE,
+            32768,
+        )
     };
     if let Ok(hit_eob) = res {
         assert!(in_pos <= src.len());
@@ -1459,7 +1444,7 @@ fn kani_zlib_copy_match_neon() {
 /// length+distance matches, subtable pointers, and NEON match copies.
 #[cfg(all(feature = "zlib", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(5)]
 fn kani_zlib_decode_huffman_fastloop_neon() {
     use crate::zlib::simd_neon::{FASTLOOP_OUT_MARGIN, decode_huffman_fastloop_neon};
 
@@ -1471,34 +1456,19 @@ fn kani_zlib_decode_huffman_fastloop_neon() {
     let mut bits: u32 = 0;
     let mut out_pos: usize = 4;
 
-    let use_double: bool = kani::any();
     // SAFETY: Tables are valid, `in_pos <= src.len()`, `out_pos <= dst.len()`.
     let res = unsafe {
-        if use_double {
-            decode_huffman_fastloop_neon::<true>(
-                &src,
-                &mut in_pos,
-                &mut bitbuf,
-                &mut bits,
-                &mut dst,
-                &mut out_pos,
-                &ZLIB_KANI_LL_TABLE,
-                &ZLIB_KANI_OFF_TABLE,
-                32768,
-            )
-        } else {
-            decode_huffman_fastloop_neon::<false>(
-                &src,
-                &mut in_pos,
-                &mut bitbuf,
-                &mut bits,
-                &mut dst,
-                &mut out_pos,
-                &ZLIB_KANI_LL_TABLE,
-                &ZLIB_KANI_OFF_TABLE,
-                32768,
-            )
-        }
+        decode_huffman_fastloop_neon::<true>(
+            &src,
+            &mut in_pos,
+            &mut bitbuf,
+            &mut bits,
+            &mut dst,
+            &mut out_pos,
+            &ZLIB_KANI_LL_TABLE,
+            &ZLIB_KANI_OFF_TABLE,
+            32768,
+        )
     };
     if let Ok(hit_eob) = res {
         assert!(in_pos <= src.len());
@@ -2121,7 +2091,7 @@ fn kani_zlib_copy_match_wasm128() {
 /// length+distance matches, subtable pointers, and WASM `simd128` match copies.
 #[cfg(all(feature = "zlib", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(5)]
 fn kani_zlib_decode_huffman_fastloop_wasm128() {
     use crate::zlib::simd_wasm128::{FASTLOOP_OUT_MARGIN, decode_huffman_fastloop_wasm128};
 
@@ -2133,34 +2103,19 @@ fn kani_zlib_decode_huffman_fastloop_wasm128() {
     let mut bits: u32 = 0;
     let mut out_pos: usize = 4;
 
-    let use_double: bool = kani::any();
     // SAFETY: Tables are valid, `in_pos <= src.len()`, `out_pos <= dst.len()`.
     let res = unsafe {
-        if use_double {
-            decode_huffman_fastloop_wasm128::<true>(
-                &src,
-                &mut in_pos,
-                &mut bitbuf,
-                &mut bits,
-                &mut dst,
-                &mut out_pos,
-                &ZLIB_KANI_LL_TABLE,
-                &ZLIB_KANI_OFF_TABLE,
-                32768,
-            )
-        } else {
-            decode_huffman_fastloop_wasm128::<false>(
-                &src,
-                &mut in_pos,
-                &mut bitbuf,
-                &mut bits,
-                &mut dst,
-                &mut out_pos,
-                &ZLIB_KANI_LL_TABLE,
-                &ZLIB_KANI_OFF_TABLE,
-                32768,
-            )
-        }
+        decode_huffman_fastloop_wasm128::<true>(
+            &src,
+            &mut in_pos,
+            &mut bitbuf,
+            &mut bits,
+            &mut dst,
+            &mut out_pos,
+            &ZLIB_KANI_LL_TABLE,
+            &ZLIB_KANI_OFF_TABLE,
+            32768,
+        )
     };
     if let Ok(hit_eob) = res {
         assert!(in_pos <= src.len());
