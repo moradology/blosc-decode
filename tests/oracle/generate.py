@@ -46,6 +46,7 @@ def main(out):
     os.makedirs(out, exist_ok=True)
     rng = random.Random(0xB10C)
     valid, lz4_rows, malformed = [], [], []
+    index = itertools.count()
     blosc.set_nthreads(1)
 
     def add(cname, fname, ts, bs, n, kind, clevel):
@@ -56,7 +57,7 @@ def main(out):
         finally:
             blosc.set_blocksize(0)
         assert blosc.decompress(frame) == raw, "reference does not round-trip itself"
-        name = f"{cname}_{fname}_t{ts}_bs{bs}_n{n}_{kind}_c{clevel}"
+        name = f"{next(index):05d}_{cname}_{fname}_t{ts}_bs{bs}_n{n}_{kind}_c{clevel}"
         write(out, name + ".blosc", frame)
         write(out, name + ".raw", raw)
         valid.append((name, name + ".blosc", name + ".raw"))
@@ -91,7 +92,7 @@ def main(out):
                 ok = 1
             except Exception:
                 ok = 0
-            name = f"mal_{base}_{k}"
+            name = f"{next(index):05d}_mal_{base}_{k}"
             write(out, name + ".blosc", bad)
             malformed.append((name, name + ".blosc", str(ok)))
 
@@ -101,10 +102,14 @@ def main(out):
             raw = payload(rng, kind, n)
             for mode, kw in [("default", {}), ("hc", {"mode": "high_compression", "compression": 9})]:
                 blk = lz4.block.compress(raw, store_size=False, **kw)
-                name = f"lz4raw_{mode}_{kind}_{n}"
+                name = f"{next(index):05d}_lz4raw_{mode}_{kind}_{n}"
                 write(out, name + ".lz4", blk)
                 write(out, name + ".raw", raw)
                 lz4_rows.append((name, name + ".lz4", name + ".raw"))
+
+    filenames = [path for row in valid + lz4_rows for path in row[1:]]
+    filenames.extend(row[1] for row in malformed)
+    assert len(set(filenames)) == len(filenames), "duplicate oracle fixture filename"
 
     for fn, rows in [("valid.tsv", valid), ("lz4.tsv", lz4_rows), ("malformed.tsv", malformed)]:
         with open(os.path.join(out, fn), "w") as f:
