@@ -13,7 +13,7 @@ Excluded from `Cargo.toml`'s `include` list so the published crate tarball stays
 
 ## Scope & trust boundary
 
-- **What this proves:** 113 named theorems (`0 sorry`, zero custom axioms) proving that the modeled arithmetic — wild-copy slack margins, FSE state transitions, Huffman sentinel/bit budgets, shuffle plane offsets, `u32` modulo-64 DEFLATE bit counters, and 32-bit/64-bit wrapping distance guards — holds for **all** input sizes, without Kani's finite buffer/unwind bounds.
+- **What this proves:** 111 named theorems (`0 sorry`, zero custom axioms) covering the arithmetic behind the `unsafe` SIMD kernels — wild-copy slack margins, FSE state transitions, Huffman sentinel/bit budgets, shuffle plane offsets, `u32` modulo-64 DEFLATE bit counters, and 32-bit/64-bit wrapping distance guards — for **all** input sizes, without Kani's finite buffer/unwind bounds.
 - **What this does not prove:** these files model the invariants directly in Lean; there is **no mechanical extraction or refinement proof** linking them to the Rust source, and neither Kani nor fuzzing compares Lean definitions against Rust. Kani ([`src/kani_proofs.rs`](../../src/kani_proofs.rs)) and differential fuzzing under AddressSanitizer provide independent checks on the compiled Rust implementation itself.
 
 ## Building & checking axioms

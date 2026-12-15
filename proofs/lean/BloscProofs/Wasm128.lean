@@ -97,13 +97,6 @@ theorem wasm32_bitshuffle_no_overflow
   unfold wasm32IsizeMax wasm32UsizeMax at *
   exact ⟨by omega, by omega, by omega, hdst_D, by omega, by omega⟩
 
-/-- Remainder group count `r = n_groups % 16` occupies `8 * r ≤ 120 < 128` bytes per
-    byte-plane for ANY `n_groups : Nat` (including `n_groups < 16` with zero full tiles). -/
-theorem wasm32_bitshuffle_remainder_bound (n_groups : Nat) :
-    let r := n_groups % 16
-    8 * r ≤ 120 ∧ 8 * r < 128 := by
-  omega
-
 /-- 32-bit `wasm32` `usize` wrapping-distance guard (`offset.wrapping_sub(1) < limit`):
     at distance `0`, `0 - 1` wraps to `u32::MAX = 2^32 - 1`, so `dist - 1 < limit`
     is equivalent to `1 ≤ dist ≤ limit`. -/

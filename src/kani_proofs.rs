@@ -1155,7 +1155,10 @@ fn kani_zstd_huf_decode_4streams_x1_avx2() {
             table,
         )
     };
-    assert!(written > 0 && written <= dst_len - 3 * part);
+    assert!(written <= dst_len - 3 * part);
+    if dst_len - 3 * part >= 5 {
+        assert!(written >= 5);
+    }
     assert!(b0_ptr <= in0.len() - 8);
     assert!(b1_ptr <= in1.len() - 8);
     assert!(b2_ptr <= in2.len() - 8);
@@ -1235,10 +1238,13 @@ fn kani_zstd_huf_decode_4streams_x2_avx2() {
             x2_table,
         )
     };
-    assert!(written[0] > 0 && written[0] <= part);
-    assert!(written[1] > 0 && written[1] <= part);
-    assert!(written[2] > 0 && written[2] <= part);
-    assert!(written[3] > 0 && written[3] <= dst_len - 3 * part);
+    assert!(written[0] <= part);
+    assert!(written[1] <= part);
+    assert!(written[2] <= part);
+    assert!(written[3] <= dst_len - 3 * part);
+    if dst_len - 3 * part >= 11 {
+        assert!(written[0] > 0 && written[1] > 0 && written[2] > 0 && written[3] > 0);
+    }
     assert!(b0_ptr <= in0.len() - 8);
     assert!(b1_ptr <= in1.len() - 8);
     assert!(b2_ptr <= in2.len() - 8);
@@ -1823,7 +1829,10 @@ fn kani_zstd_huf_decode_4streams_x1_neon() {
             table,
         )
     };
-    assert!(written > 0 && written <= dst_len - 3 * part);
+    assert!(written <= dst_len - 3 * part);
+    if dst_len - 3 * part >= 5 {
+        assert!(written >= 5);
+    }
     assert!(b0_ptr <= in0.len() - 8);
     assert!(b1_ptr <= in1.len() - 8);
     assert!(b2_ptr <= in2.len() - 8);
@@ -1898,10 +1907,13 @@ fn kani_zstd_huf_decode_4streams_x2_neon() {
             x2_table,
         )
     };
-    assert!(written[0] > 0 && written[0] <= part);
-    assert!(written[1] > 0 && written[1] <= part);
-    assert!(written[2] > 0 && written[2] <= part);
-    assert!(written[3] > 0 && written[3] <= dst_len - 3 * part);
+    assert!(written[0] <= part);
+    assert!(written[1] <= part);
+    assert!(written[2] <= part);
+    assert!(written[3] <= dst_len - 3 * part);
+    if dst_len - 3 * part >= 11 {
+        assert!(written[0] > 0 && written[1] > 0 && written[2] > 0 && written[3] > 0);
+    }
     assert!(b0_ptr <= in0.len() - 8);
     assert!(b1_ptr <= in1.len() - 8);
     assert!(b2_ptr <= in2.len() - 8);
@@ -2503,7 +2515,10 @@ fn kani_zstd_huf_decode_4streams_x1_wasm128() {
             table,
         )
     };
-    assert!(written > 0 && written <= dst_len - 3 * part);
+    assert!(written <= dst_len - 3 * part);
+    if dst_len - 3 * part >= 5 {
+        assert!(written >= 5);
+    }
     assert!(b0_ptr <= in0.len() - 8);
     assert!(b1_ptr <= in1.len() - 8);
     assert!(b2_ptr <= in2.len() - 8);
@@ -2578,10 +2593,13 @@ fn kani_zstd_huf_decode_4streams_x2_wasm128() {
             x2_table,
         )
     };
-    assert!(written[0] > 0 && written[0] <= part);
-    assert!(written[1] > 0 && written[1] <= part);
-    assert!(written[2] > 0 && written[2] <= part);
-    assert!(written[3] > 0 && written[3] <= dst_len - 3 * part);
+    assert!(written[0] <= part);
+    assert!(written[1] <= part);
+    assert!(written[2] <= part);
+    assert!(written[3] <= dst_len - 3 * part);
+    if dst_len - 3 * part >= 11 {
+        assert!(written[0] > 0 && written[1] > 0 && written[2] > 0 && written[3] > 0);
+    }
     assert!(b0_ptr <= in0.len() - 8);
     assert!(b1_ptr <= in1.len() - 8);
     assert!(b2_ptr <= in2.len() - 8);

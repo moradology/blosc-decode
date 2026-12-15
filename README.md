@@ -1,7 +1,7 @@
 # `blosc-decode`
 
 [![CI](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml/badge.svg)](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml)
-[![Lean 4](https://img.shields.io/badge/Lean%204-113%20theorems%20(0%20sorry)-blueviolet)](proofs/lean/)
+[![Lean 4](https://img.shields.io/badge/Lean%204-111%20theorems%20(0%20sorry)-blueviolet)](proofs/lean/)
 [![Kani](https://img.shields.io/badge/Kani-56%20harnesses-brightgreen)](src/kani_proofs.rs)
 
 Pure-Rust decoder for Blosc 1.x containers — the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs. Zero runtime dependencies, `#![forbid(unsafe_code)]` by default, `no_std + alloc` compatible, and builds for `wasm32-unknown-unknown`. An opt-in `simd` feature adds `x86_64` AVX2/BMI1/BMI2, `aarch64` NEON, and `wasm32` `simd128` kernels.
@@ -186,15 +186,14 @@ CI runs 56 Kani harnesses on the actual Rust code (with `#[cfg(kani)]` shims tha
 
 ### Lean 4 proves ([`proofs/lean/`](proofs/lean/))
 
-CI builds 113 Lean 4 theorems with zero `sorry`s, zero external dependencies, and only standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`), audited by `check_axioms.lean`. Because Lean works on arbitrary sizes, it covers the math behind the SIMD loops without Kani's buffer/loop caps:
+We covered the bounds and arithmetic behind all `unsafe` SIMD kernels in Lean 4 (111 theorems, zero `sorry`s, zero external dependencies, only standard Lean axioms `propext`, `Classical.choice`, `Quot.sound`, audited in CI by `check_axioms.lean`). Many of those are straightforward tile/offset bookkeeping; the non-trivial proofs are:
 
-- **Shuffle & bitshuffle tiling:** dividing buffers into 32-element (AVX2) or 16-element (NEON/`wasm128`) tiles keeps every full tile read/write and the scalar remainder (`8 * (G % 32) <= 248 < 256` or `8 * (G % 16) <= 120 < 128`, including `G < 16`) inside the input planes, output buffer, and stack scratch tile.
-- **DEFLATE bit-buffer & wild-copy margins:** `u32` wrapping subtraction of packed entries preserves the low-6-bit bit count (`(bits - entry) & 63 == (bits & 63) - (entry & 0xFF)`); every refill restores `56..=63` valid bits via `bits | 56` and advances by `((!bits) & 63) >> 3 <= 7` bytes; every modeled literal/length/distance path has enough bits without underflowing and keeps its post-match 8-byte refill load within 13 bytes of loop start (`<= 33`); and every match copy (including stores that overshoot the match length) stays inside the 354-byte output margin.
-- **Adler-32 chunk overflow limits:** for chunks up to 5,504 bytes (172 × 32-byte or 344 × 16-byte blocks), the modeled lane sums, horizontal sums, and unreduced `s2` stay below their 16-bit and 32-bit integer limits.
+- **DEFLATE bit-buffer & wild-copy margins:** `u32` wrapping subtraction of packed entries preserves the low-6-bit bit count (`(bits - entry) & 63 == (bits & 63) - (entry & 0xFF)`); every refill restores `56..=63` valid bits via `bits | 56` and advances by `((!bits) & 63) >> 3 <= 7` bytes; every modeled literal/length/distance path (including subtables) has enough bits without underflowing and keeps its post-match 8-byte refill load within 13 bytes of loop start (`<= 33`); and every match copy (including stores that overshoot the match length) stays inside the 354-byte output margin.
+- **Adler-32 chunk overflow limits:** for chunks up to 5,504 bytes (172 × 32-byte or 344 × 16-byte blocks), the modeled prefix-sum accumulators, lane sums, horizontal sums, and unreduced `s2` stay below their 16-bit and 32-bit integer limits.
 - **Zstd FSE table math:** for all 2,036 valid `(table_log, counter)` pairs (`0 <= L <= 9`), the packed `FSE_NEXT_LUT` formula matches the direct formula; starting from any valid state, any number of valid transitions stays `< 2^L` (so unmasked table reads stay in bounds); and the sequence backward-reload model preserves `br_bits <= 64` whenever another raw SIMD reload can run (`br_ptr >= 8`).
 - **Zstd 4-stream Huffman sentinel bit:** in a 64-bit word initialized with `word | 1`, an initial shift `<= 7` followed by 5 table shifts `<= 11` keeps the sentinel bit below the 11-bit lookup window through step 4 (`51 < 53`) and inside the register through step 5 (`62 < 64`), so `trailing_zeros()` recovers the exact consumed bits and moves the input cursor back by at most 7 bytes.
-- **Zstd sequence & distance guards:** `dist.wrapping_sub(1) < limit` on 64-bit and 32-bit unsigned integers is equivalent to `1 <= dist <= limit` (rejecting `dist == 0`); overlapping vector match reads stay within already-written bytes; and literal/match wild copies stay inside the 64-byte output slack.
-- **WebAssembly 32-bit `usize` bounds:** for slices up to `isize::MAX` (`2^31 - 1`), selected shuffle/bitshuffle offsets, Adler-32 chunk offsets, and RFC 8878 sequence length additions (`lit_len <= 131,071`, `match_len <= 131,074`) do not wrap a 32-bit `usize`.
+- **Zstd & DEFLATE wrapping distance guards and overlapping copies:** `dist.wrapping_sub(1) < limit` on 64-bit and 32-bit unsigned integers is equivalent to `1 <= dist <= limit` (rejecting `dist == 0`); overlapping vector match reads stay within already-written bytes; and zstd literal/match wild copies stay inside the 64-byte output slack.
+- **WebAssembly 32-bit `usize` non-overflow:** for slices up to `isize::MAX` (`2^31 - 1`), RFC 8878 sequence length additions (`lit_len <= 131,071`, `match_len <= 131,074`) and modeled SIMD offsets do not wrap a 32-bit `usize`.
 
 **Lean limits:** Lean proves properties of standalone mathematical formulas, **not** the Rust source code directly. There is no mechanical extraction or refinement proof—if the Rust implementation drifts from a modeled formula, Lean will not detect it.
 
