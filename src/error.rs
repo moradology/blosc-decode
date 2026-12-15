@@ -154,8 +154,8 @@ pub enum Unsupported {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Self::InvalidHeader(e) => write!(f, "invalid blosc header: {e}"),
-            Self::Unsupported(e) => write!(f, "unsupported blosc feature: {e}"),
+            Self::InvalidHeader(_) => f.write_str("invalid blosc header"),
+            Self::Unsupported(_) => f.write_str("unsupported blosc feature"),
             Self::Corrupt {
                 block: Some(block),
                 reason,
@@ -198,7 +198,7 @@ impl fmt::Display for Error {
                 f,
                 "scratch buffer too small (need {needed} bytes, got {got})"
             ),
-            Self::Lz4(e) => write!(f, "raw lz4 decode failed: {e}"),
+            Self::Lz4(_) => f.write_str("raw lz4 decode failed"),
             Self::InvalidArgument(what) => write!(f, "invalid argument: {what}"),
         }
     }
@@ -242,7 +242,16 @@ impl fmt::Display for Unsupported {
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidHeader(e) => Some(e),
+            Self::Unsupported(e) => Some(e),
+            Self::Lz4(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl core::error::Error for HeaderError {}
 impl core::error::Error for Unsupported {}
@@ -262,5 +271,106 @@ impl From<Unsupported> for Error {
 impl From<crate::lz4::Error> for Error {
     fn from(e: crate::lz4::Error) -> Self {
         Self::Lz4(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lz4;
+    use alloc::string::ToString;
+    use core::error::Error as _;
+
+    #[test]
+    fn wrapped_errors_expose_their_source() {
+        let header = HeaderError::Truncated { len: 7 };
+        let unsupported = Unsupported::FormatVersion(3);
+        let malformed = lz4::Error::Malformed;
+
+        assert_eq!(
+            Error::InvalidHeader(header)
+                .source()
+                .unwrap()
+                .downcast_ref::<HeaderError>(),
+            Some(&header)
+        );
+        assert_eq!(
+            Error::Unsupported(unsupported)
+                .source()
+                .unwrap()
+                .downcast_ref::<Unsupported>(),
+            Some(&unsupported)
+        );
+        assert_eq!(
+            Error::Lz4(malformed)
+                .source()
+                .unwrap()
+                .downcast_ref::<lz4::Error>(),
+            Some(&malformed)
+        );
+    }
+
+    #[test]
+    fn leaf_errors_have_no_source() {
+        for error in [
+            Error::Corrupt {
+                block: None,
+                reason: "bad offset",
+            },
+            Error::Codec {
+                compressor: Compressor::Lz4,
+                block: 0,
+                reason: "bad stream",
+            },
+            Error::OutOfPrefix {
+                block: 1,
+                available: 16,
+            },
+            Error::DecodedLimitExceeded {
+                declared: 2,
+                limit: 1,
+            },
+            Error::WorkingLimitExceeded {
+                required: 2,
+                limit: 1,
+            },
+            Error::BlockOutOfRange {
+                index: 1,
+                nblocks: 1,
+            },
+            Error::OutputTooSmall { needed: 2, got: 1 },
+            Error::ScratchTooSmall { needed: 2, got: 1 },
+            Error::InvalidArgument("bad size"),
+        ] {
+            assert!(error.source().is_none(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn display_keeps_context_separate_from_source() {
+        for (error, context, cause) in [
+            (
+                Error::InvalidHeader(HeaderError::ZeroTypesize),
+                "invalid blosc header",
+                "typesize is 0",
+            ),
+            (
+                Error::Unsupported(Unsupported::Snappy),
+                "unsupported blosc feature",
+                "snappy sub-codec",
+            ),
+            (
+                Error::Lz4(lz4::Error::Malformed),
+                "raw lz4 decode failed",
+                "malformed LZ4 block",
+            ),
+        ] {
+            assert_eq!(error.to_string(), context);
+            assert_eq!(error.source().unwrap().to_string(), cause);
+        }
+        assert_eq!(
+            Error::InvalidArgument("bad size").to_string(),
+            "invalid argument: bad size"
+        );
     }
 }
