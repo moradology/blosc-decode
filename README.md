@@ -1,7 +1,7 @@
 # `blosc-decode`
 
 [![CI](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml/badge.svg)](https://github.com/moradology/blosc-decode/actions/workflows/ci.yml)
-[![Lean 4](https://img.shields.io/badge/Lean%204-111%20theorems%20(0%20sorry)-blueviolet)](proofs/lean/)
+[![Lean 4](https://img.shields.io/badge/Lean%204-111%20theorems%20(0%20sorry)-blueviolet)](https://github.com/moradology/blosc-decode/tree/main/proofs/lean/)
 [![Kani](https://img.shields.io/badge/Kani-56%20harnesses-brightgreen)](src/kani_proofs.rs)
 
 Pure-Rust decoder for Blosc 1.x containers — the format written by `c-blosc`, `numcodecs.Blosc`, and Zarr v2/v3 `blosc` codecs. Zero runtime dependencies, `#![forbid(unsafe_code)]` by default, `no_std + alloc` compatible, and builds for `wasm32-unknown-unknown`. An opt-in `simd` feature adds `x86_64` AVX2/BMI1/BMI2, `aarch64` NEON, and `wasm32` `simd128` kernels.
@@ -16,7 +16,7 @@ Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
 ```toml
 [dependencies]
-blosc-decode = "0.1"
+blosc-decode = "0.2"
 ```
 
 ```rust
@@ -140,16 +140,22 @@ MSRV: Rust 1.88. CI covers stable, 1.88, `ubuntu-24.04-arm`, `wasm32-unknown-unk
 
 With the default `zstd` feature:
 
-```rust,ignore
+```rust
+# #[cfg(not(feature = "zstd"))]
+# fn main() {}
+# #[cfg(feature = "zstd")]
 use blosc_decode::zstd::{self, ZstdScratch};
 
+# #[cfg(feature = "zstd")]
 fn main() -> Result<(), zstd::Error> {
     // A frame declaring a 5-byte content size: a raw block "hi", then an RLE block "!!!".
     let frame = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 5, 0x10, 0, 0, b'h', b'i', 0x1B, 0, 0, b'!'];
     const MAX_WINDOW: usize = 8 << 20; // reject frames that declare a larger window
+    const MAX_OUTPUT: usize = 16 << 20; // limit output to 16 MiB
 
     let size = zstd::validate_frame_header(&frame, MAX_WINDOW)?.content_size().unwrap_or(0);
-    let mut out = vec![0u8; size as usize];
+    let size = usize::try_from(size).ok().filter(|&n| n <= MAX_OUTPUT).ok_or(zstd::Error::OutputTooSmall)?;
+    let mut out = vec![0u8; size];
     let mut scratch = ZstdScratch::new(); // reuse across frames: no allocations once warm
     let n = zstd::decompress_into(&frame, &mut out, MAX_WINDOW, &mut scratch)?;
     assert_eq!(&out[..n], b"hi!!!");
@@ -184,7 +190,7 @@ CI runs 56 Kani harnesses on the actual Rust code (with `#[cfg(kani)]` shims tha
 
 **Kani limits:** all 56 harnesses run on 64-bit `x86_64` (so `wasm128` is not symbolically executed with 32-bit `usize`), buffers and loop counts are finite, and the fastloop/sequence harnesses use synthetic valid tables rather than running the full table builders.
 
-### Lean 4 proves ([`proofs/lean/`](proofs/lean/))
+### Lean 4 proves ([`proofs/lean/`](https://github.com/moradology/blosc-decode/tree/main/proofs/lean/))
 
 We covered the bounds and arithmetic behind all `unsafe` SIMD kernels in Lean 4 (111 theorems, zero `sorry`s, zero external dependencies, only standard Lean axioms `propext`, `Classical.choice`, `Quot.sound`, audited in CI by `check_axioms.lean`). Many of those are straightforward tile/offset bookkeeping; the non-trivial proofs are:
 
@@ -203,7 +209,7 @@ We covered the bounds and arithmetic behind all `unsafe` SIMD kernels in Lean 4 
 - **Full end-to-end safety:** neither proves that the Rust Huffman/FSE table builders always emit the table invariants assumed by the fastloops, or that every public API call upholds every internal precondition.
 - **Compiler & hardware:** neither verifies LLVM codegen or CPU instruction execution.
 
-### Differential testing & fuzzing ([`fuzz/`](fuzz/README.md))
+### Differential testing & fuzzing ([`fuzz/`](https://github.com/moradology/blosc-decode/blob/main/fuzz/README.md))
 - Unit, integration, and oracle tests compare decoded output and rejection behavior against `c-blosc`, `libzstd`, `ruzstd`, `flate2`/`zlib`, and `lz4` 1.10.0.
 - Nine `libFuzzer` + AddressSanitizer targets run in CI (`fuzz-smoke`), including differential fuzzing against C `libzstd`, `ruzstd`, `zlib`, `gzip`, `lz4`, and scalar `shuffle`/`bitshuffle` references under `--features simd`.
 
@@ -223,4 +229,4 @@ Every intentional disagreement between `blosc-decode` and a C reference oracle i
 
 [MIT](LICENSE). See [NOTICE](NOTICE) for attribution of the Blosc format (c-blosc, BSD-3-Clause).
 
-Maintainers: see [RELEASING.md](RELEASING.md) for release verification.
+Maintainers: see [RELEASING.md](https://github.com/moradology/blosc-decode/blob/main/RELEASING.md) for release verification.
