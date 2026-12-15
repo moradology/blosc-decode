@@ -6,4 +6,6 @@ cd "$(dirname "$0")/../.."
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 uv run --no-project --with blosc==1.11.3 --with lz4==4.4.4 python -I tests/oracle/generate.py "$dir"
-BLOSC_ORACLE_DIR=$dir cargo test --test oracle -- --nocapture "$@"
+export BLOSC_ORACLE_DIR="$dir"
+cargo test --test oracle -- --nocapture "$@"
+cargo test --test oracle --features simd -- --nocapture "$@"
