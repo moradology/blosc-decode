@@ -22,10 +22,7 @@
 //! const MAX_OUTPUT: usize = 16 << 20; // limit output to 16 MiB
 //!
 //! let size = zstd::validate_frame_header(&frame, MAX_WINDOW)?.content_size().unwrap_or(0);
-//! let size = usize::try_from(size).map_err(|_| zstd::Error::OutputTooSmall)?;
-//! if size > MAX_OUTPUT {
-//!     return Err(zstd::Error::OutputTooSmall);
-//! }
+//! let size = usize::try_from(size).ok().filter(|&n| n <= MAX_OUTPUT).ok_or(zstd::Error::OutputTooSmall)?;
 //! let mut out = vec![0u8; size];
 //! let mut scratch = ZstdScratch::new(); // reuse across frames: no allocations once warm
 //! let n = zstd::decompress_into(&frame, &mut out, MAX_WINDOW, &mut scratch)?;
