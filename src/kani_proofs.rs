@@ -86,8 +86,11 @@ fn kani_zlib_litlen_entry_packing() {
             && base <= LITLEN_TABLE_SIZE
             && base + (1usize << sb) <= LITLEN_TABLE_SIZE,
     );
-    let sub_entry =
-        HUFFDEC_EXCEPTIONAL | HUFFDEC_SUBTABLE_POINTER | ((base as u32) << 16) | (sb << 8);
+    let sub_entry = HUFFDEC_EXCEPTIONAL
+        | HUFFDEC_SUBTABLE_POINTER
+        | ((base as u32) << 16)
+        | (sb << 8)
+        | (LITLEN_TABLEBITS as u32);
     let sub_start = ((sub_entry >> 16) & 0x1FFF) as usize;
     let sub_bits = (sub_entry >> 8) & 0xF;
     let raw: u64 = kani::any();
@@ -133,7 +136,8 @@ fn kani_zlib_offset_entry_packing() {
             && base <= OFFSET_TABLE_SIZE
             && base + (1usize << sb) <= OFFSET_TABLE_SIZE,
     );
-    let sub_entry = OFFSET_SUBTABLE_POINTER | ((base as u32) << 16) | (sb << 8);
+    let sub_entry =
+        OFFSET_SUBTABLE_POINTER | ((base as u32) << 16) | (sb << 8) | (OFFSET_TABLEBITS as u32);
     assert!((sub_entry as i32) < 0);
     let sub_start = ((sub_entry >> 16) & 0x7FFF) as usize;
     let sub_bits = (sub_entry >> 8) & 0xF;
@@ -512,8 +516,11 @@ const ZLIB_KANI_LL_TABLE: [u32; crate::zlib::LITLEN_TABLE_SIZE] = {
     // Match length 35..=42 (base=35, extra_mask=7, cw=4, total=7)
     let m_len35 = (4u32 << 25) | (35u32 << 16) | (7u32 << 8) | 7;
     let sub_base = 1usize << LITLEN_TABLEBITS;
-    let sub_ptr =
-        HUFFDEC_EXCEPTIONAL | HUFFDEC_SUBTABLE_POINTER | ((sub_base as u32) << 16) | (2u32 << 8);
+    let sub_ptr = HUFFDEC_EXCEPTIONAL
+        | HUFFDEC_SUBTABLE_POINTER
+        | ((sub_base as u32) << 16)
+        | (2u32 << 8)
+        | (LITLEN_TABLEBITS as u32);
 
     let mut t = [lit_a; LITLEN_TABLE_SIZE];
     t[0] = eob4;
@@ -540,7 +547,10 @@ const ZLIB_KANI_OFF_TABLE: [u32; crate::zlib::OFFSET_TABLE_SIZE] = {
     // dist = 17..=24 (16..32 branch)
     let d17 = (17u32 << 16) | (3u32 << 12) | (4u32 << 8) | 7;
     let osub_base = 1usize << OFFSET_TABLEBITS;
-    let osub_ptr = OFFSET_SUBTABLE_POINTER | ((osub_base as u32) << 16) | (1u32 << 8);
+    let osub_ptr = OFFSET_SUBTABLE_POINTER
+        | ((osub_base as u32) << 16)
+        | (1u32 << 8)
+        | (OFFSET_TABLEBITS as u32);
 
     let mut t = [d1; OFFSET_TABLE_SIZE];
     t[1] = d3;
@@ -566,8 +576,9 @@ const ZLIB_KANI_OFF_TABLE: [u32; crate::zlib::OFFSET_TABLE_SIZE] = {
 fn kani_zlib_decode_huffman_fastloop_avx2_bmi2() {
     use crate::zlib::simd::{FASTLOOP_OUT_MARGIN, decode_huffman_fastloop_avx2_bmi2};
 
-    // `src.len() == 36 > FASTLOOP_IN_MARGIN (32)` so `in_fast_limit == 4` (1-2 fastloop iters).
-    let src: [u8; 36] = kani::any();
+    // `src.len() == 40`: `in_fast_limit == 8`, so after the initial 7-byte refill (`in_ptr == 7`),
+    // `in_ptr < in_fast_limit` is true and the fastloop body executes on every symbolic trace.
+    let src: [u8; 40] = kani::any();
     let mut dst = [0u8; FASTLOOP_OUT_MARGIN + 20];
 
     let mut in_pos: usize = 0;
@@ -604,11 +615,20 @@ fn kani_zlib_decode_huffman_fastloop_avx2_bmi2() {
             )
         }
     };
-    if res.is_ok() {
+    if let Ok(hit_eob) = res {
         assert!(in_pos <= src.len());
         assert!(out_pos <= dst.len());
         assert!(bits <= 63);
+        if !hit_eob {
+            assert!(out_pos > 4);
+        }
     }
+    kani::cover!(res == Ok(true), "avx2 fastloop reaches EOB");
+    kani::cover!(
+        res == Ok(false) && out_pos > 4,
+        "avx2 fastloop decodes bytes"
+    );
+    kani::cover!(res.is_err(), "avx2 fastloop rejects invalid distance");
 }
 
 // ============================================================================
@@ -628,17 +648,35 @@ fn kani_zlib_decode_huffman_fastloop_avx2_bmi2() {
 fn kani_zstd_copy_literals_long_avx2() {
     let rem: usize = kani::any();
     kani::assume((1..=128).contains(&rem));
-    let exact_cap = rem.div_ceil(32) * 32;
-    let src = [0x77u8; 128];
-    let mut dst = [0u8; 128];
-    // SAFETY: Both `&src[..exact_cap]` and `&mut dst[..exact_cap]` have `rem.div_ceil(32) * 32`
-    // non-overlapping bytes.
-    unsafe {
-        crate::zstd::simd::copy_literals_long_avx2(
-            src[..exact_cap].as_ptr(),
-            dst[..exact_cap].as_mut_ptr(),
-            rem,
-        );
+    // Use exact `rem.div_ceil(32) * 32`-byte backing allocations so Kani checks the true boundary.
+    if rem <= 32 {
+        let src = [0x77u8; 32];
+        let mut dst = [0u8; 32];
+        // SAFETY: Both buffers have exactly 32 non-overlapping bytes (`rem <= 32`).
+        unsafe {
+            crate::zstd::simd::copy_literals_long_avx2(src.as_ptr(), dst.as_mut_ptr(), rem);
+        }
+    } else if rem <= 64 {
+        let src = [0x77u8; 64];
+        let mut dst = [0u8; 64];
+        // SAFETY: Both buffers have exactly 64 non-overlapping bytes (`rem <= 64`).
+        unsafe {
+            crate::zstd::simd::copy_literals_long_avx2(src.as_ptr(), dst.as_mut_ptr(), rem);
+        }
+    } else if rem <= 96 {
+        let src = [0x77u8; 96];
+        let mut dst = [0u8; 96];
+        // SAFETY: Both buffers have exactly 96 non-overlapping bytes (`rem <= 96`).
+        unsafe {
+            crate::zstd::simd::copy_literals_long_avx2(src.as_ptr(), dst.as_mut_ptr(), rem);
+        }
+    } else {
+        let src = [0x77u8; 128];
+        let mut dst = [0u8; 128];
+        // SAFETY: Both buffers have exactly 128 non-overlapping bytes (`rem <= 128`).
+        unsafe {
+            crate::zstd::simd::copy_literals_long_avx2(src.as_ptr(), dst.as_mut_ptr(), rem);
+        }
     }
 }
 
@@ -765,9 +803,83 @@ const ZSTD_KANI_ML_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::ML_MAX_LO
     t
 };
 
+#[cfg(all(feature = "zstd", feature = "simd"))]
+const ZSTD_KANI_LONG_LL_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::LL_MAX_LOG] = {
+    use crate::zstd::{LL_MAX_LOG, SeqFseEntry};
+    // `nb_add_bits = 6` -> `lit_len` in `0..=63`; combined with ML (6) + OF (20) = 32 > 31.
+    [SeqFseEntry {
+        base_value: 0,
+        next_state: 0,
+        nb_add_bits: 6,
+        nb_bits: 2,
+    }; 1 << LL_MAX_LOG]
+};
+
+#[cfg(all(feature = "zstd", feature = "simd"))]
+const ZSTD_KANI_LONG_OF_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::OF_MAX_LOG] = {
+    use crate::zstd::{OF_MAX_LOG, SeqFseEntry};
+    // `nb_add_bits = 20` -> `offset_value` in `1..=1_048_576`; triggers `total_add > 31` long-bit path.
+    [SeqFseEntry {
+        base_value: 1,
+        next_state: 0,
+        nb_add_bits: 20,
+        nb_bits: 2,
+    }; 1 << OF_MAX_LOG]
+};
+
+#[cfg(all(feature = "zstd", feature = "simd"))]
+const ZSTD_KANI_LONG_ML_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::ML_MAX_LOG] = {
+    use crate::zstd::{ML_MAX_LOG, SeqFseEntry};
+    // `nb_add_bits = 6` -> `match_len` in `3..=66`.
+    [SeqFseEntry {
+        base_value: 3,
+        next_state: 0,
+        nb_add_bits: 6,
+        nb_bits: 2,
+    }; 1 << ML_MAX_LOG]
+};
+
+/// Mixed 1-symbol Huffman table cycling `nb_bits` across `1`, `6`, and `11`.
+#[cfg(all(feature = "zstd", feature = "simd"))]
+const HUF_KANI_X1_TABLE: [u16; crate::zstd::HUF_TABLE_SIZE] = {
+    use crate::zstd::HUF_TABLE_SIZE;
+    let mut t = [0u16; HUF_TABLE_SIZE];
+    let mut i = 0;
+    while i < HUF_TABLE_SIZE {
+        let nb = match i % 3 {
+            0 => 1u16,
+            1 => 6u16,
+            _ => 11u16,
+        };
+        t[i] = ((0x41u16 + (i % 26) as u16) << 8) | nb;
+        i += 1;
+    }
+    t
+};
+
+/// Mixed 2-symbol Huffman table cycling `(count, nb_bits)` across `(1, 1)`, `(1, 11)`,
+/// `(2, 2)`, and `(2, 11)`.
+#[cfg(all(feature = "zstd", feature = "simd"))]
+const HUF_KANI_X2_TABLE: [u32; crate::zstd::HUF_TABLE_SIZE] = {
+    use crate::zstd::HUF_TABLE_SIZE;
+    let mut t = [0u32; HUF_TABLE_SIZE];
+    let mut i = 0;
+    while i < HUF_TABLE_SIZE {
+        let (cnt, nb) = match i & 3 {
+            0 => (1u32, 1u32),
+            1 => (1u32, 11u32),
+            2 => (2u32, 2u32),
+            _ => (2u32, 11u32),
+        };
+        t[i] = (cnt << 24) | (0x43u32 << 16) | (0x42u32 << 8) | nb;
+        i += 1;
+    }
+    t
+};
+
 /// Executes real `zstd::simd::execute_sequences_avx2::<true, false>` (`HAS_LIT_SLACK = true`)
-/// on symbolic bitstream bytes, initial states, and repcodes covering all literal and match
-/// branches (`offset == 1`, `2..16` step==16 and step<16, `16..32`, `>= 32`, and tail fallback).
+/// across 2 consecutive sequences (so iteration 0's FSE transitions index iteration 1's tables),
+/// nonzero backward reload displacement (`br_bits <= 15`), and reachable tail fallback.
 #[cfg(all(
     feature = "zstd",
     feature = "simd",
@@ -775,12 +887,12 @@ const ZSTD_KANI_ML_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::ML_MAX_LO
     target_pointer_width = "64"
 ))]
 #[kani::proof]
-#[kani::unwind(7)]
+#[kani::unwind(12)]
 fn kani_zstd_execute_sequences_avx2_with_slack() {
     use crate::zstd::LITERALS_SLACK;
     use crate::zstd::simd::{SeqFastState, execute_sequences_avx2};
 
-    let bitstream: [u8; 16] = kani::any();
+    let bitstream: [u8; 24] = kani::any();
     let lits_len: usize = 64;
     let lits = [0x33u8; 64 + LITERALS_SLACK];
     let mut dst = [0x11u8; 224];
@@ -793,12 +905,12 @@ fn kani_zstd_execute_sequences_avx2_with_slack() {
     kani::assume(ll_state < 4 && of_state < 4 && ml_state < 4);
 
     let br_bits: u32 = kani::any();
-    kani::assume(br_bits <= 7);
+    kani::assume(br_bits <= 15);
 
     let mut state = SeqFastState {
         seq_idx: 0,
-        br_ptr: 8,
-        br_container: u64::from_le_bytes(bitstream[8..16].try_into().unwrap()),
+        br_ptr: 16,
+        br_container: u64::from_le_bytes(bitstream[16..24].try_into().unwrap()),
         br_bits,
         lit_pos: 0,
         out_pos: 40, // Pre-seed 40 bytes so offsets up to 40 are valid immediately.
@@ -814,7 +926,7 @@ fn kani_zstd_execute_sequences_avx2_with_slack() {
     let res = unsafe {
         execute_sequences_avx2::<true, false>(
             &bitstream,
-            1,
+            2,
             &lits,
             lits_len,
             &mut dst,
@@ -831,11 +943,19 @@ fn kani_zstd_execute_sequences_avx2_with_slack() {
         assert!(state.lit_pos <= lits_len);
         assert!(state.out_pos <= block_limit);
     }
+    kani::cover!(
+        res.is_ok() && state.seq_idx == 2,
+        "avx2 executes 2 consecutive sequences"
+    );
+    kani::cover!(
+        res.is_ok() && state.out_pos > dst_fast_limit,
+        "avx2 reaches tail fallback"
+    );
 }
 
 /// Executes real `zstd::simd::execute_sequences_avx2::<false, true>` (`HAS_LIT_SLACK = false`,
-/// `CHECK_WINDOW = true`) on symbolic bitstream bytes, exact-sized literals buffer (zero slack),
-/// and symbolic `max_offset`.
+/// `CHECK_WINDOW = true`) across 2 consecutive sequences on an exact-sized literals buffer
+/// (zero slack), nonzero backward reload displacement, and symbolic `max_offset`.
 #[cfg(all(
     feature = "zstd",
     feature = "simd",
@@ -843,11 +963,11 @@ fn kani_zstd_execute_sequences_avx2_with_slack() {
     target_pointer_width = "64"
 ))]
 #[kani::proof]
-#[kani::unwind(7)]
+#[kani::unwind(12)]
 fn kani_zstd_execute_sequences_avx2_no_slack_window() {
     use crate::zstd::simd::{SeqFastState, execute_sequences_avx2};
 
-    let bitstream: [u8; 16] = kani::any();
+    let bitstream: [u8; 24] = kani::any();
     let lits_len: usize = kani::any();
     kani::assume(lits_len <= 64);
     let lits_buf = [0x33u8; 64];
@@ -865,12 +985,12 @@ fn kani_zstd_execute_sequences_avx2_no_slack_window() {
     kani::assume(ll_state < 4 && of_state < 4 && ml_state < 4);
 
     let br_bits: u32 = kani::any();
-    kani::assume(br_bits <= 7);
+    kani::assume(br_bits <= 15);
 
     let mut state = SeqFastState {
         seq_idx: 0,
-        br_ptr: 8,
-        br_container: u64::from_le_bytes(bitstream[8..16].try_into().unwrap()),
+        br_ptr: 16,
+        br_container: u64::from_le_bytes(bitstream[16..24].try_into().unwrap()),
         br_bits,
         lit_pos: 0,
         out_pos: 40,
@@ -886,7 +1006,7 @@ fn kani_zstd_execute_sequences_avx2_no_slack_window() {
     let res = unsafe {
         execute_sequences_avx2::<false, true>(
             &bitstream,
-            1,
+            2,
             lits,
             lits_len,
             &mut dst,
@@ -903,11 +1023,13 @@ fn kani_zstd_execute_sequences_avx2_no_slack_window() {
         assert!(state.lit_pos <= lits_len);
         assert!(state.out_pos <= block_limit);
     }
+    kani::cover!(
+        res.is_ok() && state.seq_idx == 2,
+        "avx2 no-slack executes 2 sequences"
+    );
 }
 
-/// Executes real `zstd::simd::huf_decode_4streams_x1_avx2` on 4 input streams,
-/// symbolic initial bit offsets (`0..=8`), boundary `nb_bits` (`1`, `6`, `11`), and
-/// symbolic `dst` length (`20..=40`) entering the 5-symbol/stream fastloop.
+/// Executes the `total_add > 31` (`decode_seq_long_bits`) branch of `execute_sequences_avx2`.
 #[cfg(all(
     feature = "zstd",
     feature = "simd",
@@ -915,24 +1037,88 @@ fn kani_zstd_execute_sequences_avx2_no_slack_window() {
     target_pointer_width = "64"
 ))]
 #[kani::proof]
-#[kani::unwind(2)]
+#[kani::unwind(12)]
+fn kani_zstd_execute_sequences_avx2_long_bits() {
+    use crate::zstd::LITERALS_SLACK;
+    use crate::zstd::simd::{SeqFastState, execute_sequences_avx2};
+
+    let bitstream: [u8; 24] = kani::any();
+    let lits_len: usize = 64;
+    let lits = [0x33u8; 64 + LITERALS_SLACK];
+    let mut dst = [0x11u8; 224];
+    let block_limit = dst.len();
+    let dst_fast_limit = block_limit - 64;
+
+    let br_bits: u32 = kani::any();
+    kani::assume(br_bits <= 15);
+
+    let mut state = SeqFastState {
+        seq_idx: 0,
+        br_ptr: 16,
+        br_container: u64::from_le_bytes(bitstream[16..24].try_into().unwrap()),
+        br_bits,
+        lit_pos: 0,
+        out_pos: 40,
+        rep0: 1,
+        rep1: 3,
+        rep2: 4,
+        ll_state: 0,
+        of_state: 0,
+        ml_state: 0,
+    };
+
+    // SAFETY: All table, pointer, slack, and limit preconditions hold.
+    let res = unsafe {
+        execute_sequences_avx2::<true, false>(
+            &bitstream,
+            2,
+            &lits,
+            lits_len,
+            &mut dst,
+            block_limit,
+            dst_fast_limit,
+            256,
+            &ZSTD_KANI_LONG_LL_TABLE,
+            &ZSTD_KANI_LONG_OF_TABLE,
+            &ZSTD_KANI_LONG_ML_TABLE,
+            &mut state,
+        )
+    };
+    if res.is_ok() {
+        assert!(state.lit_pos <= lits_len);
+        assert!(state.out_pos <= block_limit);
+    }
+    kani::cover!(
+        res.is_ok() && state.seq_idx >= 1,
+        "avx2 long-bits path succeeds"
+    );
+}
+
+/// Executes real `zstd::simd::huf_decode_4streams_x1_avx2` on 4 input streams,
+/// symbolic initial bit offsets (`0..=8`), mixed `nb_bits` (`1`, `6`, `11`), and
+/// symbolic `dst` length (`20..=40`) entering up to 2 batch iterations.
+#[cfg(all(
+    feature = "zstd",
+    feature = "simd",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+#[kani::proof]
+#[kani::unwind(4)]
 fn kani_zstd_huf_decode_4streams_x1_avx2() {
-    use crate::zstd::HUF_TABLE_SIZE;
     use crate::zstd::simd::huf_decode_4streams_x1_avx2;
 
-    // Worst-case 11-bit codewords (5 * 11 + 7 = 62 < 64 bits per step, 7 bytes consumed).
-    const T11: [u16; HUF_TABLE_SIZE] = [(0x42u16 << 8) | 11; HUF_TABLE_SIZE];
-    let table = &T11;
+    let table = &HUF_KANI_X1_TABLE;
 
-    let in0 = [0xA5u8; 16];
-    let in1 = [0x5Au8; 16];
-    let in2 = [0x3Cu8; 16];
-    let in3 = [0xC3u8; 16];
+    let in0 = [0xA5u8; 24];
+    let in1 = [0x5Au8; 24];
+    let in2 = [0x3Cu8; 24];
+    let in3 = [0xC3u8; 24];
 
-    let mut b0_ptr: usize = 8;
-    let mut b1_ptr: usize = 8;
-    let mut b2_ptr: usize = 8;
-    let mut b3_ptr: usize = 8;
+    let mut b0_ptr: usize = 16;
+    let mut b1_ptr: usize = 16;
+    let mut b2_ptr: usize = 16;
+    let mut b3_ptr: usize = 16;
     let mut b0_c: u64 = 0;
     let mut b1_c: u64 = 0;
     let mut b2_c: u64 = 0;
@@ -948,7 +1134,7 @@ fn kani_zstd_huf_decode_4streams_x1_avx2() {
     let part = dst_len.div_ceil(4);
     let mut dst_buf = [0u8; 40];
 
-    // SAFETY: Each `in_k.len() == 16 >= 8`, `b_k_ptr == 8 <= 16 - 8`, `b_k_bits <= 8`,
+    // SAFETY: Each `in_k.len() == 24 >= 8`, `b_k_ptr == 16 <= 24 - 8`, `b_k_bits <= 8`,
     // `part == dst_len.div_ceil(4)`, `3 * part <= dst_len`, and all table entries have `nb_bits in 1..=11`.
     let written = unsafe {
         huf_decode_4streams_x1_avx2(
@@ -973,16 +1159,17 @@ fn kani_zstd_huf_decode_4streams_x1_avx2() {
             table,
         )
     };
-    assert!(written <= dst_len - 3 * part);
+    assert!(written > 0 && written <= dst_len - 3 * part);
     assert!(b0_ptr <= in0.len() - 8);
     assert!(b1_ptr <= in1.len() - 8);
     assert!(b2_ptr <= in2.len() - 8);
     assert!(b3_ptr <= in3.len() - 8);
+    kani::cover!(written >= 10, "avx2 x1 runs 2 batch iterations");
 }
 
 /// Executes real `zstd::simd::huf_decode_4streams_x2_avx2` on 4 input streams,
-/// symbolic initial bit offsets (`0..=8`), all boundary combinations of `count in {1, 2}`
-/// and `nb_bits in {1, 11}`, and symbolic `dst` length (`44..=64`) entering the X2 fastloop.
+/// symbolic initial bit offsets (`0..=8`), mixed `(count, nb_bits)` entries, and
+/// symbolic `dst` length (`44..=64`) entering the X2 fastloop.
 #[cfg(all(
     feature = "zstd",
     feature = "simd",
@@ -990,25 +1177,21 @@ fn kani_zstd_huf_decode_4streams_x1_avx2() {
     target_pointer_width = "64"
 ))]
 #[kani::proof]
-#[kani::unwind(2)]
+#[kani::unwind(4)]
 fn kani_zstd_huf_decode_4streams_x2_avx2() {
-    use crate::zstd::HUF_TABLE_SIZE;
     use crate::zstd::simd::huf_decode_4streams_x2_avx2;
 
-    // Worst-case X2 entries: `count = 2` (10 bytes/step + 1B wild u16 store = 11B) and `nb_bits = 11` (55 bits/step).
-    const T2_11: [u32; HUF_TABLE_SIZE] =
-        [(2u32 << 24) | (0x43u32 << 16) | (0x42u32 << 8) | 11; HUF_TABLE_SIZE];
-    let x2_table = &T2_11;
+    let x2_table = &HUF_KANI_X2_TABLE;
 
-    let in0 = [0xA5u8; 16];
-    let in1 = [0x5Au8; 16];
-    let in2 = [0x3Cu8; 16];
-    let in3 = [0xC3u8; 16];
+    let in0 = [0xA5u8; 24];
+    let in1 = [0x5Au8; 24];
+    let in2 = [0x3Cu8; 24];
+    let in3 = [0xC3u8; 24];
 
-    let mut b0_ptr: usize = 8;
-    let mut b1_ptr: usize = 8;
-    let mut b2_ptr: usize = 8;
-    let mut b3_ptr: usize = 8;
+    let mut b0_ptr: usize = 16;
+    let mut b1_ptr: usize = 16;
+    let mut b2_ptr: usize = 16;
+    let mut b3_ptr: usize = 16;
     let mut b0_c: u64 = 0;
     let mut b1_c: u64 = 0;
     let mut b2_c: u64 = 0;
@@ -1024,7 +1207,7 @@ fn kani_zstd_huf_decode_4streams_x2_avx2() {
     let part = dst_len.div_ceil(4);
     let mut dst_buf = [0u8; 64];
 
-    // SAFETY: Each `in_k.len() == 16 >= 8`, `b_k_ptr == 8 <= 16 - 8`, `b_k_bits <= 8`,
+    // SAFETY: Each `in_k.len() == 24 >= 8`, `b_k_ptr == 16 <= 24 - 8`, `b_k_bits <= 8`,
     // `part == dst_len.div_ceil(4)`, `3 * part <= dst_len`, and all entries have `count in 1..=2`, `nb_bits in 1..=11`.
     let written = unsafe {
         huf_decode_4streams_x2_avx2(
@@ -1049,10 +1232,10 @@ fn kani_zstd_huf_decode_4streams_x2_avx2() {
             x2_table,
         )
     };
-    assert!(written[0] <= part);
-    assert!(written[1] <= part);
-    assert!(written[2] <= part);
-    assert!(written[3] <= dst_len - 3 * part);
+    assert!(written[0] > 0 && written[0] <= part);
+    assert!(written[1] > 0 && written[1] <= part);
+    assert!(written[2] > 0 && written[2] <= part);
+    assert!(written[3] > 0 && written[3] <= dst_len - 3 * part);
     assert!(b0_ptr <= in0.len() - 8);
     assert!(b1_ptr <= in1.len() - 8);
     assert!(b2_ptr <= in2.len() - 8);
@@ -1279,7 +1462,7 @@ fn kani_zlib_copy_match_neon() {
 fn kani_zlib_decode_huffman_fastloop_neon() {
     use crate::zlib::simd_neon::{FASTLOOP_OUT_MARGIN, decode_huffman_fastloop_neon};
 
-    let src: [u8; 36] = kani::any();
+    let src: [u8; 40] = kani::any();
     let mut dst = [0u8; FASTLOOP_OUT_MARGIN + 20];
 
     let mut in_pos: usize = 0;
@@ -1316,46 +1499,71 @@ fn kani_zlib_decode_huffman_fastloop_neon() {
             )
         }
     };
-    if res.is_ok() {
+    if let Ok(hit_eob) = res {
         assert!(in_pos <= src.len());
         assert!(out_pos <= dst.len());
         assert!(bits <= 63);
+        if !hit_eob {
+            assert!(out_pos > 4);
+        }
     }
+    kani::cover!(res == Ok(true), "neon fastloop reaches EOB");
+    kani::cover!(
+        res == Ok(false) && out_pos > 4,
+        "neon fastloop decodes bytes"
+    );
+    kani::cover!(res.is_err(), "neon fastloop rejects invalid distance");
 }
 
 /// Executes real `zstd::simd_neon::copy_literals_long_neon` across `rem` in `1..=128` on
-/// exact `rem.div_ceil(32) * 32` buffers (proving exact 32-byte wild slack sufficiency).
+/// exact `rem.div_ceil(32) * 32`-byte backing allocations.
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
 #[kani::unwind(6)]
 fn kani_zstd_copy_literals_long_neon() {
     let rem: usize = kani::any();
     kani::assume((1..=128).contains(&rem));
-    let exact_cap = rem.div_ceil(32) * 32;
-    let src = [0x77u8; 128];
-    let mut dst = [0u8; 128];
-    // SAFETY: Both `&src[..exact_cap]` and `&mut dst[..exact_cap]` have `rem.div_ceil(32) * 32`
-    // non-overlapping bytes.
-    unsafe {
-        crate::zstd::simd_neon::copy_literals_long_neon(
-            src[..exact_cap].as_ptr(),
-            dst[..exact_cap].as_mut_ptr(),
-            rem,
-        );
+    if rem <= 32 {
+        let src = [0x77u8; 32];
+        let mut dst = [0u8; 32];
+        // SAFETY: Both buffers have exactly 32 non-overlapping bytes (`rem <= 32`).
+        unsafe {
+            crate::zstd::simd_neon::copy_literals_long_neon(src.as_ptr(), dst.as_mut_ptr(), rem);
+        }
+    } else if rem <= 64 {
+        let src = [0x77u8; 64];
+        let mut dst = [0u8; 64];
+        // SAFETY: Both buffers have exactly 64 non-overlapping bytes (`rem <= 64`).
+        unsafe {
+            crate::zstd::simd_neon::copy_literals_long_neon(src.as_ptr(), dst.as_mut_ptr(), rem);
+        }
+    } else if rem <= 96 {
+        let src = [0x77u8; 96];
+        let mut dst = [0u8; 96];
+        // SAFETY: Both buffers have exactly 96 non-overlapping bytes (`rem <= 96`).
+        unsafe {
+            crate::zstd::simd_neon::copy_literals_long_neon(src.as_ptr(), dst.as_mut_ptr(), rem);
+        }
+    } else {
+        let src = [0x77u8; 128];
+        let mut dst = [0u8; 128];
+        // SAFETY: Both buffers have exactly 128 non-overlapping bytes (`rem <= 128`).
+        unsafe {
+            crate::zstd::simd_neon::copy_literals_long_neon(src.as_ptr(), dst.as_mut_ptr(), rem);
+        }
     }
 }
 
 /// Executes real `zstd::simd_neon::execute_sequences_neon::<true, false>` (`HAS_LIT_SLACK = true`)
-/// on symbolic bitstream bytes, initial states, and repcodes covering all literal and NEON match
-/// branches (`offset == 1`, `2..16` step==16 and step<16, `>= 16`, and tail fallback).
+/// across 2 consecutive sequences with nonzero backward reload displacement and reachable fallback.
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(7)]
+#[kani::unwind(12)]
 fn kani_zstd_execute_sequences_neon_with_slack() {
     use crate::zstd::LITERALS_SLACK;
     use crate::zstd::simd_neon::{SeqFastState, execute_sequences_neon};
 
-    let bitstream: [u8; 16] = kani::any();
+    let bitstream: [u8; 24] = kani::any();
     let lits_len: usize = 64;
     let lits = [0x33u8; 64 + LITERALS_SLACK];
     let mut dst = [0x11u8; 224];
@@ -1368,12 +1576,12 @@ fn kani_zstd_execute_sequences_neon_with_slack() {
     kani::assume(ll_state < 4 && of_state < 4 && ml_state < 4);
 
     let br_bits: u32 = kani::any();
-    kani::assume(br_bits <= 7);
+    kani::assume(br_bits <= 15);
 
     let mut state = SeqFastState {
         seq_idx: 0,
-        br_ptr: 8,
-        br_container: u64::from_le_bytes(bitstream[8..16].try_into().unwrap()),
+        br_ptr: 16,
+        br_container: u64::from_le_bytes(bitstream[16..24].try_into().unwrap()),
         br_bits,
         lit_pos: 0,
         out_pos: 40,
@@ -1389,7 +1597,7 @@ fn kani_zstd_execute_sequences_neon_with_slack() {
     let res = unsafe {
         execute_sequences_neon::<true, false>(
             &bitstream,
-            1,
+            2,
             &lits,
             lits_len,
             &mut dst,
@@ -1406,18 +1614,25 @@ fn kani_zstd_execute_sequences_neon_with_slack() {
         assert!(state.lit_pos <= lits_len);
         assert!(state.out_pos <= block_limit);
     }
+    kani::cover!(
+        res.is_ok() && state.seq_idx == 2,
+        "neon executes 2 consecutive sequences"
+    );
+    kani::cover!(
+        res.is_ok() && state.out_pos > dst_fast_limit,
+        "neon reaches tail fallback"
+    );
 }
 
 /// Executes real `zstd::simd_neon::execute_sequences_neon::<false, true>` (`HAS_LIT_SLACK = false`,
-/// `CHECK_WINDOW = true`) on symbolic bitstream bytes, exact-sized literals buffer (zero slack),
-/// and symbolic `max_offset`.
+/// `CHECK_WINDOW = true`) across 2 consecutive sequences on exact-sized literals (zero slack).
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(7)]
+#[kani::unwind(12)]
 fn kani_zstd_execute_sequences_neon_no_slack_window() {
     use crate::zstd::simd_neon::{SeqFastState, execute_sequences_neon};
 
-    let bitstream: [u8; 16] = kani::any();
+    let bitstream: [u8; 24] = kani::any();
     let lits_len: usize = kani::any();
     kani::assume(lits_len <= 64);
     let lits_buf = [0x33u8; 64];
@@ -1435,12 +1650,12 @@ fn kani_zstd_execute_sequences_neon_no_slack_window() {
     kani::assume(ll_state < 4 && of_state < 4 && ml_state < 4);
 
     let br_bits: u32 = kani::any();
-    kani::assume(br_bits <= 7);
+    kani::assume(br_bits <= 15);
 
     let mut state = SeqFastState {
         seq_idx: 0,
-        br_ptr: 8,
-        br_container: u64::from_le_bytes(bitstream[8..16].try_into().unwrap()),
+        br_ptr: 16,
+        br_container: u64::from_le_bytes(bitstream[16..24].try_into().unwrap()),
         br_bits,
         lit_pos: 0,
         out_pos: 40,
@@ -1456,7 +1671,7 @@ fn kani_zstd_execute_sequences_neon_no_slack_window() {
     let res = unsafe {
         execute_sequences_neon::<false, true>(
             &bitstream,
-            1,
+            2,
             lits,
             lits_len,
             &mut dst,
@@ -1473,29 +1688,92 @@ fn kani_zstd_execute_sequences_neon_no_slack_window() {
         assert!(state.lit_pos <= lits_len);
         assert!(state.out_pos <= block_limit);
     }
+    kani::cover!(
+        res.is_ok() && state.seq_idx == 2,
+        "neon no-slack executes 2 sequences"
+    );
+}
+
+/// Executes the `total_add > 31` (`decode_seq_long_bits`) branch of `execute_sequences_neon`.
+#[cfg(all(feature = "zstd", feature = "simd"))]
+#[kani::proof]
+#[kani::unwind(12)]
+fn kani_zstd_execute_sequences_neon_long_bits() {
+    use crate::zstd::LITERALS_SLACK;
+    use crate::zstd::simd_neon::{SeqFastState, execute_sequences_neon};
+
+    let bitstream: [u8; 24] = kani::any();
+    let lits_len: usize = 64;
+    let lits = [0x33u8; 64 + LITERALS_SLACK];
+    let mut dst = [0x11u8; 224];
+    let block_limit = dst.len();
+    let dst_fast_limit = block_limit - 64;
+
+    let br_bits: u32 = kani::any();
+    kani::assume(br_bits <= 15);
+
+    let mut state = SeqFastState {
+        seq_idx: 0,
+        br_ptr: 16,
+        br_container: u64::from_le_bytes(bitstream[16..24].try_into().unwrap()),
+        br_bits,
+        lit_pos: 0,
+        out_pos: 40,
+        rep0: 1,
+        rep1: 3,
+        rep2: 4,
+        ll_state: 0,
+        of_state: 0,
+        ml_state: 0,
+    };
+
+    // SAFETY: All table, pointer, slack, and limit preconditions hold.
+    let res = unsafe {
+        execute_sequences_neon::<true, false>(
+            &bitstream,
+            2,
+            &lits,
+            lits_len,
+            &mut dst,
+            block_limit,
+            dst_fast_limit,
+            256,
+            &ZSTD_KANI_LONG_LL_TABLE,
+            &ZSTD_KANI_LONG_OF_TABLE,
+            &ZSTD_KANI_LONG_ML_TABLE,
+            &mut state,
+        )
+    };
+    if res.is_ok() {
+        assert!(state.lit_pos <= lits_len);
+        assert!(state.out_pos <= block_limit);
+    }
+    kani::cover!(
+        res.is_ok() && state.seq_idx >= 1,
+        "neon long-bits path succeeds"
+    );
 }
 
 /// Executes real `zstd::simd_neon::huf_decode_4streams_x1_neon` on 4 input streams,
-/// symbolic initial bit offsets (`0..=8`), and symbolic `dst` length (`20..=40`).
+/// symbolic initial bit offsets (`0..=8`), mixed `nb_bits` (`1`, `6`, `11`), and
+/// symbolic `dst` length (`20..=40`) entering up to 2 batch iterations.
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(2)]
+#[kani::unwind(4)]
 fn kani_zstd_huf_decode_4streams_x1_neon() {
-    use crate::zstd::HUF_TABLE_SIZE;
     use crate::zstd::simd_neon::huf_decode_4streams_x1_neon;
 
-    const T11: [u16; HUF_TABLE_SIZE] = [(0x42u16 << 8) | 11; HUF_TABLE_SIZE];
-    let table = &T11;
+    let table = &HUF_KANI_X1_TABLE;
 
-    let in0 = [0xA5u8; 16];
-    let in1 = [0x5Au8; 16];
-    let in2 = [0x3Cu8; 16];
-    let in3 = [0xC3u8; 16];
+    let in0 = [0xA5u8; 24];
+    let in1 = [0x5Au8; 24];
+    let in2 = [0x3Cu8; 24];
+    let in3 = [0xC3u8; 24];
 
-    let mut b0_ptr: usize = 8;
-    let mut b1_ptr: usize = 8;
-    let mut b2_ptr: usize = 8;
-    let mut b3_ptr: usize = 8;
+    let mut b0_ptr: usize = 16;
+    let mut b1_ptr: usize = 16;
+    let mut b2_ptr: usize = 16;
+    let mut b3_ptr: usize = 16;
     let mut b0_c: u64 = 0;
     let mut b1_c: u64 = 0;
     let mut b2_c: u64 = 0;
@@ -1511,7 +1789,7 @@ fn kani_zstd_huf_decode_4streams_x1_neon() {
     let part = dst_len.div_ceil(4);
     let mut dst_buf = [0u8; 40];
 
-    // SAFETY: Each `in_k.len() == 16 >= 8`, `b_k_ptr == 8 <= 16 - 8`, `b_k_bits <= 8`,
+    // SAFETY: Each `in_k.len() == 24 >= 8`, `b_k_ptr == 16 <= 24 - 8`, `b_k_bits <= 8`,
     // `part == dst_len.div_ceil(4)`, `3 * part <= dst_len`, and all table entries have `nb_bits in 1..=11`.
     let written = unsafe {
         huf_decode_4streams_x1_neon(
@@ -1536,35 +1814,34 @@ fn kani_zstd_huf_decode_4streams_x1_neon() {
             table,
         )
     };
-    assert!(written <= dst_len - 3 * part);
+    assert!(written > 0 && written <= dst_len - 3 * part);
     assert!(b0_ptr <= in0.len() - 8);
     assert!(b1_ptr <= in1.len() - 8);
     assert!(b2_ptr <= in2.len() - 8);
     assert!(b3_ptr <= in3.len() - 8);
+    kani::cover!(written >= 10, "neon x1 runs 2 batch iterations");
 }
 
 /// Executes real `zstd::simd_neon::huf_decode_4streams_x2_neon` on 4 input streams,
-/// symbolic initial bit offsets (`0..=8`), and symbolic `dst` length (`44..=64`).
+/// symbolic initial bit offsets (`0..=8`), mixed `(count, nb_bits)` entries, and
+/// symbolic `dst` length (`44..=64`).
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(2)]
+#[kani::unwind(4)]
 fn kani_zstd_huf_decode_4streams_x2_neon() {
-    use crate::zstd::HUF_TABLE_SIZE;
     use crate::zstd::simd_neon::huf_decode_4streams_x2_neon;
 
-    const T2_11: [u32; HUF_TABLE_SIZE] =
-        [(2u32 << 24) | (0x43u32 << 16) | (0x42u32 << 8) | 11; HUF_TABLE_SIZE];
-    let x2_table = &T2_11;
+    let x2_table = &HUF_KANI_X2_TABLE;
 
-    let in0 = [0xA5u8; 16];
-    let in1 = [0x5Au8; 16];
-    let in2 = [0x3Cu8; 16];
-    let in3 = [0xC3u8; 16];
+    let in0 = [0xA5u8; 24];
+    let in1 = [0x5Au8; 24];
+    let in2 = [0x3Cu8; 24];
+    let in3 = [0xC3u8; 24];
 
-    let mut b0_ptr: usize = 8;
-    let mut b1_ptr: usize = 8;
-    let mut b2_ptr: usize = 8;
-    let mut b3_ptr: usize = 8;
+    let mut b0_ptr: usize = 16;
+    let mut b1_ptr: usize = 16;
+    let mut b2_ptr: usize = 16;
+    let mut b3_ptr: usize = 16;
     let mut b0_c: u64 = 0;
     let mut b1_c: u64 = 0;
     let mut b2_c: u64 = 0;
@@ -1580,7 +1857,7 @@ fn kani_zstd_huf_decode_4streams_x2_neon() {
     let part = dst_len.div_ceil(4);
     let mut dst_buf = [0u8; 64];
 
-    // SAFETY: Each `in_k.len() == 16 >= 8`, `b_k_ptr == 8 <= 16 - 8`, `b_k_bits <= 8`,
+    // SAFETY: Each `in_k.len() == 24 >= 8`, `b_k_ptr == 16 <= 24 - 8`, `b_k_bits <= 8`,
     // `part == dst_len.div_ceil(4)`, `3 * part <= dst_len`, and all entries have `count in 1..=2`, `nb_bits in 1..=11`.
     let written = unsafe {
         huf_decode_4streams_x2_neon(
@@ -1605,10 +1882,10 @@ fn kani_zstd_huf_decode_4streams_x2_neon() {
             x2_table,
         )
     };
-    assert!(written[0] <= part);
-    assert!(written[1] <= part);
-    assert!(written[2] <= part);
-    assert!(written[3] <= dst_len - 3 * part);
+    assert!(written[0] > 0 && written[0] <= part);
+    assert!(written[1] > 0 && written[1] <= part);
+    assert!(written[2] > 0 && written[2] <= part);
+    assert!(written[3] > 0 && written[3] <= dst_len - 3 * part);
     assert!(b0_ptr <= in0.len() - 8);
     assert!(b1_ptr <= in1.len() - 8);
     assert!(b2_ptr <= in2.len() - 8);
@@ -1836,7 +2113,7 @@ fn kani_zlib_copy_match_wasm128() {
 fn kani_zlib_decode_huffman_fastloop_wasm128() {
     use crate::zlib::simd_wasm128::{FASTLOOP_OUT_MARGIN, decode_huffman_fastloop_wasm128};
 
-    let src: [u8; 36] = kani::any();
+    let src: [u8; 40] = kani::any();
     let mut dst = [0u8; FASTLOOP_OUT_MARGIN + 20];
 
     let mut in_pos: usize = 0;
@@ -1873,46 +2150,87 @@ fn kani_zlib_decode_huffman_fastloop_wasm128() {
             )
         }
     };
-    if res.is_ok() {
+    if let Ok(hit_eob) = res {
         assert!(in_pos <= src.len());
         assert!(out_pos <= dst.len());
         assert!(bits <= 63);
+        if !hit_eob {
+            assert!(out_pos > 4);
+        }
     }
+    kani::cover!(res == Ok(true), "wasm128 fastloop reaches EOB");
+    kani::cover!(
+        res == Ok(false) && out_pos > 4,
+        "wasm128 fastloop decodes bytes"
+    );
+    kani::cover!(res.is_err(), "wasm128 fastloop rejects invalid distance");
 }
 
 /// Executes real `zstd::simd_wasm128::copy_literals_long_wasm128` across `rem` in `1..=128` on
-/// exact `rem.div_ceil(32) * 32` buffers (proving exact 32-byte wild slack sufficiency).
+/// exact `rem.div_ceil(32) * 32`-byte backing allocations.
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
 #[kani::unwind(6)]
 fn kani_zstd_copy_literals_long_wasm128() {
     let rem: usize = kani::any();
     kani::assume((1..=128).contains(&rem));
-    let exact_cap = rem.div_ceil(32) * 32;
-    let src = [0x77u8; 128];
-    let mut dst = [0u8; 128];
-    // SAFETY: Both `&src[..exact_cap]` and `&mut dst[..exact_cap]` have `rem.div_ceil(32) * 32`
-    // non-overlapping bytes.
-    unsafe {
-        crate::zstd::simd_wasm128::copy_literals_long_wasm128(
-            src[..exact_cap].as_ptr(),
-            dst[..exact_cap].as_mut_ptr(),
-            rem,
-        );
+    if rem <= 32 {
+        let src = [0x77u8; 32];
+        let mut dst = [0u8; 32];
+        // SAFETY: Both buffers have exactly 32 non-overlapping bytes (`rem <= 32`).
+        unsafe {
+            crate::zstd::simd_wasm128::copy_literals_long_wasm128(
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                rem,
+            );
+        }
+    } else if rem <= 64 {
+        let src = [0x77u8; 64];
+        let mut dst = [0u8; 64];
+        // SAFETY: Both buffers have exactly 64 non-overlapping bytes (`rem <= 64`).
+        unsafe {
+            crate::zstd::simd_wasm128::copy_literals_long_wasm128(
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                rem,
+            );
+        }
+    } else if rem <= 96 {
+        let src = [0x77u8; 96];
+        let mut dst = [0u8; 96];
+        // SAFETY: Both buffers have exactly 96 non-overlapping bytes (`rem <= 96`).
+        unsafe {
+            crate::zstd::simd_wasm128::copy_literals_long_wasm128(
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                rem,
+            );
+        }
+    } else {
+        let src = [0x77u8; 128];
+        let mut dst = [0u8; 128];
+        // SAFETY: Both buffers have exactly 128 non-overlapping bytes (`rem <= 128`).
+        unsafe {
+            crate::zstd::simd_wasm128::copy_literals_long_wasm128(
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                rem,
+            );
+        }
     }
 }
 
 /// Executes real `zstd::simd_wasm128::execute_sequences_wasm128::<true, false>` (`HAS_LIT_SLACK = true`)
-/// on symbolic bitstream bytes, initial states, and repcodes covering all literal and WASM `simd128` match
-/// branches (`offset == 1`, `2..16` step==16 and step<16, `>= 16`, and tail fallback).
+/// across 2 consecutive sequences with nonzero backward reload displacement and reachable fallback.
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(7)]
+#[kani::unwind(12)]
 fn kani_zstd_execute_sequences_wasm128_with_slack() {
     use crate::zstd::LITERALS_SLACK;
     use crate::zstd::simd_wasm128::{SeqFastState, execute_sequences_wasm128};
 
-    let bitstream: [u8; 16] = kani::any();
+    let bitstream: [u8; 24] = kani::any();
     let lits_len: usize = 64;
     let lits = [0x33u8; 64 + LITERALS_SLACK];
     let mut dst = [0x11u8; 224];
@@ -1925,12 +2243,12 @@ fn kani_zstd_execute_sequences_wasm128_with_slack() {
     kani::assume(ll_state < 4 && of_state < 4 && ml_state < 4);
 
     let br_bits: u32 = kani::any();
-    kani::assume(br_bits <= 7);
+    kani::assume(br_bits <= 15);
 
     let mut state = SeqFastState {
         seq_idx: 0,
-        br_ptr: 8,
-        br_container: u64::from_le_bytes(bitstream[8..16].try_into().unwrap()),
+        br_ptr: 16,
+        br_container: u64::from_le_bytes(bitstream[16..24].try_into().unwrap()),
         br_bits,
         lit_pos: 0,
         out_pos: 40,
@@ -1946,7 +2264,7 @@ fn kani_zstd_execute_sequences_wasm128_with_slack() {
     let res = unsafe {
         execute_sequences_wasm128::<true, false>(
             &bitstream,
-            1,
+            2,
             &lits,
             lits_len,
             &mut dst,
@@ -1963,18 +2281,25 @@ fn kani_zstd_execute_sequences_wasm128_with_slack() {
         assert!(state.lit_pos <= lits_len);
         assert!(state.out_pos <= block_limit);
     }
+    kani::cover!(
+        res.is_ok() && state.seq_idx == 2,
+        "wasm128 executes 2 consecutive sequences"
+    );
+    kani::cover!(
+        res.is_ok() && state.out_pos > dst_fast_limit,
+        "wasm128 reaches tail fallback"
+    );
 }
 
 /// Executes real `zstd::simd_wasm128::execute_sequences_wasm128::<false, true>` (`HAS_LIT_SLACK = false`,
-/// `CHECK_WINDOW = true`) on symbolic bitstream bytes, exact-sized literals buffer (zero slack),
-/// and symbolic `max_offset`.
+/// `CHECK_WINDOW = true`) across 2 consecutive sequences on exact-sized literals (zero slack).
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(7)]
+#[kani::unwind(12)]
 fn kani_zstd_execute_sequences_wasm128_no_slack_window() {
     use crate::zstd::simd_wasm128::{SeqFastState, execute_sequences_wasm128};
 
-    let bitstream: [u8; 16] = kani::any();
+    let bitstream: [u8; 24] = kani::any();
     let lits_len: usize = kani::any();
     kani::assume(lits_len <= 64);
     let lits_buf = [0x33u8; 64];
@@ -1992,12 +2317,12 @@ fn kani_zstd_execute_sequences_wasm128_no_slack_window() {
     kani::assume(ll_state < 4 && of_state < 4 && ml_state < 4);
 
     let br_bits: u32 = kani::any();
-    kani::assume(br_bits <= 7);
+    kani::assume(br_bits <= 15);
 
     let mut state = SeqFastState {
         seq_idx: 0,
-        br_ptr: 8,
-        br_container: u64::from_le_bytes(bitstream[8..16].try_into().unwrap()),
+        br_ptr: 16,
+        br_container: u64::from_le_bytes(bitstream[16..24].try_into().unwrap()),
         br_bits,
         lit_pos: 0,
         out_pos: 40,
@@ -2013,7 +2338,7 @@ fn kani_zstd_execute_sequences_wasm128_no_slack_window() {
     let res = unsafe {
         execute_sequences_wasm128::<false, true>(
             &bitstream,
-            1,
+            2,
             lits,
             lits_len,
             &mut dst,
@@ -2030,29 +2355,92 @@ fn kani_zstd_execute_sequences_wasm128_no_slack_window() {
         assert!(state.lit_pos <= lits_len);
         assert!(state.out_pos <= block_limit);
     }
+    kani::cover!(
+        res.is_ok() && state.seq_idx == 2,
+        "wasm128 no-slack executes 2 sequences"
+    );
+}
+
+/// Executes the `total_add > 31` (`decode_seq_long_bits`) branch of `execute_sequences_wasm128`.
+#[cfg(all(feature = "zstd", feature = "simd"))]
+#[kani::proof]
+#[kani::unwind(12)]
+fn kani_zstd_execute_sequences_wasm128_long_bits() {
+    use crate::zstd::LITERALS_SLACK;
+    use crate::zstd::simd_wasm128::{SeqFastState, execute_sequences_wasm128};
+
+    let bitstream: [u8; 24] = kani::any();
+    let lits_len: usize = 64;
+    let lits = [0x33u8; 64 + LITERALS_SLACK];
+    let mut dst = [0x11u8; 224];
+    let block_limit = dst.len();
+    let dst_fast_limit = block_limit - 64;
+
+    let br_bits: u32 = kani::any();
+    kani::assume(br_bits <= 15);
+
+    let mut state = SeqFastState {
+        seq_idx: 0,
+        br_ptr: 16,
+        br_container: u64::from_le_bytes(bitstream[16..24].try_into().unwrap()),
+        br_bits,
+        lit_pos: 0,
+        out_pos: 40,
+        rep0: 1,
+        rep1: 3,
+        rep2: 4,
+        ll_state: 0,
+        of_state: 0,
+        ml_state: 0,
+    };
+
+    // SAFETY: All table, pointer, slack, and limit preconditions hold.
+    let res = unsafe {
+        execute_sequences_wasm128::<true, false>(
+            &bitstream,
+            2,
+            &lits,
+            lits_len,
+            &mut dst,
+            block_limit,
+            dst_fast_limit,
+            256,
+            &ZSTD_KANI_LONG_LL_TABLE,
+            &ZSTD_KANI_LONG_OF_TABLE,
+            &ZSTD_KANI_LONG_ML_TABLE,
+            &mut state,
+        )
+    };
+    if res.is_ok() {
+        assert!(state.lit_pos <= lits_len);
+        assert!(state.out_pos <= block_limit);
+    }
+    kani::cover!(
+        res.is_ok() && state.seq_idx >= 1,
+        "wasm128 long-bits path succeeds"
+    );
 }
 
 /// Executes real `zstd::simd_wasm128::huf_decode_4streams_x1_wasm128` on 4 input streams,
-/// symbolic initial bit offsets (`0..=8`), and symbolic `dst` length (`20..=40`).
+/// symbolic initial bit offsets (`0..=8`), mixed `nb_bits` (`1`, `6`, `11`), and
+/// symbolic `dst` length (`20..=40`) entering up to 2 batch iterations.
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(2)]
+#[kani::unwind(4)]
 fn kani_zstd_huf_decode_4streams_x1_wasm128() {
-    use crate::zstd::HUF_TABLE_SIZE;
     use crate::zstd::simd_wasm128::huf_decode_4streams_x1_wasm128;
 
-    const T11: [u16; HUF_TABLE_SIZE] = [(0x42u16 << 8) | 11; HUF_TABLE_SIZE];
-    let table = &T11;
+    let table = &HUF_KANI_X1_TABLE;
 
-    let in0 = [0xA5u8; 16];
-    let in1 = [0x5Au8; 16];
-    let in2 = [0x3Cu8; 16];
-    let in3 = [0xC3u8; 16];
+    let in0 = [0xA5u8; 24];
+    let in1 = [0x5Au8; 24];
+    let in2 = [0x3Cu8; 24];
+    let in3 = [0xC3u8; 24];
 
-    let mut b0_ptr: usize = 8;
-    let mut b1_ptr: usize = 8;
-    let mut b2_ptr: usize = 8;
-    let mut b3_ptr: usize = 8;
+    let mut b0_ptr: usize = 16;
+    let mut b1_ptr: usize = 16;
+    let mut b2_ptr: usize = 16;
+    let mut b3_ptr: usize = 16;
     let mut b0_c: u64 = 0;
     let mut b1_c: u64 = 0;
     let mut b2_c: u64 = 0;
@@ -2068,7 +2456,7 @@ fn kani_zstd_huf_decode_4streams_x1_wasm128() {
     let part = dst_len.div_ceil(4);
     let mut dst_buf = [0u8; 40];
 
-    // SAFETY: Each `in_k.len() == 16 >= 8`, `b_k_ptr == 8 <= 16 - 8`, `b_k_bits <= 8`,
+    // SAFETY: Each `in_k.len() == 24 >= 8`, `b_k_ptr == 16 <= 24 - 8`, `b_k_bits <= 8`,
     // `part == dst_len.div_ceil(4)`, `3 * part <= dst_len`, and all table entries have `nb_bits in 1..=11`.
     let written = unsafe {
         huf_decode_4streams_x1_wasm128(
@@ -2093,35 +2481,34 @@ fn kani_zstd_huf_decode_4streams_x1_wasm128() {
             table,
         )
     };
-    assert!(written <= dst_len - 3 * part);
+    assert!(written > 0 && written <= dst_len - 3 * part);
     assert!(b0_ptr <= in0.len() - 8);
     assert!(b1_ptr <= in1.len() - 8);
     assert!(b2_ptr <= in2.len() - 8);
     assert!(b3_ptr <= in3.len() - 8);
+    kani::cover!(written >= 10, "wasm128 x1 runs 2 batch iterations");
 }
 
 /// Executes real `zstd::simd_wasm128::huf_decode_4streams_x2_wasm128` on 4 input streams,
-/// symbolic initial bit offsets (`0..=8`), and symbolic `dst` length (`44..=64`).
+/// symbolic initial bit offsets (`0..=8`), mixed `(count, nb_bits)` entries, and
+/// symbolic `dst` length (`44..=64`).
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(2)]
+#[kani::unwind(4)]
 fn kani_zstd_huf_decode_4streams_x2_wasm128() {
-    use crate::zstd::HUF_TABLE_SIZE;
     use crate::zstd::simd_wasm128::huf_decode_4streams_x2_wasm128;
 
-    const T2_11: [u32; HUF_TABLE_SIZE] =
-        [(2u32 << 24) | (0x43u32 << 16) | (0x42u32 << 8) | 11; HUF_TABLE_SIZE];
-    let x2_table = &T2_11;
+    let x2_table = &HUF_KANI_X2_TABLE;
 
-    let in0 = [0xA5u8; 16];
-    let in1 = [0x5Au8; 16];
-    let in2 = [0x3Cu8; 16];
-    let in3 = [0xC3u8; 16];
+    let in0 = [0xA5u8; 24];
+    let in1 = [0x5Au8; 24];
+    let in2 = [0x3Cu8; 24];
+    let in3 = [0xC3u8; 24];
 
-    let mut b0_ptr: usize = 8;
-    let mut b1_ptr: usize = 8;
-    let mut b2_ptr: usize = 8;
-    let mut b3_ptr: usize = 8;
+    let mut b0_ptr: usize = 16;
+    let mut b1_ptr: usize = 16;
+    let mut b2_ptr: usize = 16;
+    let mut b3_ptr: usize = 16;
     let mut b0_c: u64 = 0;
     let mut b1_c: u64 = 0;
     let mut b2_c: u64 = 0;
@@ -2137,7 +2524,7 @@ fn kani_zstd_huf_decode_4streams_x2_wasm128() {
     let part = dst_len.div_ceil(4);
     let mut dst_buf = [0u8; 64];
 
-    // SAFETY: Each `in_k.len() == 16 >= 8`, `b_k_ptr == 8 <= 16 - 8`, `b_k_bits <= 8`,
+    // SAFETY: Each `in_k.len() == 24 >= 8`, `b_k_ptr == 16 <= 24 - 8`, `b_k_bits <= 8`,
     // `part == dst_len.div_ceil(4)`, `3 * part <= dst_len`, and all entries have `count in 1..=2`, `nb_bits in 1..=11`.
     let written = unsafe {
         huf_decode_4streams_x2_wasm128(
@@ -2162,10 +2549,10 @@ fn kani_zstd_huf_decode_4streams_x2_wasm128() {
             x2_table,
         )
     };
-    assert!(written[0] <= part);
-    assert!(written[1] <= part);
-    assert!(written[2] <= part);
-    assert!(written[3] <= dst_len - 3 * part);
+    assert!(written[0] > 0 && written[0] <= part);
+    assert!(written[1] > 0 && written[1] <= part);
+    assert!(written[2] > 0 && written[2] <= part);
+    assert!(written[3] > 0 && written[3] <= dst_len - 3 * part);
     assert!(b0_ptr <= in0.len() - 8);
     assert!(b1_ptr <= in1.len() - 8);
     assert!(b2_ptr <= in2.len() - 8);

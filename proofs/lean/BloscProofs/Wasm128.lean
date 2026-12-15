@@ -97,6 +97,25 @@ theorem wasm32_bitshuffle_no_overflow
   unfold wasm32IsizeMax wasm32UsizeMax at *
   exact ⟨by omega, by omega, by omega, hdst_D, by omega, by omega⟩
 
+/-- Remainder group count `r = n_groups % 16` occupies `8 * r ≤ 120 < 128` bytes per
+    byte-plane for ANY `n_groups : Nat` (including `n_groups < 16` with zero full tiles). -/
+theorem wasm32_bitshuffle_remainder_bound (n_groups : Nat) :
+    let r := n_groups % 16
+    8 * r ≤ 120 ∧ 8 * r < 128 := by
+  omega
+
+/-- 32-bit `wasm32` `usize` wrapping-distance guard (`offset.wrapping_sub(1) < limit`):
+    at distance `0`, `0 - 1` wraps to `u32::MAX = 2^32 - 1`, so `dist - 1 < limit`
+    is equivalent to `1 ≤ dist ≤ limit`. -/
+theorem wasm32_wrapping_distance_guard (dist limit : BitVec 32) :
+    dist - 1 < limit ↔ 1 ≤ dist.toNat ∧ dist.toNat ≤ limit.toNat := by
+  change (dist - 1).toNat < limit.toNat ↔ _
+  rw [BitVec.toNat_sub]
+  have := dist.isLt
+  have := limit.isLt
+  change (4294967295 + dist.toNat) % 4294967296 < limit.toNat ↔ _
+  omega
+
 /-- `wasm32` `adler32_wasm128` 32-bit `usize` & `i32x4_dot_i16x8` non-overflow bounds:
     for `rem ≤ 2^31 - 1`, `blocks = min (rem / 16) 344`, `chunk_bytes = 16 * blocks ≤ 5504 ≤ 5552`:
     1. All byte offsets (`pairs * 32`, `chunk_bytes`) fit in `u32` and `≤ rem`.

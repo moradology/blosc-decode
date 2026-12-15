@@ -132,6 +132,14 @@ theorem neon_bitshuffle_tiled_bounds
     omega
   exact ⟨hplane, hout, hD, by omega, by omega⟩
 
+/-- Remainder group count `r = G % 16` occupies `8 * r ≤ 120 < 128` bytes per
+    byte-plane for ANY `G : Nat` (including `G < 16` with zero full tiles),
+    fitting inside the 128-byte NEON stack scratch tile. -/
+theorem neon_bitshuffle_remainder_bound (G : Nat) :
+    let r := G % 16
+    8 * r ≤ 120 ∧ 8 * r < 128 := by
+  omega
+
 /-! ## 2. NEON Adler-32 Chunk Non-Overflow Bounds -/
 
 /-- Each pair of 16-byte blocks forms one row. Padding the first partial row with
