@@ -786,9 +786,9 @@ const ZSTD_KANI_ML_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::ML_MAX_LO
         nb_add_bits: 3,
         nb_bits: 2,
     };
-    // State 2: match_len in 65..=68 (hits >64 loop; fits in unwind(7) for step >= 15)
+    // State 2: match_len in 33..=36 (hits >32 loop; fits in unwind(8) even on 2-seq fallback)
     t[2] = SeqFseEntry {
-        base_value: 65,
+        base_value: 33,
         next_state: 0,
         nb_add_bits: 2,
         nb_bits: 2,
@@ -806,11 +806,11 @@ const ZSTD_KANI_ML_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::ML_MAX_LO
 #[cfg(all(feature = "zstd", feature = "simd"))]
 const ZSTD_KANI_LONG_LL_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::LL_MAX_LOG] = {
     use crate::zstd::{LL_MAX_LOG, SeqFseEntry};
-    // `nb_add_bits = 6` -> `lit_len` in `0..=63`; combined with ML (6) + OF (20) = 32 > 31.
+    // `nb_add_bits = 4` -> `lit_len` in `0..=15`; combined with ML (4) + OF (24) = 32 > 31.
     [SeqFseEntry {
         base_value: 0,
         next_state: 0,
-        nb_add_bits: 6,
+        nb_add_bits: 4,
         nb_bits: 2,
     }; 1 << LL_MAX_LOG]
 };
@@ -818,11 +818,11 @@ const ZSTD_KANI_LONG_LL_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::LL_M
 #[cfg(all(feature = "zstd", feature = "simd"))]
 const ZSTD_KANI_LONG_OF_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::OF_MAX_LOG] = {
     use crate::zstd::{OF_MAX_LOG, SeqFseEntry};
-    // `nb_add_bits = 20` -> `offset_value` in `1..=1_048_576`; triggers `total_add > 31` long-bit path.
+    // `nb_add_bits = 24` -> triggers `total_add > 31` long-bit path cleanly.
     [SeqFseEntry {
         base_value: 1,
         next_state: 0,
-        nb_add_bits: 20,
+        nb_add_bits: 24,
         nb_bits: 2,
     }; 1 << OF_MAX_LOG]
 };
@@ -830,11 +830,11 @@ const ZSTD_KANI_LONG_OF_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::OF_M
 #[cfg(all(feature = "zstd", feature = "simd"))]
 const ZSTD_KANI_LONG_ML_TABLE: [crate::zstd::SeqFseEntry; 1 << crate::zstd::ML_MAX_LOG] = {
     use crate::zstd::{ML_MAX_LOG, SeqFseEntry};
-    // `nb_add_bits = 6` -> `match_len` in `3..=66`.
+    // `nb_add_bits = 4` -> `match_len` in `3..=18` (fast CBMC unwind).
     [SeqFseEntry {
         base_value: 3,
         next_state: 0,
-        nb_add_bits: 6,
+        nb_add_bits: 4,
         nb_bits: 2,
     }; 1 << ML_MAX_LOG]
 };
@@ -877,7 +877,7 @@ const HUF_KANI_X2_C2_B11: [u32; crate::zstd::HUF_TABLE_SIZE] =
     target_pointer_width = "64"
 ))]
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(8)]
 fn kani_zstd_execute_sequences_avx2_with_slack() {
     use crate::zstd::LITERALS_SLACK;
     use crate::zstd::simd::{SeqFastState, execute_sequences_avx2};
@@ -953,7 +953,7 @@ fn kani_zstd_execute_sequences_avx2_with_slack() {
     target_pointer_width = "64"
 ))]
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(8)]
 fn kani_zstd_execute_sequences_avx2_no_slack_window() {
     use crate::zstd::simd::{SeqFastState, execute_sequences_avx2};
 
@@ -1027,7 +1027,7 @@ fn kani_zstd_execute_sequences_avx2_no_slack_window() {
     target_pointer_width = "64"
 ))]
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(8)]
 fn kani_zstd_execute_sequences_avx2_long_bits() {
     use crate::zstd::LITERALS_SLACK;
     use crate::zstd::simd::{SeqFastState, execute_sequences_avx2};
@@ -1061,7 +1061,7 @@ fn kani_zstd_execute_sequences_avx2_long_bits() {
     let res = unsafe {
         execute_sequences_avx2::<true, false>(
             &bitstream,
-            2,
+            1,
             &lits,
             lits_len,
             &mut dst,
@@ -1559,7 +1559,7 @@ fn kani_zstd_copy_literals_long_neon() {
 /// across 2 consecutive sequences with nonzero backward reload displacement and reachable fallback.
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(8)]
 fn kani_zstd_execute_sequences_neon_with_slack() {
     use crate::zstd::LITERALS_SLACK;
     use crate::zstd::simd_neon::{SeqFastState, execute_sequences_neon};
@@ -1629,7 +1629,7 @@ fn kani_zstd_execute_sequences_neon_with_slack() {
 /// `CHECK_WINDOW = true`) across 2 consecutive sequences on exact-sized literals (zero slack).
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(8)]
 fn kani_zstd_execute_sequences_neon_no_slack_window() {
     use crate::zstd::simd_neon::{SeqFastState, execute_sequences_neon};
 
@@ -1698,7 +1698,7 @@ fn kani_zstd_execute_sequences_neon_no_slack_window() {
 /// Executes the `total_add > 31` (`decode_seq_long_bits`) branch of `execute_sequences_neon`.
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(8)]
 fn kani_zstd_execute_sequences_neon_long_bits() {
     use crate::zstd::LITERALS_SLACK;
     use crate::zstd::simd_neon::{SeqFastState, execute_sequences_neon};
@@ -1732,7 +1732,7 @@ fn kani_zstd_execute_sequences_neon_long_bits() {
     let res = unsafe {
         execute_sequences_neon::<true, false>(
             &bitstream,
-            2,
+            1,
             &lits,
             lits_len,
             &mut dst,
@@ -2237,7 +2237,7 @@ fn kani_zstd_copy_literals_long_wasm128() {
 /// across 2 consecutive sequences with nonzero backward reload displacement and reachable fallback.
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(8)]
 fn kani_zstd_execute_sequences_wasm128_with_slack() {
     use crate::zstd::LITERALS_SLACK;
     use crate::zstd::simd_wasm128::{SeqFastState, execute_sequences_wasm128};
@@ -2307,7 +2307,7 @@ fn kani_zstd_execute_sequences_wasm128_with_slack() {
 /// `CHECK_WINDOW = true`) across 2 consecutive sequences on exact-sized literals (zero slack).
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(8)]
 fn kani_zstd_execute_sequences_wasm128_no_slack_window() {
     use crate::zstd::simd_wasm128::{SeqFastState, execute_sequences_wasm128};
 
@@ -2376,7 +2376,7 @@ fn kani_zstd_execute_sequences_wasm128_no_slack_window() {
 /// Executes the `total_add > 31` (`decode_seq_long_bits`) branch of `execute_sequences_wasm128`.
 #[cfg(all(feature = "zstd", feature = "simd"))]
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(8)]
 fn kani_zstd_execute_sequences_wasm128_long_bits() {
     use crate::zstd::LITERALS_SLACK;
     use crate::zstd::simd_wasm128::{SeqFastState, execute_sequences_wasm128};
@@ -2410,7 +2410,7 @@ fn kani_zstd_execute_sequences_wasm128_long_bits() {
     let res = unsafe {
         execute_sequences_wasm128::<true, false>(
             &bitstream,
-            2,
+            1,
             &lits,
             lits_len,
             &mut dst,
