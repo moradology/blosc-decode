@@ -1337,7 +1337,7 @@ fn standard_traits_const_limits_and_header_nblocks() {
     // `From<lz4::Error> for Error`
     let lz4_err: Error = crate::lz4::Error::Malformed.into();
     assert_eq!(lz4_err, Error::Lz4(crate::lz4::Error::Malformed));
-    assert!(alloc::format!("{lz4_err}").contains("malformed LZ4 block"));
+    assert_eq!(alloc::format!("{lz4_err}"), "raw lz4 decode failed");
 
     // `Filter` Display
     assert_eq!(alloc::format!("{}", Filter::None), "none");
