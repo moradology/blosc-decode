@@ -407,38 +407,6 @@ pub fn unshuffle_into(src: &[u8], dst: &mut [u8], elem_size: usize) -> Result<()
     Ok(())
 }
 
-/// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle) into a caller-supplied
-/// `Vec<u8>` (resized to `src.len()`, reusing its existing allocation without zeroing when
-/// `dst.len() >= src.len()`).
-///
-/// When writing into a pre-sized slice, stack array, or slab sub-slice, prefer [`unshuffle_into`]
-/// to avoid `Vec` resizing altogether.
-///
-/// # Errors
-///
-/// Returns [`Error::InvalidArgument`] if `elem_size == 0`.
-///
-/// ```
-/// use blosc_decode::shuffle::unshuffle_bytes_into;
-/// let mut out = Vec::new();
-/// unshuffle_bytes_into(&[1, 3, 2, 4], &mut out, 2)?;
-/// assert_eq!(out, [1, 2, 3, 4]);
-/// # Ok::<(), blosc_decode::Error>(())
-/// ```
-pub fn unshuffle_bytes_into(src: &[u8], dst: &mut Vec<u8>, elem_size: usize) -> Result<(), Error> {
-    if elem_size == 0 {
-        return Err(Error::InvalidArgument("elementsize must be >= 1"));
-    }
-    if elem_size == 1 || src.is_empty() {
-        dst.clear();
-        dst.extend_from_slice(src);
-        return Ok(());
-    }
-    dst.resize(src.len(), 0);
-    unshuffle_slice(src, dst, elem_size);
-    Ok(())
-}
-
 /// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle) into a new `Vec<u8>`.
 ///
 /// # Errors
@@ -452,8 +420,14 @@ pub fn unshuffle_bytes_into(src: &[u8], dst: &mut Vec<u8>, elem_size: usize) -> 
 /// # Ok::<(), blosc_decode::Error>(())
 /// ```
 pub fn unshuffle_bytes(src: &[u8], elem_size: usize) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    unshuffle_bytes_into(src, &mut out, elem_size)?;
+    if elem_size == 0 {
+        return Err(Error::InvalidArgument("elementsize must be >= 1"));
+    }
+    if elem_size == 1 {
+        return Ok(src.to_vec());
+    }
+    let mut out = alloc::vec![0; src.len()];
+    unshuffle_into(src, &mut out, elem_size)?;
     Ok(out)
 }
 

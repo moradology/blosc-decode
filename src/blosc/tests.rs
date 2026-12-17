@@ -928,7 +928,7 @@ fn zlib_trailing_bytes_are_rejected() {
 
 #[test]
 fn scratch_traits_and_reusable_entry_points() {
-    fn assert_traits<T: Send + Sync + fmt::Debug + Default + Clone>() {}
+    fn assert_traits<T: Send + Sync + fmt::Debug + Default>() {}
     assert_traits::<Scratch>();
 
     let mut stored = vec![2u8, 1, BLOSC_MEMCPYED, 1];
@@ -994,11 +994,8 @@ fn scratch_traits_and_reusable_entry_points() {
         Ok(6)
     );
 
-    // Clone returns a fresh empty `Scratch` without copying stale scratch bytes.
     scratch.ensure_len(4096).unwrap();
     assert!(scratch.allocated_bytes() >= 4096);
-    let cloned = scratch.clone();
-    assert_eq!(cloned.allocated_bytes(), 0);
 
     // `shrink_to` trims `block_scratch` down to `max_bytes` (or no-ops when already smaller).
     let before = scratch.allocated_bytes();
@@ -1334,11 +1331,6 @@ fn standard_traits_const_limits_and_header_nblocks() {
     assert_eq!(chunk.nblocks(), header.nblocks());
     assert_eq!(chunk_copy.nblocks(), 2);
 
-    // `From<lz4::Error> for Error`
-    let lz4_err: Error = crate::lz4::Error::Malformed.into();
-    assert_eq!(lz4_err, Error::Lz4(crate::lz4::Error::Malformed));
-    assert_eq!(alloc::format!("{lz4_err}"), "raw lz4 decode failed");
-
     // `Filter` Display
     assert_eq!(alloc::format!("{}", Filter::None), "none");
     assert_eq!(alloc::format!("{}", Filter::Shuffle), "shuffle");
@@ -1671,6 +1663,37 @@ fn stored_items_chunk(typesize: u8, blocksize: u32, data: &[u8]) -> Vec<u8> {
     }
     buf.extend_from_slice(data);
     buf
+}
+
+#[test]
+fn blocks_decode_in_reverse_and_in_parallel() {
+    fn assert_traits<T: Copy + Send + Sync>() {}
+    assert_traits::<Block<'_>>();
+
+    let src = include_bytes!("../../tests/fixtures/blosc_reference/lz4_shuffle_i4_365_bs400.blosc");
+    let expected = decompress(src).unwrap();
+    let chunk = Chunk::open(src, DecodeLimits::default()).unwrap();
+    let mut out = vec![0; expected.len()];
+    let mut scratch = Scratch::new();
+    for block in chunk.blocks().rev() {
+        assert!(!block.is_empty());
+        assert_eq!(block.len(), if block.index() == 3 { 260 } else { 400 });
+        assert_eq!(
+            block.decode_into(&mut out[block.range()], &mut scratch),
+            Ok(block.len())
+        );
+    }
+    assert_eq!(out, expected);
+
+    out.fill(0);
+    std::thread::scope(|scope| {
+        for (block, dst) in chunk.blocks().zip(out.chunks_mut(chunk.max_block_len())) {
+            scope.spawn(move || {
+                assert_eq!(block.decode_into(dst, &mut Scratch::new()), Ok(dst.len()));
+            });
+        }
+    });
+    assert_eq!(out, expected);
 }
 
 #[test]
