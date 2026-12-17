@@ -1581,6 +1581,7 @@ fn run_execute_sequences<const HAS_LIT_SLACK: bool>(
     let scratch = ZstdScratch::new();
     let mut dst = vec![0u8; 256];
     let limits = SeqLimits {
+        history: &[],
         lits_len,
         block_limit: dst.len(),
         max_offset: dst.len(),
@@ -1630,4 +1631,163 @@ fn literals_capacity_overflow_is_fallible() {
         ZstdScratch::new().prepare_literals_buf(isize::MAX as usize),
         Err(Error::AllocationFailed)
     );
+}
+
+mod dictionary {
+    use super::super::*;
+    use super::make_frame;
+    use alloc::vec;
+
+    // zstd 1.5.7 --train --maxdict=1024 --dictID=456789, then --check -D trained.dict.
+    // small uses treeless literals and repeat FSE tables; multi spans three blocks.
+    const DICT: &[u8] = include_bytes!("../../tests/fixtures/zstd/trained.dict");
+    const SMALL: &[u8] = include_bytes!("../../tests/fixtures/zstd/small.zst");
+    const MULTI: &[u8] = include_bytes!("../../tests/fixtures/zstd/multi.zst");
+    const RECORD: &[u8] =
+        b"{\"sensor\":47,\"station\":\"Kansas-3\",\"temperature\":40,\"timestamp\":1700000532}\n";
+
+    #[test]
+    fn trained_frames_reuse() {
+        let dict = ZstdDictionary::parse(DICT).unwrap();
+        assert_eq!(dict.id(), 456789);
+        let mut scratch = ZstdScratch::new();
+        let mut dst = vec![0; 5000 * RECORD.len()];
+        for (src, count) in [(SMALL, 1), (MULTI, 5000), (SMALL, 1)] {
+            let expected = RECORD.repeat(count);
+            let n = decompress_with_dict_into(src, &dict, &mut dst, 1 << 23, &mut scratch).unwrap();
+            assert_eq!(&dst[..n], expected);
+            assert_eq!(
+                decompress_with_dict_capped(src, &dict, n).unwrap(),
+                expected
+            );
+            assert_eq!(
+                decompress_with_dict_capped(src, &dict, n - 1),
+                Err(Error::OutputTooSmall)
+            );
+            let mut no_id = src.to_vec();
+            no_id[4] &= !3;
+            no_id.drain(6..10);
+            assert_eq!(decompress_with_dict(&no_id, &dict).unwrap(), expected);
+            assert!(decompress_into(&no_id, &mut dst, 1 << 23, &mut scratch).is_err());
+        }
+        let mut bad = SMALL.to_vec();
+        bad[6] ^= 1;
+        assert_eq!(
+            decompress_with_dict(&bad, &dict),
+            Err(Error::DictionaryMismatch)
+        );
+        bad[6..10].fill(0);
+        assert_eq!(decompress_with_dict(&bad, &dict).unwrap(), RECORD);
+        *bad.last_mut().unwrap() ^= 1;
+        assert_eq!(decompress_with_dict(&bad, &dict), Err(Error::BadChecksum));
+        assert_eq!(
+            decompress_with_dict_into(SMALL, &dict, &mut dst, 1024, &mut scratch),
+            Err(Error::WindowTooLarge)
+        );
+        for n in 0..SMALL.len() {
+            assert!(decompress_with_dict(&SMALL[..n], &dict).is_err());
+        }
+    }
+
+    #[test]
+    fn formatted_only_and_bounded_repeats() {
+        let dict = ZstdDictionary::parse(DICT).unwrap();
+        let start = DICT.len() - dict.content.len();
+        for n in 0..start + *dict.rep.iter().max().unwrap() {
+            assert!(ZstdDictionary::parse(&DICT[..n]).is_err());
+        }
+        assert!(ZstdDictionary::parse(&dict.content).is_err());
+        for i in [0, 4, 8] {
+            let mut bad = DICT.to_vec();
+            bad[i..i + 4].fill(0);
+            assert!(ZstdDictionary::parse(&bad).is_err());
+            for offset in [0, dict.content.len() + 1, dict.content.len()] {
+                let pos = start - 12 + i;
+                let mut changed = DICT.to_vec();
+                changed[pos..pos + 4].copy_from_slice(&(offset as u32).to_le_bytes());
+                assert_eq!(
+                    ZstdDictionary::parse(&changed).is_ok(),
+                    offset == dict.content.len()
+                );
+            }
+        }
+        for i in 8..start {
+            let mut damaged = DICT.to_vec();
+            damaged[i] ^= 255;
+            if let Ok(d) = ZstdDictionary::parse(&damaged) {
+                let _ = decompress_with_dict_capped(SMALL, &d, 128);
+            }
+        }
+    }
+
+    #[test]
+    fn repeat_crosses_into_overlapping_output() {
+        let mut bytes = DICT.to_vec();
+        let start = bytes.len() - ZstdDictionary::parse(DICT).unwrap().content.len();
+        bytes[start - 8..start - 4].copy_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(b"abc");
+        let dict = ZstdDictionary::parse(&bytes).unwrap();
+        // RLE LL=0, OF=0 (rep2 with no literals), ML=12 (15 bytes).
+        let src = make_frame(15, None, &[61, 0, 0, 0, 1, 0x54, 0, 0, 12, 1]);
+        assert_eq!(
+            decompress_with_dict(&src, &dict).unwrap(),
+            b"abcabcabcabcabc"
+        );
+        assert_eq!(decompress_capped(&src, 15), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn history_window_boundary() {
+        let mut dict = ZstdDictionary::parse(DICT).unwrap();
+        // Explicit 1024-byte window and an RLE block followed by a rep2 match.
+        let mut frame = vec![
+            0x28, 0xb5, 0x2f, 0xfd, 0, 0, 2, 32, 0, 42, 61, 0, 0, 0, 1, 0x54, 0, 0, 12, 1,
+        ];
+        dict.rep[1] = 1027;
+        dict.content.resize(1027, 0);
+        dict.content[1024..].copy_from_slice(b"end");
+        let decoded = decompress_with_dict(&frame, &dict).unwrap();
+        assert_eq!(&decoded[1024..1027], b"end");
+        assert_eq!(&decoded[1027..], &[42; 12]);
+        // Insert one more byte before the match. The history is now inaccessible.
+        frame.splice(10..10, [8, 0, 0, 42]);
+        assert_eq!(decompress_with_dict(&frame, &dict), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn growing_output_tracks_blocks() {
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0];
+        for _ in 0..100 {
+            frame.extend_from_slice(&[8, 0, 0, 42]);
+        }
+        frame.extend_from_slice(&[1, 0, 0]);
+        let decoded = decompress_capped(&frame, 1 << 20).unwrap();
+        assert_eq!(decoded, [42; 100]);
+        assert!(decoded.capacity() < 256);
+        assert_eq!(decompress_capped(&frame, 99), Err(Error::OutputTooSmall));
+    }
+
+    #[test]
+    fn capped_sizes() {
+        let dict = ZstdDictionary::parse(DICT).unwrap();
+        let mut forged = vec![0x28, 0xb5, 0x2f, 0xfd, 0xc0, 0];
+        forged.extend_from_slice(&u64::MAX.to_le_bytes());
+        forged.extend_from_slice(&[9, 0, 0, 42]);
+        assert_eq!(decompress_capped(&forged, 1), Err(Error::OutputTooSmall));
+        assert_eq!(
+            decompress_with_dict_capped(&forged, &dict, 1),
+            Err(Error::OutputTooSmall)
+        );
+        assert_eq!(
+            decompress_capped(&forged, usize::MAX),
+            Err(Error::ContentSizeMismatch)
+        );
+        forged[6..14].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(decompress_capped(&forged, 1).unwrap(), [42]);
+        forged.push(0);
+        assert_eq!(
+            decompress_with_dict(&forged, &dict),
+            Err(Error::TrailingData)
+        );
+    }
 }

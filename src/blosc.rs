@@ -2083,6 +2083,7 @@ fn zstd_into(src: &[u8], dst: &mut [u8], codecs: &mut CodecScratch) -> Result<us
         E::OutputTooSmall => "zstd output exceeds expected block/stream size",
         E::BadChecksum => "zstd content checksum mismatch",
         E::UnsupportedDictionary => "zstd frame requires an unsupported dictionary",
+        E::InvalidDictionary | E::DictionaryMismatch => "invalid zstd dictionary",
         E::AllocationFailed => "zstd literals allocation failed",
         E::WindowTooLarge => "zstd frame window exceeds stream cap",
         E::ContentSizeMismatch => "zstd frame content size does not match the stream size",
