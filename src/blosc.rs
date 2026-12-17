@@ -1074,7 +1074,7 @@ pub struct Chunk<'a> {
     src: &'a [u8],
     header: Header,
     nblocks: usize,
-    ordered: bool,
+    lazy_bounds: bool,
 }
 
 impl<'a> Chunk<'a> {
@@ -1098,13 +1098,7 @@ impl<'a> Chunk<'a> {
             }
             .into());
         };
-        let chunk = Self::new(src, header, limits)?;
-        if chunk.ordered && matches!(header.encoding, Encoding::Compressed { .. }) {
-            for j in 0..chunk.nblocks {
-                chunk.check_block_envelope(j)?;
-            }
-        }
-        Ok(chunk)
+        Self::new(src, header, limits, false)
     }
 
     /// Open a chunk whose on-disk length is `stored_len` from `prefix`, its first bytes.
@@ -1155,24 +1149,34 @@ impl<'a> Chunk<'a> {
                 return Ok(PrefixOpen::NeedMore { min_len: table_end });
             }
         }
-        Ok(PrefixOpen::Ready(Self::new(src, header, limits)?))
+        Ok(PrefixOpen::Ready(Self::new(src, header, limits, true)?))
     }
 
     /// A chunk over its readable bytes `src` (which must hold the header, and the block-offset
     /// table if compressed).
-    fn new(src: &'a [u8], header: Header, limits: DecodeLimits) -> Result<Self, Error> {
+    fn new(
+        src: &'a [u8],
+        header: Header,
+        limits: DecodeLimits,
+        prefix: bool,
+    ) -> Result<Self, Error> {
         let mut chunk = Self {
             src,
             header,
             nblocks: header.nblocks(),
-            ordered: true,
+            lazy_bounds: false,
         };
         if let Some(table) = header.block_table_range() {
             let offsets = src[table.clone()].as_chunks::<4>().0;
             let offset = |j: u32| u32::from_le_bytes(offsets[j as usize]);
             let indices = 0..chunk.nblocks as u32;
-            chunk.ordered = indices.clone().is_sorted_by_key(offset);
-            if !chunk.ordered {
+            if indices.clone().is_sorted_by_key(offset) {
+                if prefix {
+                    chunk.lazy_bounds = true;
+                } else {
+                    chunk.validate_physical_order(indices.rev(), false)?;
+                }
+            } else {
                 // Parallel writers can permute blocks. Validate once in physical order
                 // instead of scanning the table on every random-access decode.
                 if table.len() > limits.max_working_bytes {
@@ -1185,19 +1189,34 @@ impl<'a> Chunk<'a> {
                 reserve_work(&mut order, chunk.nblocks)?;
                 order.extend(indices);
                 order.sort_unstable_by_key(|&j| offset(j));
-                let mut end = header.cbytes;
-                for j in order.into_iter().rev() {
-                    let mut streams = chunk.parse_block_streams(j as usize)?;
-                    streams.cbytes = end;
-                    end = streams.pos;
-                    match streams.validate() {
-                        Ok(()) | Err(Error::OutOfPrefix { .. }) => {}
-                        Err(err) => return Err(err),
-                    }
-                }
+                chunk.validate_physical_order(order.into_iter().rev(), prefix)?;
             }
         }
         Ok(chunk)
+    }
+
+    // Walk backwards once so every alias uses the next distinct physical start.
+    // Once checked, immutable stream envelopes need no further table searches.
+    fn validate_physical_order(
+        &self,
+        descending: impl Iterator<Item = u32>,
+        prefix: bool,
+    ) -> Result<(), Error> {
+        let mut start = self.header.cbytes;
+        let mut end = start;
+        for j in descending {
+            let mut streams = self.parse_block_streams(j as usize)?;
+            if streams.pos < start {
+                end = start;
+                start = streams.pos;
+            }
+            streams.cbytes = end;
+            match streams.validate() {
+                Err(Error::OutOfPrefix { .. }) if prefix => {}
+                result => result?,
+            }
+        }
+        Ok(())
     }
 
     fn check_limits(header: &Header, limits: DecodeLimits) -> Result<(), Error> {
@@ -1485,9 +1504,17 @@ impl<'a> Chunk<'a> {
         let table = &self.src[Header::LEN..];
         let bstart = self.header.block_compressed_offset(table, j)?;
         let mut bound = self.header.cbytes;
-        if self.ordered && j + 1 < self.nblocks {
+        if self.lazy_bounds && j + 1 < self.nblocks {
+            // Ordered prefix opens defer validation. Skip aliases by binary search
+            // so random reads never rescan a long run linearly.
+            let offsets = &table.as_chunks::<4>().0[j + 1..self.nblocks];
+            let mut next_index = j + 1;
+            if u32::from_le_bytes(offsets[0]) as usize == bstart {
+                next_index +=
+                    offsets.partition_point(|&v| u32::from_le_bytes(v) as usize == bstart);
+            }
             // An invalid later offset must not hide a readable prefix block.
-            if let Ok(next) = self.header.block_compressed_offset(table, j + 1) {
+            if let Ok(next) = self.header.block_compressed_offset(table, next_index) {
                 bound = next;
             }
         }
