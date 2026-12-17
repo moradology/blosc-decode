@@ -39,12 +39,12 @@
 //! * The declared window must not exceed the caller's `max_window`, and output never
 //!   exceeds `dst.len()` (a declared `Frame_Content_Size` larger than `dst` is rejected
 //!   before decoding).
-//! * Matches may not reach before the start of the frame's output or further back than the
-//!   frame window allows; block sizes, literal counts, Huffman and FSE tables, and the
+//! * Except for supplied dictionary history, matches must stay within the
+//!   frame window. Block sizes, literal counts, Huffman and FSE tables, and the
 //!   bitstreams (which must be consumed exactly) are all validated.
 //! * The XXH64 content checksum is verified whenever the frame carries one.
-//! * Frames that need an external dictionary are rejected
-//!   ([`Error::UnsupportedDictionary`]).
+//! * Use [`decompress_capped`] for bounded allocation or [`decompress_with_dict_capped`]
+//!   with a parsed [`ZstdDictionary`] for frames using trained dictionaries.
 //!
 //! Bytes of `dst` past the returned length may be overwritten, and the contents of `dst` are
 //! unspecified after an error.
@@ -145,7 +145,7 @@ pub enum Error {
     SkippableFrame,
     /// The XXH64 content checksum stored after the last block does not match the output.
     BadChecksum,
-    /// The frame declares a non-zero `Dictionary_ID`; external dictionaries are unsupported.
+    /// The frame declares a non-zero `Dictionary_ID`; no dictionary was supplied.
     UnsupportedDictionary,
     /// The frame's window size exceeds the caller's `max_window` cap.
     WindowTooLarge,
@@ -154,8 +154,12 @@ pub enum Error {
     /// Bytes follow the end of the frame (use [`decompress_frames_into`] for concatenated
     /// frames).
     TrailingData,
-    /// The literals workspace could not be allocated.
+    /// The output, dictionary or literals workspace could not be allocated.
     AllocationFailed,
+    /// Invalid formatted dictionary, including raw content.
+    InvalidDictionary,
+    /// The frame names a different dictionary.
+    DictionaryMismatch,
 }
 
 impl core::fmt::Display for Error {
@@ -170,7 +174,11 @@ impl core::fmt::Display for Error {
             Self::WindowTooLarge => "zstd frame window exceeds the configured cap",
             Self::ContentSizeMismatch => "zstd decoded size differs from Frame_Content_Size",
             Self::TrailingData => "trailing bytes after zstd frame",
-            Self::AllocationFailed => "zstd literals allocation failed",
+            Self::AllocationFailed => "zstd allocation failed",
+            Self::InvalidDictionary => {
+                "invalid formatted zstd dictionary (raw content unsupported)"
+            }
+            Self::DictionaryMismatch => "zstd dictionary ID mismatch",
         })
     }
 }
@@ -656,6 +664,14 @@ const PREDEFINED_ML_TABLE: [SeqFseEntry; 64] =
 /// # Ok::<(), blosc_decode::zstd::Error>(())
 /// ```
 pub fn validate_frame_header(src: &[u8], max_window: usize) -> Result<FrameHeader, Error> {
+    parse_header(src, max_window, None)
+}
+
+fn parse_header(
+    src: &[u8],
+    max_window: usize,
+    dict: Option<&ZstdDictionary>,
+) -> Result<FrameHeader, Error> {
     let Some((&magic_bytes, mut rest)) = src.split_first_chunk::<4>() else {
         return Err(Error::Malformed);
     };
@@ -702,8 +718,9 @@ pub fn validate_frame_header(src: &[u8], max_window: usize) -> Result<FrameHeade
         rest = r;
         let mut le = [0u8; 8];
         le[..dict_len].copy_from_slice(dict_bytes);
-        if u64::from_le_bytes(le) != 0 {
-            return Err(Error::UnsupportedDictionary);
+        let id = u64::from_le_bytes(le);
+        if id != 0 && id != u64::from(dict.ok_or(Error::UnsupportedDictionary)?.id) {
+            return Err(Error::DictionaryMismatch);
         }
     }
 
@@ -756,6 +773,185 @@ const fn is_skippable_magic(magic: u32) -> bool {
 // Public entry points
 // ---------------------------------------------------------------------------
 
+/// Owned, reusable RFC 8878 §5 dictionary. Frame decoding never changes its tables.
+#[derive(Clone)]
+pub struct ZstdDictionary {
+    id: u32,
+    seq: SeqTables,
+    huf_table: [u16; HUF_TABLE_SIZE],
+    huf_min_bits: u8,
+    rep: [usize; 3],
+    content: Vec<u8>,
+}
+
+impl core::fmt::Debug for ZstdDictionary {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ZstdDictionary")
+            .field("id", &self.id)
+            .field("content_len", &self.content.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ZstdDictionary {
+    /// Parse a formatted dictionary (magic 0xEC30A437). Raw content is unsupported.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidDictionary`] for invalid headers, tables or repeat offsets,
+    /// or [`Error::AllocationFailed`] if the history cannot be retained.
+    pub fn parse(src: &[u8]) -> Result<Self, Error> {
+        let (&header, mut rest) = src
+            .split_first_chunk::<8>()
+            .ok_or(Error::InvalidDictionary)?;
+        let [_, _, _, _, a, b, c, d] = header;
+        let id = u32::from_le_bytes([a, b, c, d]);
+        if header[..4] != 0xEC30_A437u32.to_le_bytes() || id == 0 {
+            return Err(Error::InvalidDictionary);
+        }
+        let mut s = ZstdScratch::new();
+        let n = decode_huffman_tree(rest, &mut s).map_err(|_| Error::InvalidDictionary)?;
+        rest = &rest[n..];
+        // Dictionary order differs from the sequence header. All tables use compressed mode.
+        for kind in [SeqKind::Of, SeqKind::Ml, SeqKind::Ll] {
+            let n = match kind {
+                SeqKind::Of => s.seq.of.update(2, rest, kind),
+                SeqKind::Ml => s.seq.ml.update(2, rest, kind),
+                SeqKind::Ll => s.seq.ll.update(2, rest, kind),
+            }
+            .map_err(|_| Error::InvalidDictionary)?;
+            rest = rest.get(n..).ok_or(Error::InvalidDictionary)?;
+        }
+        let (offsets, history) = rest.split_at_checked(12).ok_or(Error::InvalidDictionary)?;
+        let mut rep = [0; 3];
+        for (value, bytes) in rep.iter_mut().zip(offsets.as_chunks::<4>().0) {
+            *value = u32::from_le_bytes(*bytes) as usize;
+            if !(1..=history.len()).contains(value) {
+                return Err(Error::InvalidDictionary);
+            }
+        }
+        let mut content = Vec::new();
+        content
+            .try_reserve_exact(history.len())
+            .map_err(|_| Error::AllocationFailed)?;
+        content.extend_from_slice(history);
+        Ok(Self {
+            id,
+            seq: s.seq,
+            huf_table: s.huf_table,
+            huf_min_bits: s.huf_min_bits,
+            rep,
+            content,
+        })
+    }
+
+    /// The nonzero Dictionary_ID stored in the dictionary.
+    #[must_use]
+    pub const fn id(&self) -> u32 {
+        self.id
+    }
+}
+
+/// Decode one frame into at most `max_output` bytes, with a 128 MiB window limit.
+/// Output grows by block, independently of the declared content size.
+///
+/// # Errors
+/// As [`decompress_into`], including [`Error::OutputTooSmall`] for exceeding the cap.
+pub fn decompress_capped(src: &[u8], max_output: usize) -> Result<Vec<u8>, Error> {
+    decode_owned(src, None, max_output)
+}
+
+/// Like [`decompress_capped`] with a trained dictionary, even for frames omitting the ID.
+///
+/// # Errors
+/// As [`decompress_capped`]. A mismatched nonzero ID returns [`Error::DictionaryMismatch`].
+pub fn decompress_with_dict_capped(
+    src: &[u8],
+    dict: &ZstdDictionary,
+    max_output: usize,
+) -> Result<Vec<u8>, Error> {
+    decode_owned(src, Some(dict), max_output)
+}
+
+/// Decode one frame with a trained dictionary and a 128 MiB window limit.
+/// For untrusted data use [`decompress_with_dict_capped`] to also bound total output.
+///
+/// # Errors
+/// As [`decompress_with_dict_capped`].
+pub fn decompress_with_dict(src: &[u8], dict: &ZstdDictionary) -> Result<Vec<u8>, Error> {
+    decompress_with_dict_capped(src, dict, usize::MAX)
+}
+
+/// Like [`decompress_into`] with reusable dictionary and scratch, including for ID-less frames.
+///
+/// # Errors
+/// As [`decompress_into`]. A mismatched nonzero ID returns [`Error::DictionaryMismatch`].
+pub fn decompress_with_dict_into(
+    src: &[u8],
+    dict: &ZstdDictionary,
+    dst: &mut [u8],
+    max_window: usize,
+    scratch: &mut ZstdScratch,
+) -> Result<usize, Error> {
+    let hdr = parse_header(src, max_window, Some(dict))?;
+    let (used, n) = decode_frame(src, Output::Fixed(dst), &hdr, scratch, Some(dict))?;
+    if used != src.len() {
+        return Err(Error::TrailingData);
+    }
+    Ok(n)
+}
+
+fn decode_owned(src: &[u8], dict: Option<&ZstdDictionary>, cap: usize) -> Result<Vec<u8>, Error> {
+    let hdr = parse_header(src, 128 << 20, dict)?;
+    let mut buf = Vec::new();
+    let (used, n) = decode_frame(
+        src,
+        Output::Growing(&mut buf, cap),
+        &hdr,
+        &mut ZstdScratch::new(),
+        dict,
+    )?;
+    if used != src.len() {
+        return Err(Error::TrailingData);
+    }
+    buf.truncate(n);
+    if buf.capacity() > n.saturating_mul(2) {
+        buf.shrink_to_fit();
+    }
+    Ok(buf)
+}
+
+enum Output<'a> {
+    Fixed(&'a mut [u8]),
+    Growing(&'a mut Vec<u8>, usize),
+}
+
+impl Output<'_> {
+    fn limit(&self) -> usize {
+        match self {
+            Self::Fixed(dst) => dst.len(),
+            Self::Growing(_, cap) => *cap,
+        }
+    }
+
+    fn prepare(&mut self, end: usize) -> Result<&mut [u8], Error> {
+        match self {
+            Self::Fixed(dst) => Ok(dst),
+            Self::Growing(buf, cap) => {
+                let end = end.min(*cap);
+                if end > buf.capacity() {
+                    let target = end.max(buf.capacity().saturating_mul(2).min(*cap));
+                    buf.try_reserve_exact(target - buf.len())
+                        .map_err(|_| Error::AllocationFailed)?;
+                }
+                if end > buf.len() {
+                    buf.resize(end, 0);
+                }
+                Ok(buf)
+            }
+        }
+    }
+}
+
 /// Decode exactly one Zstandard frame (`src` must contain the whole frame and nothing
 /// else) into `dst`, returning the number of bytes written.
 ///
@@ -803,7 +999,7 @@ pub(crate) fn decompress_validated_into(
     hdr: &FrameHeader,
     scratch: &mut ZstdScratch,
 ) -> Result<usize, Error> {
-    let (consumed, written) = decode_frame(src, dst, hdr, scratch)?;
+    let (consumed, written) = decode_frame(src, Output::Fixed(dst), hdr, scratch, None)?;
     if consumed != src.len() {
         return Err(Error::TrailingData);
     }
@@ -859,7 +1055,13 @@ pub fn decompress_frames_into(
             continue;
         }
         let hdr = validate_frame_header(rest, max_window)?;
-        let (consumed, written) = decode_frame(rest, &mut dst[out_pos..], &hdr, scratch)?;
+        let (consumed, written) = decode_frame(
+            rest,
+            Output::Fixed(&mut dst[out_pos..]),
+            &hdr,
+            scratch,
+            None,
+        )?;
         in_pos += consumed;
         out_pos += written;
     }
@@ -870,12 +1072,13 @@ pub fn decompress_frames_into(
 /// `(bytes consumed from src, bytes written to dst)`.
 fn decode_frame(
     src: &[u8],
-    dst: &mut [u8],
+    mut output: Output,
     hdr: &FrameHeader,
     scratch: &mut ZstdScratch,
+    dict: Option<&ZstdDictionary>,
 ) -> Result<(usize, usize), Error> {
     if let Some(fcs) = hdr.content_size
-        && fcs > dst.len() as u64
+        && fcs > output.limit() as u64
     {
         return Err(Error::OutputTooSmall);
     }
@@ -883,7 +1086,15 @@ fn decode_frame(
     scratch.reset_frame();
     let mut pos = hdr.header_len;
     let mut out_pos = 0usize;
-    let mut rep = [1usize, 4, 8];
+    let (mut rep, history) = if let Some(d) = dict {
+        scratch.seq.clone_from(&d.seq);
+        scratch.huf_table = d.huf_table;
+        scratch.huf_min_bits = d.huf_min_bits;
+        scratch.huf_ready = true;
+        (d.rep, d.content.as_slice())
+    } else {
+        ([1, 4, 8], &[][..])
+    };
 
     loop {
         let Some(&[b0, b1, b2]) = src.get(pos..pos + 3) else {
@@ -899,6 +1110,12 @@ fn decode_frame(
             return Err(Error::Malformed);
         }
 
+        let room = if block_type == 2 {
+            hdr.block_max_size
+        } else {
+            block_size
+        };
+        let dst = output.prepare(out_pos + room)?;
         match block_type {
             0 => {
                 // Raw_Block
@@ -931,15 +1148,16 @@ fn decode_frame(
                 };
                 pos += block_size;
                 let block_start = out_pos;
-                out_pos = decode_compressed_block(
-                    block_src,
-                    dst,
-                    out_pos,
-                    hdr.window_size,
-                    hdr.block_max_size,
-                    &mut rep,
-                    scratch,
-                )?;
+                out_pos = match decode_compressed_block(
+                    block_src, dst, out_pos, hdr, history, &mut rep, scratch,
+                ) {
+                    Err(Error::OutputTooSmall)
+                        if output.limit() - block_start >= hdr.block_max_size =>
+                    {
+                        return Err(Error::Malformed);
+                    }
+                    result => result?,
+                };
                 if out_pos - block_start > hdr.block_max_size {
                     return Err(Error::Malformed);
                 }
@@ -966,7 +1184,7 @@ fn decode_frame(
             return Err(Error::Malformed);
         };
         pos += 4;
-        if xxh64(&dst[..out_pos], 0) as u32 != u32::from_le_bytes(ck_bytes) {
+        if xxh64(&output.prepare(out_pos)?[..out_pos], 0) as u32 != u32::from_le_bytes(ck_bytes) {
             return Err(Error::BadChecksum);
         }
     }
@@ -993,11 +1211,12 @@ fn decode_compressed_block(
     block_src: &[u8],
     dst: &mut [u8],
     out_pos: usize,
-    window_size: u64,
-    block_max_size: usize,
+    hdr: &FrameHeader,
+    history: &[u8],
     rep: &mut [usize; 3],
     scratch: &mut ZstdScratch,
 ) -> Result<usize, Error> {
+    let block_max_size = hdr.block_max_size;
     if block_src.is_empty() {
         return Err(Error::Malformed);
     }
@@ -1023,7 +1242,9 @@ fn decode_compressed_block(
         return Ok(out_pos + lits.len());
     }
 
-    let max_offset = usize::try_from(window_size).unwrap_or(usize::MAX);
+    let max_offset = usize::try_from(hdr.window_size).unwrap_or(usize::MAX);
+    // Once the frame has surpassed its window, even the first sequence cannot use history.
+    let history = if out_pos > max_offset { &[] } else { history };
     let check_window = max_offset < dst.len();
     let block_limit = out_pos.saturating_add(block_max_size).min(dst.len());
 
@@ -1033,6 +1254,7 @@ fn decode_compressed_block(
                 lits_len,
                 block_limit,
                 max_offset,
+                history,
             };
             if check_window {
                 execute_sequences::<false, true>(
@@ -1063,6 +1285,7 @@ fn decode_compressed_block(
                 lits_len,
                 block_limit,
                 max_offset,
+                history,
             };
             if check_window {
                 execute_sequences::<true, true>(
@@ -2446,7 +2669,8 @@ fn parse_sequences_header(src: &[u8], tables: &mut SeqTables) -> Result<(usize, 
 
 /// Bounds for executing one block's sequences.
 #[derive(Clone, Copy)]
-struct SeqLimits {
+struct SeqLimits<'a> {
+    history: &'a [u8],
     /// Number of valid literal bytes at the start of the literals slice.
     lits_len: usize,
     /// End of this block's output: `min(block start + Block_Maximum_Size, dst.len())`.
@@ -2583,7 +2807,7 @@ fn execute_sequence_exact(
     lits: &[u8],
     lit_pos: usize,
     seq: Sequence,
-    limits: SeqLimits,
+    limits: SeqLimits<'_>,
 ) -> Result<(usize, usize), Error> {
     let lit_end = lit_pos + seq.lit_len;
     if lit_end > limits.lits_len {
@@ -2598,11 +2822,29 @@ fn execute_sequence_exact(
             Error::Malformed
         });
     }
-    if seq.offset == 0 || seq.offset > match_start || seq.offset > limits.max_offset {
+    dst[out_pos..match_start].copy_from_slice(&lits[lit_pos..lit_end]);
+    let mut pos = match_start;
+    if seq.offset > match_start {
+        // The dictionary is a virtual prefix. Once the source crosses zero,
+        // normal LZ copying handles the output portion, including overlap.
+        if match_start > limits.max_offset {
+            return Err(Error::Malformed);
+        }
+        let back = seq.offset - match_start;
+        let start = limits
+            .history
+            .len()
+            .checked_sub(back)
+            .ok_or(Error::Malformed)?;
+        let n = back.min(seq.match_len);
+        dst[pos..pos + n].copy_from_slice(&limits.history[start..start + n]);
+        pos += n;
+    } else if seq.offset == 0 || seq.offset > limits.max_offset {
         return Err(Error::Malformed);
     }
-    dst[out_pos..match_start].copy_from_slice(&lits[lit_pos..lit_end]);
-    crate::lz4::copy_match_general(dst, match_start, seq.offset, seq.match_len);
+    if pos < seq_end {
+        crate::lz4::copy_match_general(dst, pos, seq.offset, seq_end - pos);
+    }
     Ok((seq_end, lit_end))
 }
 
@@ -2626,7 +2868,7 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
     lits: &[u8],
     dst: &mut [u8],
     mut out_pos: usize,
-    limits: SeqLimits,
+    limits: SeqLimits<'_>,
     rep: &mut [usize; 3],
     t: &SeqTables,
 ) -> Result<usize, Error> {
@@ -2646,7 +2888,12 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
     let fast_limit = limits.block_limit.saturating_sub(FASTLOOP_OUT_SLACK);
 
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_pointer_width = "64"))]
-    if seqs_left > 1 && br.ptr >= 8 && out_pos <= fast_limit && simd::has_avx2_bmi2() {
+    if limits.history.is_empty()
+        && seqs_left > 1
+        && br.ptr >= 8
+        && out_pos <= fast_limit
+        && simd::has_avx2_bmi2()
+    {
         let mut st = simd::SeqFastState {
             seq_idx: 0,
             br_ptr: br.ptr,
@@ -2698,7 +2945,7 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
         target_pointer_width = "64",
         target_feature = "neon"
     ))]
-    if seqs_left > 1 && br.ptr >= 8 && out_pos <= fast_limit {
+    if limits.history.is_empty() && seqs_left > 1 && br.ptr >= 8 && out_pos <= fast_limit {
         let mut st = simd_neon::SeqFastState {
             seq_idx: 0,
             br_ptr: br.ptr,
@@ -2749,7 +2996,7 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
         target_arch = "wasm32",
         target_feature = "simd128"
     ))]
-    if seqs_left > 1 && br.ptr >= 8 && out_pos <= fast_limit {
+    if limits.history.is_empty() && seqs_left > 1 && br.ptr >= 8 && out_pos <= fast_limit {
         let mut st = simd_wasm128::SeqFastState {
             seq_idx: 0,
             br_ptr: br.ptr,
