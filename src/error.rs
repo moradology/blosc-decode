@@ -87,10 +87,6 @@ pub enum Error {
         got: usize,
     },
 
-    /// A standalone raw LZ4 block decode via [`lz4::decompress_into`](crate::lz4::decompress_into)
-    /// failed.
-    Lz4(crate::lz4::Error),
-
     /// A caller-supplied argument is invalid (used by the [`shuffle`](crate::shuffle) helpers).
     InvalidArgument(&'static str),
 }
@@ -198,7 +194,6 @@ impl fmt::Display for Error {
                 f,
                 "scratch buffer too small (need {needed} bytes, got {got})"
             ),
-            Self::Lz4(_) => f.write_str("raw lz4 decode failed"),
             Self::InvalidArgument(what) => write!(f, "invalid argument: {what}"),
         }
     }
@@ -247,7 +242,6 @@ impl core::error::Error for Error {
         match self {
             Self::InvalidHeader(e) => Some(e),
             Self::Unsupported(e) => Some(e),
-            Self::Lz4(e) => Some(e),
             _ => None,
         }
     }
@@ -268,16 +262,9 @@ impl From<Unsupported> for Error {
     }
 }
 
-impl From<crate::lz4::Error> for Error {
-    fn from(e: crate::lz4::Error) -> Self {
-        Self::Lz4(e)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lz4;
     use alloc::string::ToString;
     use core::error::Error as _;
 
@@ -285,7 +272,6 @@ mod tests {
     fn wrapped_errors_expose_their_source() {
         let header = HeaderError::Truncated { len: 7 };
         let unsupported = Unsupported::FormatVersion(3);
-        let malformed = lz4::Error::Malformed;
 
         assert_eq!(
             Error::InvalidHeader(header)
@@ -300,13 +286,6 @@ mod tests {
                 .unwrap()
                 .downcast_ref::<Unsupported>(),
             Some(&unsupported)
-        );
-        assert_eq!(
-            Error::Lz4(malformed)
-                .source()
-                .unwrap()
-                .downcast_ref::<lz4::Error>(),
-            Some(&malformed)
         );
     }
 
@@ -358,11 +337,6 @@ mod tests {
                 Error::Unsupported(Unsupported::Snappy),
                 "unsupported blosc feature",
                 "snappy sub-codec",
-            ),
-            (
-                Error::Lz4(lz4::Error::Malformed),
-                "raw lz4 decode failed",
-                "malformed LZ4 block",
             ),
         ] {
             assert_eq!(error.to_string(), context);

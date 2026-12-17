@@ -16,50 +16,32 @@ Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
 ```toml
 [dependencies]
-blosc-decode = "0.2"
+blosc-decode = "0.3"
 ```
 
+Run this example from the repository root with the included four-block
+[LZ4 fixture](tests/fixtures/blosc_reference/lz4_shuffle_i4_365_bs400.blosc), or substitute your own Blosc chunk.
+
 ```rust
-use blosc_decode::{Chunk, DecodeLimits, Error, PrefixOpen, Scratch, decompress};
+use blosc_decode::{Chunk, DecodeLimits, Scratch, decompress};
 
-// A 24-byte Blosc 1.x chunk: 16-byte header + 8 stored (MEMCPYED) bytes.
-// Real chunks from c-blosc / numcodecs / Zarr work the same way.
-const CHUNK: [u8; 24] = [
-    2, 1, 0x02, 1,         // version, versionlz, flags (MEMCPYED), typesize
-    8, 0, 0, 0,            // nbytes
-    8, 0, 0, 0,            // blocksize
-    24, 0, 0, 0,           // cbytes
-    b'b', b'l', b'o', b's', b'c', b'-', b'r', b's',
-];
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let chunk = std::fs::read("tests/fixtures/blosc_reference/lz4_shuffle_i4_365_bs400.blosc")?;
+    let expected = decompress(&chunk)?;
 
-fn main() -> Result<(), Error> {
-    // 1. One-shot: allocates and returns the decoded bytes (default limits).
-    assert_eq!(decompress(&CHUNK)?, b"blosc-rs");
-
-    // 2. Reusable scratch + caller-owned output: no steady-state allocation on ordered chunks.
+    // Reuse the output and scratch buffers across calls.
     let mut scratch = Scratch::new();
-    let mut out = [0u8; 8];
-    let n = scratch.decompress_into(&CHUNK, &mut out)?;
-    assert_eq!(&out[..n], b"blosc-rs");
+    let mut out = vec![0; expected.len()];
+    scratch.decompress_into(&chunk, &mut out)?;
+    assert_eq!(out, expected);
 
-    // 3. Block-level access to a chunk.
-    let chunk = Chunk::open(&CHUNK, DecodeLimits::default())?;
-    chunk.decode_block_into(0, &mut out, &mut scratch)?;
-    assert_eq!(&out, b"blosc-rs");
-
-    // 4. Ranged reads: open from only the bytes fetched so far. `NeedMore`
-    //    reports the exact byte count to fetch next; no over-reading.
-    let mut have = 4;
-    loop {
-        match Chunk::open_prefix(&CHUNK[..have], CHUNK.len(), DecodeLimits::default())? {
-            PrefixOpen::NeedMore { min_len } => have = min_len, // ranged GET for `min_len` bytes
-            PrefixOpen::Ready(_) => break, // header + offset table present; per-block streams checked on decode
-        }
+    // Each block can also be decoded independently, in any order.
+    let chunk = Chunk::open(&chunk, DecodeLimits::default())?;
+    out.fill(0);
+    for block in chunk.blocks() {
+        block.decode_into(&mut out[block.range()], &mut scratch)?;
     }
-    // Fetch the blocks you need (here: the whole chunk), then decode them.
-    let chunk = Chunk::open(&CHUNK, DecodeLimits::default())?;
-    chunk.decode_block_into(0, &mut out, &mut scratch)?;
-    assert_eq!(&out, b"blosc-rs");
+    assert_eq!(out, expected);
     Ok(())
 }
 ```

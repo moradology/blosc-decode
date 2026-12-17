@@ -1,6 +1,6 @@
 [package]
 name = "blosc-decode"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -11,7 +11,7 @@ keywords = ["blosc", "decompression", "zarr", "numcodecs", "wasm"]
 categories = ["compression", "encoding", "wasm", "no-std"]
 # Ship the library sources and unit-test modules (`src/*/tests.rs`, declared with
 # `#[cfg(test)] mod tests;` in the library) so `cargo test --lib` passes on the unpacked crate.
-# CI checks this. Include the Zstd unit-test fixtures. Keep integration tests, other fixtures,
+# CI checks this. Include the README and Zstd test fixtures. Keep integration tests, other fixtures,
 # and `fuzz/` in the repository.
 include = [
     "/Cargo.toml",
@@ -40,6 +40,7 @@ include = [
     "/src/zstd/simd_neon.rs",
     "/src/zstd/simd_wasm128.rs",
     "/src/zstd/tests.rs",
+    "/tests/fixtures/blosc_reference/lz4_shuffle_i4_365_bs400.blosc",
     "/tests/fixtures/zstd/*",
     "/src/kani_proofs.rs",
     "/src/simd_intrinsics.rs",

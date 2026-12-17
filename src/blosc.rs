@@ -546,9 +546,10 @@ impl Header {
     ///
     /// # Performance
     ///
-    /// Each call scans the whole offset table (O(`nblocks`)), so calling it for every block
-    /// of a chunk is O(`nblocks`²). To get the ranges of many or all blocks, use
-    /// [`Self::block_compressed_ranges_into`], which does one pass.
+    /// For compressed chunks, each call scans all n offsets. Calling it for every block
+    /// takes O(n²). To get the ranges of many or all blocks, use
+    /// [`Self::block_compressed_ranges_into`], which takes O(n) for ordered offsets and O(n log n)
+    /// otherwise. With the whole chunk in memory, decode directly via [`Chunk::blocks`].
     ///
     /// # Errors
     ///
@@ -835,13 +836,6 @@ impl CodecScratch {
     }
 }
 
-impl Clone for Scratch {
-    /// Returns a fresh empty `Scratch`; buffers and sub-codec states are lazily created on demand.
-    fn clone(&self) -> Self {
-        Self::new()
-    }
-}
-
 impl fmt::Debug for Scratch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("Scratch");
@@ -1018,6 +1012,18 @@ impl Block<'_> {
     #[inline]
     pub fn range(&self) -> Range<usize> {
         self.chunk.block_range(self.index).unwrap_or(0..0)
+    }
+
+    /// Decoded byte count. The final block may be shorter than the others.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.range().len()
+    }
+
+    /// Whether this block produces no decoded bytes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.range().is_empty()
     }
 
     /// Decode this block into `dst[..len]` and return `len = self.range().len()`.
@@ -1363,7 +1369,8 @@ impl<'a> Chunk<'a> {
     /// Iterate over [`Block`] handles, one per block in index order.
     ///
     /// Each [`Block`] is `Copy` and knows its index and decoded byte range, so it can be sent
-    /// to a worker and decoded there independently.
+    /// to a worker and decoded there independently. Give each worker its own [`Scratch`]
+    /// and a disjoint output slice.
     ///
     /// ```
     /// use blosc_decode::{Chunk, DecodeLimits, Scratch};
@@ -1382,7 +1389,9 @@ impl<'a> Chunk<'a> {
     /// assert_eq!(&out, b"abcdef");
     /// # Ok::<(), blosc_decode::Error>(())
     /// ```
-    pub fn blocks(&self) -> impl ExactSizeIterator<Item = Block<'a>> + Clone + '_ {
+    pub fn blocks(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Block<'a>> + DoubleEndedIterator + Clone + '_ {
         let chunk = *self;
         (0..self.nblocks).map(move |index| Block { chunk, index })
     }
