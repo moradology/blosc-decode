@@ -39,6 +39,7 @@ pub struct StreamingBloscDecoder {
     pos: usize,
     order: Vec<(u32, u32)>,
     next: usize,
+    group_end: usize,
     pending: Vec<u8>,
     decoded: Vec<u8>,
     scratch: Scratch,
@@ -55,6 +56,7 @@ impl StreamingBloscDecoder {
             pos: 0,
             order: Vec::new(),
             next: 0,
+            group_end: 0,
             pending: Vec::new(),
             decoded: Vec::new(),
             scratch: Scratch::new(),
@@ -67,6 +69,7 @@ impl StreamingBloscDecoder {
         self.header = None;
         self.pos = 0;
         self.next = 0;
+        self.group_end = 0;
         self.order.clear();
         self.pending.clear();
         self.failed = false;
@@ -197,12 +200,6 @@ impl StreamingBloscDecoder {
                 return Ok(());
             }
             self.order.sort_unstable();
-            if let Some(pair) = self.order.windows(2).find(|p| p[0].0 == p[1].0) {
-                return Err(Error::Corrupt {
-                    block: Some(pair[0].1 as usize),
-                    reason: "duplicate block offset",
-                });
-            }
         }
 
         Ok(())
@@ -272,13 +269,23 @@ impl StreamingBloscDecoder {
                 input = &input[skip..];
                 continue;
             }
+            // Cache the run across fragmented pushes. Equal starts are sorted
+            // by logical index, so the first block is also the largest.
+            if self.next == self.group_end {
+                self.group_end += 1;
+                while self.group_end < self.order.len()
+                    && self.order[self.group_end].0 as usize == start
+                {
+                    self.group_end += 1;
+                }
+            }
             let range = h.block_range(j).unwrap();
             let len = if self.order.is_empty() {
                 range.len()
             } else {
                 let end = self
                     .order
-                    .get(self.next + 1)
+                    .get(self.group_end)
                     .map_or(h.cbytes, |p| p.0 as usize);
                 (end - start).min(
                     range
@@ -301,32 +308,37 @@ impl StreamingBloscDecoder {
             if bytes.len() < len {
                 break;
             }
-            let (out, sink) = match &mut dest {
-                Destination::Buffer(out) => (&mut out[range.clone()], None),
-                Destination::Sink(sink) => {
-                    grow_buffer(&mut self.decoded, h.max_block_len())?;
-                    (&mut self.decoded[..range.len()], Some(sink))
+            for index in self.next..self.group_end {
+                let j = self.order.get(index).map_or(index, |p| p.1 as usize);
+                let range = h.block_range(j).unwrap();
+                let (out, sink) = match &mut dest {
+                    Destination::Buffer(out) => (&mut out[range.clone()], None),
+                    Destination::Sink(sink) => {
+                        grow_buffer(&mut self.decoded, h.max_block_len())?;
+                        (&mut self.decoded[..range.len()], Some(sink))
+                    }
+                };
+                let codec = provider
+                    .as_mut()
+                    .map(|p| &mut **p as &mut dyn CodecProvider);
+                match h.decode_block_slice_into_with_codec(j, bytes, out, &mut self.scratch, codec)
+                {
+                    Err(Error::OutOfPrefix { .. }) => {
+                        return Err(Error::Corrupt {
+                            block: Some(j),
+                            reason: "stream exceeds physical block or streaming size bound",
+                        });
+                    }
+                    result => {
+                        result?;
+                    }
                 }
-            };
-            let codec = provider
-                .as_mut()
-                .map(|p| &mut **p as &mut dyn CodecProvider);
-            match h.decode_block_slice_into_with_codec(j, bytes, out, &mut self.scratch, codec) {
-                Err(Error::OutOfPrefix { .. }) => {
-                    return Err(Error::Corrupt {
-                        block: Some(j),
-                        reason: "stream exceeds physical block or streaming size bound",
-                    });
+                if let Some(sink) = sink {
+                    sink(range, out)?;
                 }
-                result => {
-                    result?;
-                }
-            }
-            if let Some(sink) = sink {
-                sink(range, out)?;
             }
             self.pending.clear();
-            self.next += 1;
+            self.next = self.group_end;
         }
         Ok(self.pos - initial)
     }

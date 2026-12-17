@@ -126,8 +126,9 @@ fn physical_order_partial_delivery_and_trailing_bytes() {
 
 #[test]
 fn malformed_and_limits() {
+    compare(&frame(0, 8, 4, &[24, 24, 0, 0]), &[0; 8]);
     for b in [
-        frame(0, 8, 4, &[24, 24, 0, 0]),
+        frame(0, 8, 4, &[24, 25, 0, 0]),
         frame(0, 8, 4, &[20, 28, 0, 0]),
         frame(0, 8, 4, &[24, 28, 4, 0]),
         frame(0, 4, 4, &[20, u32::MAX]),

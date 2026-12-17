@@ -1778,7 +1778,7 @@ fn partial_item_buffer_growth_is_fallible() {
 
 #[test]
 fn block_envelopes_stop_at_the_next_physical_offset() {
-    for next in [24u32, 26, 32] {
+    for next in [25u32, 26, 32] {
         let mut buf = two_block_verbatim_chunk();
         buf[20..24].copy_from_slice(&next.to_le_bytes());
         // A valid zero run inside the first stream would otherwise be decoded again.
