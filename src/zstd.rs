@@ -147,10 +147,6 @@ pub enum Error {
     BadChecksum,
     /// The frame declares a non-zero `Dictionary_ID`; no dictionary was supplied.
     UnsupportedDictionary,
-    /// Invalid formatted dictionary, including raw content.
-    InvalidDictionary,
-    /// The frame names a different dictionary.
-    DictionaryMismatch,
     /// The frame's window size exceeds the caller's `max_window` cap.
     WindowTooLarge,
     /// The number of decoded bytes differs from the header's `Frame_Content_Size`.
@@ -160,6 +156,10 @@ pub enum Error {
     TrailingData,
     /// The output, dictionary or literals workspace could not be allocated.
     AllocationFailed,
+    /// Invalid formatted dictionary, including raw content.
+    InvalidDictionary,
+    /// The frame names a different dictionary.
+    DictionaryMismatch,
 }
 
 impl core::fmt::Display for Error {
@@ -171,14 +171,14 @@ impl core::fmt::Display for Error {
             Self::SkippableFrame => "unexpected zstd skippable frame",
             Self::BadChecksum => "zstd content checksum mismatch",
             Self::UnsupportedDictionary => "zstd frame requires an unsupported dictionary",
-            Self::InvalidDictionary => {
-                "invalid formatted zstd dictionary (raw content unsupported)"
-            }
-            Self::DictionaryMismatch => "zstd dictionary ID mismatch",
             Self::WindowTooLarge => "zstd frame window exceeds the configured cap",
             Self::ContentSizeMismatch => "zstd decoded size differs from Frame_Content_Size",
             Self::TrailingData => "trailing bytes after zstd frame",
             Self::AllocationFailed => "zstd allocation failed",
+            Self::InvalidDictionary => {
+                "invalid formatted zstd dictionary (raw content unsupported)"
+            }
+            Self::DictionaryMismatch => "zstd dictionary ID mismatch",
         })
     }
 }
