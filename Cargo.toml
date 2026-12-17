@@ -11,7 +11,8 @@ keywords = ["blosc", "decompression", "zarr", "numcodecs", "wasm"]
 categories = ["compression", "encoding", "wasm", "no-std"]
 # Ship the library sources and unit-test modules (`src/*/tests.rs`, declared with
 # `#[cfg(test)] mod tests;` in the library) so `cargo test --lib` passes on the unpacked crate.
-# CI checks this. The integration tests, binary test fixtures, and `fuzz/` stay in the repository.
+# CI checks this. Include the Zstd unit-test fixtures. Keep integration tests, other fixtures,
+# and `fuzz/` in the repository.
 include = [
     "/Cargo.toml",
     "/LICENSE",

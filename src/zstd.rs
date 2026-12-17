@@ -40,7 +40,7 @@
 //!   exceeds `dst.len()` (a declared `Frame_Content_Size` larger than `dst` is rejected
 //!   before decoding).
 //! * Except for supplied dictionary history, matches must stay within the
-//!   frame window allows; block sizes, literal counts, Huffman and FSE tables, and the
+//!   frame window. Block sizes, literal counts, Huffman and FSE tables, and the
 //!   bitstreams (which must be consumed exactly) are all validated.
 //! * The XXH64 content checksum is verified whenever the frame carries one.
 //! * Use [`decompress_capped`] for bounded allocation or [`decompress_with_dict_capped`]
@@ -914,6 +914,9 @@ fn decode_owned(src: &[u8], dict: Option<&ZstdDictionary>, cap: usize) -> Result
         return Err(Error::TrailingData);
     }
     buf.truncate(n);
+    if buf.capacity() > n.saturating_mul(2) {
+        buf.shrink_to_fit();
+    }
     Ok(buf)
 }
 
@@ -1145,9 +1148,16 @@ fn decode_frame(
                 };
                 pos += block_size;
                 let block_start = out_pos;
-                out_pos = decode_compressed_block(
+                out_pos = match decode_compressed_block(
                     block_src, dst, out_pos, hdr, history, &mut rep, scratch,
-                )?;
+                ) {
+                    Err(Error::OutputTooSmall)
+                        if output.limit() - block_start >= hdr.block_max_size =>
+                    {
+                        return Err(Error::Malformed);
+                    }
+                    result => result?,
+                };
                 if out_pos - block_start > hdr.block_max_size {
                     return Err(Error::Malformed);
                 }

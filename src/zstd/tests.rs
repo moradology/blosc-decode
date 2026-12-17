@@ -1755,7 +1755,21 @@ mod dictionary {
     }
 
     #[test]
+    fn oversized_compressed_block_is_malformed() {
+        // One literal plus a 15-byte match exceeds the 15-byte single-segment window.
+        let frame = make_frame(15, None, &[69, 0, 0, 8, 42, 1, 0x54, 1, 0, 12, 1]);
+        let dict = ZstdDictionary::parse(DICT).unwrap();
+        assert_eq!(decompress_capped(&frame, usize::MAX), Err(Error::Malformed));
+        assert_eq!(decompress_with_dict(&frame, &dict), Err(Error::Malformed));
+    }
+
+    #[test]
     fn growing_output_tracks_blocks() {
+        let dict = ZstdDictionary::parse(DICT).unwrap();
+        let small = decompress_with_dict(SMALL, &dict).unwrap();
+        assert_eq!(small, RECORD);
+        assert!(small.capacity() <= small.len().saturating_mul(2));
+
         let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0];
         for _ in 0..100 {
             frame.extend_from_slice(&[8, 0, 0, 42]);
