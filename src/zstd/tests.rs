@@ -1601,7 +1601,6 @@ fn run_execute_sequences<const HAS_LIT_SLACK: bool>(
         lits_len,
         block_limit: dst.len(),
         max_offset: dst.len(),
-        truncate: false,
     };
     let mut rep = [1usize, 4, 8];
     // Bitstream content is irrelevant: preconditions are asserted before it is parsed.
