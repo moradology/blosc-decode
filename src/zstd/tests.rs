@@ -1272,7 +1272,7 @@ fn wasm_four_stream_literals_prepare_double_symbol_table() {
         block.push(1); // End marker.
     }
     block.push(0); // No sequences.
-    super::decode_literals(&block, out.len(), &mut out, &mut scratch).unwrap();
+    super::decode_literals::<false>(&block, out.len(), &mut out, &mut scratch).unwrap();
     assert!(scratch.huf_table2_ready && scratch.huf_x2_good);
     assert_eq!(out, [2; 4096]);
 }
