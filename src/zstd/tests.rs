@@ -6,8 +6,9 @@ use super::{
     LL_EXTRA_BITS, LL_MAX_LOG, ML_BASELINE, ML_DEFAULT_DIST, ML_EXTRA_BITS, OF_DEFAULT_DIST,
     PREDEFINED_LL_TABLE, PREDEFINED_ML_TABLE, PREDEFINED_OF_TABLE, SeqFseEntry, SeqKind, SeqLimits,
     ZstdScratch, build_const_seq_fse, build_fse_table, copy_match_short_offset,
-    decode_huffman_tree, decompress_frames_into, decompress_into, execute_sequences,
-    huf_decode_1stream, validate_frame_header, xxh64,
+    decode_huffman_tree, decompress_capped, decompress_frames_capped, decompress_frames_into,
+    decompress_into, decompress_prefix_into, execute_sequences, huf_decode_1stream,
+    validate_frame_header, xxh64,
 };
 
 /// Helper: build a single-segment Zstd frame with optional checksum from raw block bytes.
@@ -82,6 +83,17 @@ fn decode_with_ruzstd(frame: &[u8]) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
+/// Check that `frame` alone yields every proper prefix of its content `expected`.
+fn check_prefixes(frame: &[u8], expected: &[u8]) {
+    let mut scratch = ZstdScratch::new();
+    for n in 0..expected.len() {
+        let mut dst = vec![0xA5; n];
+        let written = decompress_prefix_into(frame, &mut dst, usize::MAX, &mut scratch);
+        assert_eq!(written, Ok(n), "n {n}");
+        assert_eq!(dst, expected[..n], "n {n}");
+    }
+}
+
 #[test]
 fn xxh64_known_vectors() {
     // Reference values from xxHash specification (seed = 0).
@@ -128,6 +140,7 @@ fn raw_rle_and_multi_block_frames_with_checksum() {
     assert_eq!(n, expected.len());
     assert_eq!(out, expected);
     assert_eq!(decode_with_ruzstd(&frame).unwrap(), expected);
+    check_prefixes(&frame, &expected);
 
     // Corrupted checksum must fail with BadChecksum.
     let mut bad_ck = frame.clone();
@@ -176,6 +189,7 @@ fn crafted_repeat_offsets_and_rle_fse_modes() {
     assert_eq!(n, expected.len());
     assert_eq!(&out, expected);
     assert_eq!(decode_with_ruzstd(&frame).unwrap(), expected);
+    check_prefixes(&frame, expected);
 
     // Now test rejecting `lit_len == 0 && offset_value == 3` when `rep0 == 1` (gives offset 0!).
     let mut bad_blocks = Vec::new();
@@ -247,6 +261,7 @@ fn crafted_1stream_huffman_direct_weights_and_treeless_repeat() {
     assert_eq!(n, expected.len());
     assert_eq!(out, expected);
     assert_eq!(decode_with_ruzstd(&frame).unwrap(), expected);
+    check_prefixes(&frame, &expected);
 
     // Ensure `huf_ready` does NOT leak into a subsequent frame: a frame starting with Treeless must fail!
     let mut leak_blocks = Vec::new();
@@ -1137,6 +1152,7 @@ fn two_byte_zero_sequence_count_rejects_trailing_bytes() {
         Ok(16)
     );
     assert_eq!(out, [b'a'; 16]);
+    check_prefixes(&valid_frame, &out);
 
     // Trailing bytes after `0x80 0x00` (such as a spurious modes byte + junk) must be rejected.
     let mut bad_block = valid_block;
@@ -1256,7 +1272,7 @@ fn wasm_four_stream_literals_prepare_double_symbol_table() {
         block.push(1); // End marker.
     }
     block.push(0); // No sequences.
-    super::decode_literals(&block, out.len(), &mut out, &mut scratch).unwrap();
+    super::decode_literals::<false>(&block, out.len(), &mut out, &mut scratch).unwrap();
     assert!(scratch.huf_table2_ready && scratch.huf_x2_good);
     assert_eq!(out, [2; 4096]);
 }
@@ -1631,6 +1647,350 @@ fn literals_capacity_overflow_is_fallible() {
         ZstdScratch::new().prepare_literals_buf(isize::MAX as usize),
         Err(Error::AllocationFailed)
     );
+}
+
+/// The first `n` bytes as `ruzstd`'s block-level decoder yields them from a possibly
+/// truncated `src`: whole blocks are decoded until at least `n` bytes exist.
+fn ruzstd_prefix(src: &[u8], n: usize) -> Option<Vec<u8>> {
+    use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+    let mut cursor = src;
+    let mut dec = FrameDecoder::new();
+    dec.init(&mut cursor).ok()?;
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let finished = dec
+        .decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBytes(n))
+        .ok()?;
+    if !finished {
+        // An empty last raw block ends the frame, so `collect` returns all decoded bytes.
+        dec.decode_blocks(&[1u8, 0, 0][..], BlockDecodingStrategy::UptoBlocks(1))
+            .ok()?;
+    }
+    let mut out = dec.collect()?;
+    (out.len() >= n).then(|| {
+        out.truncate(n);
+        out
+    })
+}
+
+/// Offsets in `frame` where its header and each of its blocks end.
+fn block_ends(frame: &[u8]) -> Vec<usize> {
+    let mut pos = validate_frame_header(frame, usize::MAX)
+        .unwrap()
+        .header_len();
+    let mut ends = vec![pos];
+    loop {
+        let bh = u32::from_le_bytes([frame[pos], frame[pos + 1], frame[pos + 2], 0]);
+        pos += 3 + if (bh >> 1) & 3 == 1 {
+            1
+        } else {
+            (bh >> 3) as usize
+        };
+        ends.push(pos);
+        if bh & 1 != 0 {
+            return ends;
+        }
+    }
+}
+
+/// Frame without `Frame_Content_Size` (1 MiB window) around raw `blocks`.
+fn make_unsized_frame(blocks: &[u8]) -> Vec<u8> {
+    [&[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x50][..], blocks].concat()
+}
+
+#[test]
+fn prefix_decode_matches_ruzstd_block_prefixes() {
+    use ruzstd::encoding::CompressionLevel;
+    let len = 300_000;
+    let mut scratch = ZstdScratch::new();
+    for (flavour, level) in [
+        (0, CompressionLevel::Fastest),
+        (2, CompressionLevel::Fastest),
+        (3, CompressionLevel::Fastest),
+        (3, CompressionLevel::Uncompressed),
+    ] {
+        let data = sample_data(len, flavour);
+        let mut frame = ruzstd_compress(&data, level);
+        if validate_frame_header(&frame, usize::MAX)
+            .unwrap()
+            .has_checksum()
+        {
+            // `ruzstd_prefix` cannot end a checksummed frame early.
+            frame[4] &= !0x04;
+            frame.truncate(frame.len() - 4);
+        }
+        let ends = block_ends(&frame);
+        assert_eq!(*ends.last().unwrap(), frame.len());
+        for n in [0, 1, 4095, 131_071, 131_072, 131_073, 200_000, len - 1, len] {
+            for &end in &ends {
+                for (cut, at_block_end) in [(end, true), (end - 1, false)] {
+                    let ctx = (flavour, n, cut, ends.len());
+                    let mut dst = vec![0xA5; n];
+                    let ours =
+                        decompress_prefix_into(&frame[..cut], &mut dst, 1 << 20, &mut scratch);
+                    let reference = ruzstd_prefix(&frame[..cut], n);
+                    match &ours {
+                        Ok(written) => {
+                            assert_eq!(*written, n, "{ctx:?}");
+                            assert_eq!(dst, data[..n], "{ctx:?}");
+                        }
+                        Err(e) => assert_eq!(*e, Error::Malformed, "{ctx:?}"),
+                    }
+                    if let Some(bytes) = &reference {
+                        assert_eq!(bytes[..], data[..n], "{ctx:?}");
+                        assert!(ours.is_ok(), "{ctx:?}");
+                    }
+                    // Mid-block cuts may still cover `n` with the start of a raw block.
+                    if at_block_end {
+                        assert_eq!(ours.is_ok(), reference.is_some(), "{ctx:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prefix_decode_stops_at_every_length_inside_a_compressed_block() {
+    use ruzstd::encoding::CompressionLevel;
+    for flavour in [0, 3] {
+        let data = sample_data(6000, flavour);
+        let frame = ruzstd_compress(&data, CompressionLevel::Fastest);
+        let ends = block_ends(&frame);
+        assert_eq!(ends.len(), 2, "one block");
+        assert_eq!((frame[ends[0]] >> 1) & 3, 2, "compressed");
+        check_prefixes(&frame, &data);
+        // The block is needed in full, even for one byte.
+        assert_eq!(
+            decompress_prefix_into(
+                &frame[..ends[1] - 1],
+                &mut [0],
+                1 << 20,
+                &mut ZstdScratch::new()
+            ),
+            Err(Error::Malformed)
+        );
+    }
+}
+
+#[test]
+fn prefix_decode_frame_ends_multi_frames_and_headers() {
+    let mut scratch = ZstdScratch::new();
+    let mut blocks = Vec::new();
+    push_block_header(&mut blocks, false, 0, 4);
+    blocks.extend_from_slice(b"abcd");
+    push_block_header(&mut blocks, true, 1, 6);
+    blocks.push(b'e');
+    let expected = b"abcdeeeeee";
+    let checksum = xxh64(expected, 0) as u32;
+    let sized = make_frame(10, Some(checksum), &blocks);
+    let no_size = make_unsized_frame(&blocks);
+    let mut dst = [0u8; 16];
+    for frame in [&sized, &no_size] {
+        let header_len = validate_frame_header(frame, usize::MAX)
+            .unwrap()
+            .header_len();
+        // n = 0 needs only the header.
+        assert_eq!(
+            decompress_prefix_into(&frame[..header_len], &mut [], 1 << 20, &mut scratch),
+            Ok(0)
+        );
+        assert_eq!(
+            decompress_prefix_into(&frame[..header_len - 1], &mut [], 1 << 20, &mut scratch),
+            Err(Error::Malformed)
+        );
+        // A raw block is needed only up to `n`; an RLE block only for its byte.
+        for n in 1..=4 {
+            let cut = header_len + 3 + n;
+            assert_eq!(
+                decompress_prefix_into(&frame[..cut], &mut dst[..n], 1 << 20, &mut scratch),
+                Ok(n)
+            );
+            assert_eq!(dst[..n], expected[..n]);
+        }
+        let rle_end = header_len + 3 + 4 + 4;
+        assert_eq!(
+            decompress_prefix_into(&frame[..rle_end], &mut dst[..9], 1 << 20, &mut scratch),
+            Ok(9)
+        );
+        assert_eq!(
+            decompress_prefix_into(&frame[..rle_end - 1], &mut dst[..5], 1 << 20, &mut scratch),
+            Err(Error::Malformed)
+        );
+        // The frame ends at or before `n`: it is decoded and verified whole.
+        for n in [10, 11, 16] {
+            assert_eq!(
+                decompress_prefix_into(frame, &mut dst[..n], 1 << 20, &mut scratch),
+                Ok(10)
+            );
+            assert_eq!(dst[..10], expected[..]);
+        }
+        // Concatenated frames: only the first is decoded.
+        let two = [&frame[..], &frame[..]].concat();
+        assert_eq!(
+            decompress_prefix_into(&two, &mut dst, 1 << 20, &mut scratch),
+            Ok(10)
+        );
+        assert_eq!(
+            decompress_prefix_into(&two, &mut dst[..3], 1 << 20, &mut scratch),
+            Ok(3)
+        );
+    }
+    // Checksums are verified only when the frame ends within `dst`.
+    let mut bad = sized.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        decompress_prefix_into(&bad, &mut dst[..9], 1 << 20, &mut scratch),
+        Ok(9)
+    );
+    assert_eq!(
+        decompress_prefix_into(&bad, &mut dst[..10], 1 << 20, &mut scratch),
+        Err(Error::BadChecksum)
+    );
+    assert_eq!(
+        decompress_prefix_into(&sized[..sized.len() - 1], &mut dst, 1 << 20, &mut scratch),
+        Err(Error::Malformed)
+    );
+    // A declared size beyond `n` that the frame falls short of.
+    let short = make_frame(64, None, &blocks);
+    assert_eq!(
+        decompress_prefix_into(&short, &mut dst, 1 << 20, &mut scratch),
+        Err(Error::ContentSizeMismatch)
+    );
+    assert_eq!(
+        decompress_prefix_into(&short, &mut dst[..5], 1 << 20, &mut scratch),
+        Ok(5)
+    );
+    // Even an empty frame's blocks are not read for n = 0.
+    let empty_header = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0];
+    assert_eq!(
+        decompress_prefix_into(&empty_header, &mut [], 1 << 20, &mut scratch),
+        Ok(0)
+    );
+    // `dst` fills at or after the end of a sequence, so what follows is not decoded: a
+    // sequence needing a literal that does not exist, or trailing literals with bitstream
+    // bits left over.
+    for (block, prefix) in [
+        (&[1 << 3, b'A', 2, 0x54, 1, 0, 0, 1][..], &b"AAAA"[..]), // 2 x (LL 1, rep0, ML 3)
+        (
+            &[3 << 3, b'A', b'B', b'C', 1, 0x54, 1, 0, 0, 3][..],
+            &b"AAAAB"[..],
+        ),
+    ] {
+        let mut blocks = Vec::new();
+        push_block_header(&mut blocks, true, 2, block.len());
+        blocks.extend_from_slice(block);
+        let frame = make_unsized_frame(&blocks);
+        assert_eq!(
+            decompress_into(&frame, &mut dst, 1 << 20, &mut scratch),
+            Err(Error::Malformed)
+        );
+        for n in 4..=prefix.len() {
+            assert_eq!(
+                decompress_prefix_into(&frame, &mut dst[..n], 1 << 20, &mut scratch),
+                Ok(n)
+            );
+            assert_eq!(dst[..n], prefix[..n]);
+        }
+    }
+    // ... but a sequence whose own bits are missing (here its two offset bits) is rejected
+    // even when `dst` fills inside it.
+    let mut blocks = Vec::new();
+    let block = [1 << 3, b'A', 1, 0x54, 1, 2, 0, 1];
+    push_block_header(&mut blocks, true, 2, block.len());
+    blocks.extend_from_slice(&block);
+    let frame = make_unsized_frame(&blocks);
+    for n in [16, 1, 2, 3] {
+        assert_eq!(
+            decompress_prefix_into(&frame, &mut dst[..n], 1 << 20, &mut scratch),
+            Err(Error::Malformed),
+            "n {n}"
+        );
+    }
+
+    // Header errors as in `decompress_into`.
+    assert_eq!(
+        decompress_prefix_into(&no_size, &mut dst, 1 << 19, &mut scratch),
+        Err(Error::WindowTooLarge)
+    );
+    let skippable = [0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0];
+    assert_eq!(
+        decompress_prefix_into(&skippable, &mut dst, 1 << 20, &mut scratch),
+        Err(Error::SkippableFrame)
+    );
+}
+
+#[test]
+fn frames_capped_matches_frames_into_and_reports_limits() {
+    use ruzstd::encoding::CompressionLevel;
+    let a = sample_data(5000, 0);
+    let b = sample_data(140_000, 3);
+    let skippable = [0x55, 0x2A, 0x4D, 0x18, 2, 0, 0, 0, 7, 7];
+    let src = [
+        &skippable[..],
+        &ruzstd_compress(&a, CompressionLevel::Fastest),
+        &skippable,
+        &ruzstd_compress(&b, CompressionLevel::Fastest),
+    ]
+    .concat();
+    let expected = [&a[..], &b[..]].concat();
+    let mut out = vec![0u8; expected.len()];
+    let n = decompress_frames_into(&src, &mut out, 1 << 20, &mut ZstdScratch::new()).unwrap();
+    assert_eq!(out[..n], expected[..]);
+    for cap in [expected.len(), usize::MAX] {
+        let got = decompress_frames_capped(&src, cap).unwrap();
+        assert_eq!(got, expected);
+        assert!(got.capacity() <= 2 * got.len());
+    }
+    for cap in [expected.len() - 1, a.len(), a.len() - 1, 0] {
+        assert_eq!(
+            decompress_frames_capped(&src, cap),
+            Err(Error::OutputTooSmall),
+            "cap {cap}"
+        );
+    }
+    assert_eq!(decompress_frames_capped(&[], 0), Ok(Vec::new()));
+    assert_eq!(decompress_frames_capped(&skippable, 0), Ok(Vec::new()));
+    assert_eq!(
+        decompress_frames_capped(&src[..src.len() - 1], usize::MAX),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        decompress_frames_capped(&[&src[..], b"junk"].concat(), usize::MAX),
+        Err(Error::BadMagic)
+    );
+
+    // A declared size beyond the cap is reported before the 128 MiB window limit, which
+    // a single-segment frame's declared size also sets.
+    let mut huge = vec![0x28, 0xB5, 0x2F, 0xFD, 0xA0];
+    huge.extend_from_slice(&(256u32 << 20).to_le_bytes());
+    huge.extend_from_slice(&[1, 0, 0]);
+    assert_eq!(decompress_capped(&huge, 1024), Err(Error::OutputTooSmall));
+    assert_eq!(
+        decompress_frames_capped(&huge, 1024),
+        Err(Error::OutputTooSmall)
+    );
+    assert_eq!(
+        decompress_capped(&huge, usize::MAX),
+        Err(Error::WindowTooLarge)
+    );
+    assert_eq!(
+        decompress_frames_capped(&huge, usize::MAX),
+        Err(Error::WindowTooLarge)
+    );
+    // Also when the declared size does not fit in a 32-bit `usize`.
+    let mut huge = vec![0x28, 0xB5, 0x2F, 0xFD, 0xE0];
+    huge.extend_from_slice(&(8u64 << 30).to_le_bytes());
+    huge.extend_from_slice(&[1, 0, 0]);
+    assert_eq!(decompress_capped(&huge, 1024), Err(Error::OutputTooSmall));
+    assert_eq!(
+        decompress_frames_capped(&huge, 1024),
+        Err(Error::OutputTooSmall)
+    );
+    let empty = make_unsized_frame(&[1, 0, 0]);
+    let both = [&empty[..], &skippable, &empty].concat();
+    assert_eq!(decompress_frames_capped(&both, 0), Ok(Vec::new()));
 }
 
 mod dictionary {

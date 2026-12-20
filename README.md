@@ -145,7 +145,7 @@ fn main() -> Result<(), zstd::Error> {
 }
 ```
 
-`zstd::decompress_frames_into` accepts concatenated frames and skips skippable frames; `zlib::decompress_into` takes a `zlib::ZlibScratch` and `zlib::adler32` exposes the checksum. Both error types are `#[non_exhaustive]`, `Copy`, `Hash`, and implement `core::error::Error`. `ZstdScratch::shrink_to` caps retained memory like `Scratch::shrink_to`.
+`zstd::decompress_frames_into` accepts concatenated frames and skips skippable frames; `zstd::decompress_frames_capped` does the same into a `Vec` that grows by block up to a cap, like `zstd::decompress_capped` for one frame. `zstd::decompress_prefix_into` decodes only the first `dst.len()` bytes of a frame and reads `src` only as far as they need, so `src` can be a truncated range read. `zlib::decompress_into` takes a `zlib::ZlibScratch` and `zlib::adler32` exposes the checksum. Both error types are `#[non_exhaustive]`, `Copy`, `Hash`, and implement `core::error::Error`. `ZstdScratch::shrink_to` caps retained memory like `Scratch::shrink_to`.
 
 ## Non-goals
 

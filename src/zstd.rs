@@ -8,6 +8,10 @@
 //!
 //! * [`decompress_into`] decodes exactly one frame; bytes after it are an error.
 //! * [`decompress_frames_into`] decodes concatenated frames and skips skippable frames.
+//! * [`decompress_prefix_into`] decodes only the first `dst.len()` bytes of a frame, from a
+//!   possibly truncated `src`, and stops there.
+//! * [`decompress_capped`] and [`decompress_frames_capped`] return a `Vec` grown block by
+//!   block up to a caller cap, for when the output size is not known up front.
 //! * [`validate_frame_header`] parses a frame header, e.g. to size the output buffer from
 //!   [`FrameHeader::content_size`] before decoding.
 //! * [`ZstdScratch`] holds the decoding tables and the literals buffer. Reusing one makes
@@ -664,12 +668,12 @@ const PREDEFINED_ML_TABLE: [SeqFseEntry; 64] =
 /// # Ok::<(), blosc_decode::zstd::Error>(())
 /// ```
 pub fn validate_frame_header(src: &[u8], max_window: usize) -> Result<FrameHeader, Error> {
-    parse_header(src, max_window, None)
+    parse_header(src, max_window as u64, None)
 }
 
 fn parse_header(
     src: &[u8],
-    max_window: usize,
+    max_window: u64,
     dict: Option<&ZstdDictionary>,
 ) -> Result<FrameHeader, Error> {
     let Some((&magic_bytes, mut rest)) = src.split_first_chunk::<4>() else {
@@ -750,7 +754,7 @@ fn parse_header(
         }
     }
 
-    if window_size > max_window as u64 {
+    if window_size > max_window {
         return Err(Error::WindowTooLarge);
     }
 
@@ -855,9 +859,79 @@ impl ZstdDictionary {
 /// Output grows by block, independently of the declared content size.
 ///
 /// # Errors
-/// As [`decompress_into`], including [`Error::OutputTooSmall`] for exceeding the cap.
+/// As [`decompress_into`], including [`Error::OutputTooSmall`] for exceeding the cap. A
+/// declared `Frame_Content_Size` above `max_output` fails with [`Error::OutputTooSmall`]
+/// before the window limit is checked.
 pub fn decompress_capped(src: &[u8], max_output: usize) -> Result<Vec<u8>, Error> {
     decode_owned(src, None, max_output)
+}
+
+/// Decode concatenated frames, skipping skippable frames, into at most `max_output` bytes in
+/// total: [`decompress_frames_into`] with the output policy of [`decompress_capped`]. Output
+/// grows by block, independently of declared content sizes, and each frame's window is
+/// limited to 128 MiB. An empty `src` decodes to an empty vector.
+///
+/// # Errors
+/// As [`decompress_frames_into`], with [`Error::OutputTooSmall`] once the output would exceed
+/// `max_output` (including a frame whose declared `Frame_Content_Size` exceeds the room left,
+/// which is reported before its window is checked).
+///
+/// ```
+/// use blosc_decode::zstd::{self, decompress_frames_capped};
+/// let rle = |b: u8| [0x28, 0xB5, 0x2F, 0xFD, 0x20, 2, 0x13, 0x00, 0x00, b];
+/// let skippable = [0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3];
+/// let src = [&rle(b'a')[..], &skippable, &rle(b'b')].concat();
+/// assert_eq!(decompress_frames_capped(&src, 4)?, b"aabb");
+/// assert_eq!(decompress_frames_capped(&src, 3), Err(zstd::Error::OutputTooSmall));
+/// # Ok::<(), zstd::Error>(())
+/// ```
+pub fn decompress_frames_capped(src: &[u8], max_output: usize) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    // Frames after the first non-empty one are decoded here, then appended to `out`.
+    let mut frame_out = Vec::new();
+    let mut scratch = ZstdScratch::new();
+    let mut in_pos = 0usize;
+    while in_pos < src.len() {
+        let rest = &src[in_pos..];
+        let Some((&magic_bytes, after_magic)) = rest.split_first_chunk::<4>() else {
+            return Err(Error::Malformed);
+        };
+        if is_skippable_magic(u32::from_le_bytes(magic_bytes)) {
+            let Some((&size_bytes, payload)) = after_magic.split_first_chunk::<4>() else {
+                return Err(Error::Malformed);
+            };
+            let size = u32::from_le_bytes(size_bytes) as usize;
+            if size > payload.len() {
+                return Err(Error::Malformed);
+            }
+            in_pos += 8 + size;
+            continue;
+        }
+        let room = max_output - out.len();
+        let hdr = capped_header(rest, None, room)?;
+        let buf = if out.is_empty() {
+            &mut out
+        } else {
+            frame_out.clear();
+            &mut frame_out
+        };
+        let (consumed, written) =
+            decode_frame::<false>(rest, Output::Growing(buf, room), &hdr, &mut scratch, None)?;
+        buf.truncate(written);
+        if !frame_out.is_empty() {
+            let end = out.len() + written;
+            if end > out.capacity() {
+                // Grow geometrically, as `Output::prepare` does, up to the cap.
+                let target = end.max(out.capacity().saturating_mul(2).min(max_output));
+                out.try_reserve_exact(target - out.len())
+                    .map_err(|_| Error::AllocationFailed)?;
+            }
+            out.extend_from_slice(&frame_out);
+            frame_out.clear();
+        }
+        in_pos += consumed;
+    }
+    Ok(finish_owned(out))
 }
 
 /// Like [`decompress_capped`] with a trained dictionary, even for frames omitting the ID.
@@ -892,18 +966,38 @@ pub fn decompress_with_dict_into(
     max_window: usize,
     scratch: &mut ZstdScratch,
 ) -> Result<usize, Error> {
-    let hdr = parse_header(src, max_window, Some(dict))?;
-    let (used, n) = decode_frame(src, Output::Fixed(dst), &hdr, scratch, Some(dict))?;
+    let hdr = parse_header(src, max_window as u64, Some(dict))?;
+    let (used, n) = decode_frame::<false>(src, Output::Fixed(dst), &hdr, scratch, Some(dict))?;
     if used != src.len() {
         return Err(Error::TrailingData);
     }
     Ok(n)
 }
 
+/// Window limit of the `*_capped` decoders.
+const CAPPED_MAX_WINDOW: u64 = 128 << 20;
+
+/// Parse a frame header for a `*_capped` decoder with `room` bytes of output left. A declared
+/// content size larger than `room` is reported before the window limit.
+fn capped_header(
+    src: &[u8],
+    dict: Option<&ZstdDictionary>,
+    room: usize,
+) -> Result<FrameHeader, Error> {
+    let hdr = parse_header(src, u64::MAX, dict)?;
+    if hdr.content_size.is_some_and(|fcs| fcs > room as u64) {
+        return Err(Error::OutputTooSmall);
+    }
+    if hdr.window_size > CAPPED_MAX_WINDOW {
+        return Err(Error::WindowTooLarge);
+    }
+    Ok(hdr)
+}
+
 fn decode_owned(src: &[u8], dict: Option<&ZstdDictionary>, cap: usize) -> Result<Vec<u8>, Error> {
-    let hdr = parse_header(src, 128 << 20, dict)?;
+    let hdr = capped_header(src, dict, cap)?;
     let mut buf = Vec::new();
-    let (used, n) = decode_frame(
+    let (used, n) = decode_frame::<false>(
         src,
         Output::Growing(&mut buf, cap),
         &hdr,
@@ -914,10 +1008,15 @@ fn decode_owned(src: &[u8], dict: Option<&ZstdDictionary>, cap: usize) -> Result
         return Err(Error::TrailingData);
     }
     buf.truncate(n);
-    if buf.capacity() > n.saturating_mul(2) {
+    Ok(finish_owned(buf))
+}
+
+/// Release excess capacity of a decoded output buffer.
+fn finish_owned(mut buf: Vec<u8>) -> Vec<u8> {
+    if buf.capacity() > buf.len().saturating_mul(2) {
         buf.shrink_to_fit();
     }
-    Ok(buf)
+    buf
 }
 
 enum Output<'a> {
@@ -999,7 +1098,7 @@ pub(crate) fn decompress_validated_into(
     hdr: &FrameHeader,
     scratch: &mut ZstdScratch,
 ) -> Result<usize, Error> {
-    let (consumed, written) = decode_frame(src, Output::Fixed(dst), hdr, scratch, None)?;
+    let (consumed, written) = decode_frame::<false>(src, Output::Fixed(dst), hdr, scratch, None)?;
     if consumed != src.len() {
         return Err(Error::TrailingData);
     }
@@ -1055,7 +1154,7 @@ pub fn decompress_frames_into(
             continue;
         }
         let hdr = validate_frame_header(rest, max_window)?;
-        let (consumed, written) = decode_frame(
+        let (consumed, written) = decode_frame::<false>(
             rest,
             Output::Fixed(&mut dst[out_pos..]),
             &hdr,
@@ -1068,20 +1167,98 @@ pub fn decompress_frames_into(
     Ok(out_pos)
 }
 
+/// Decode the first `dst.len()` bytes of the Zstandard frame at the start of `src`, reading
+/// `src` only as far as those bytes need. Returns the number of bytes written: `dst.len()`,
+/// or the frame's whole size if it is shorter.
+///
+/// This is for partial reads of large frames, such as the leading rows of a chunk fetched
+/// with an HTTP range request: `src` may be any prefix of the frame that covers the blocks
+/// producing the first `dst.len()` bytes. A compressed block is needed in full (its
+/// sequences are read from its end); a raw or RLE block only as far as `dst` reaches.
+///
+/// * Once `dst` is full, decoding stops, even in the middle of a block. Nothing after the
+///   bytes that filled it is read or validated, and the content checksum is not verified.
+/// * If the frame ends first (its last block is decoded before or exactly when `dst` fills),
+///   it is checked like [`decompress_into`]: `Frame_Content_Size` and the content checksum
+///   are verified, which needs the whole frame in `src`. Bytes after the frame are ignored.
+/// * A frame whose declared `Frame_Content_Size` fits in `dst` is decoded whole, as above.
+/// * An empty `dst` returns 0 after validating the header, without reading any block (even
+///   for an empty frame).
+///
+/// `max_window` is checked as by [`decompress_into`]; like there, the window costs no memory
+/// beyond `dst`, and a warm `scratch` makes the call allocation-free. The bytes written are
+/// those a full decode writes first; corruption past them goes undetected. Bytes of `dst`
+/// past the returned length are unspecified.
+///
+/// # Errors
+///
+/// Every [`validate_frame_header`] error (only a single Zstandard frame is decoded; a leading
+/// skippable frame is [`Error::SkippableFrame`]), [`Error::Malformed`] if `src` ends before
+/// `dst` is full or the frame ends, or for corrupt data in the blocks that were read, and
+/// [`Error::ContentSizeMismatch`], [`Error::BadChecksum`] or [`Error::OutputTooSmall`] only
+/// when the whole frame was to be decoded.
+///
+/// ```
+/// use blosc_decode::zstd::{self, ZstdScratch, decompress_prefix_into};
+/// // A frame declaring 7 bytes: a raw block "hi", then an RLE block of five '!'.
+/// let frame = [
+///     0x28, 0xB5, 0x2F, 0xFD, 0x20, 7, // magic, descriptor, Frame_Content_Size = 7
+///     0x10, 0x00, 0x00, b'h', b'i', // Raw_Block, 2 bytes
+///     0x2B, 0x00, 0x00, b'!', // last RLE_Block, 5 bytes
+/// ];
+/// let mut scratch = ZstdScratch::new();
+/// let mut out = [0u8; 4];
+/// // The first 4 bytes need only the first 15 bytes of the frame.
+/// assert_eq!(decompress_prefix_into(&frame[..15], &mut out, 1 << 20, &mut scratch)?, 4);
+/// assert_eq!(&out, b"hi!!");
+/// // A truncated `src` that does not reach the 4th byte is an error.
+/// assert_eq!(
+///     decompress_prefix_into(&frame[..11], &mut out, 1 << 20, &mut scratch),
+///     Err(zstd::Error::Malformed)
+/// );
+/// // A frame shorter than `dst` is decoded and verified whole.
+/// let mut big = [0u8; 16];
+/// assert_eq!(decompress_prefix_into(&frame, &mut big, 1 << 20, &mut scratch)?, 7);
+/// assert_eq!(&big[..7], b"hi!!!!!");
+/// # Ok::<(), zstd::Error>(())
+/// ```
+pub fn decompress_prefix_into(
+    src: &[u8],
+    dst: &mut [u8],
+    max_window: usize,
+    scratch: &mut ZstdScratch,
+) -> Result<usize, Error> {
+    let hdr = validate_frame_header(src, max_window)?;
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    let result = if hdr.content_size.is_some_and(|fcs| fcs <= dst.len() as u64) {
+        decode_frame::<false>(src, Output::Fixed(dst), &hdr, scratch, None)
+    } else {
+        decode_frame::<true>(src, Output::Fixed(dst), &hdr, scratch, None)
+    };
+    result.map(|(_, written)| written)
+}
+
 /// Decode the frame at the start of `src` (header already validated), returning
 /// `(bytes consumed from src, bytes written to dst)`.
-fn decode_frame(
+///
+/// With `PREFIX` (only with [`Output::Fixed`]), decoding stops once the output is full; see
+/// [`decompress_prefix_into`]. Without it, the declared content size must fit.
+fn decode_frame<const PREFIX: bool>(
     src: &[u8],
     mut output: Output,
     hdr: &FrameHeader,
     scratch: &mut ZstdScratch,
     dict: Option<&ZstdDictionary>,
 ) -> Result<(usize, usize), Error> {
-    if let Some(fcs) = hdr.content_size
+    if !PREFIX
+        && let Some(fcs) = hdr.content_size
         && fcs > output.limit() as u64
     {
         return Err(Error::OutputTooSmall);
     }
+    let limit = output.limit();
 
     scratch.reset_frame();
     let mut pos = hdr.header_len;
@@ -1097,6 +1274,9 @@ fn decode_frame(
     };
 
     loop {
+        if PREFIX && out_pos == limit {
+            return Ok((pos, out_pos));
+        }
         let Some(&[b0, b1, b2]) = src.get(pos..pos + 3) else {
             return Err(Error::Malformed);
         };
@@ -1116,6 +1296,15 @@ fn decode_frame(
             block_size
         };
         let dst = output.prepare(out_pos + room)?;
+        if PREFIX && block_type < 2 && block_size > limit - out_pos {
+            // A prefix decode needs only the start of this raw or RLE block.
+            let fill = &mut dst[out_pos..];
+            match block_type {
+                0 => fill.copy_from_slice(src.get(pos..pos + fill.len()).ok_or(Error::Malformed)?),
+                _ => fill.fill(*src.get(pos).ok_or(Error::Malformed)?),
+            }
+            return Ok((pos, limit));
+        }
         match block_type {
             0 => {
                 // Raw_Block
@@ -1148,9 +1337,15 @@ fn decode_frame(
                 };
                 pos += block_size;
                 let block_start = out_pos;
-                out_pos = match decode_compressed_block(
+                out_pos = match decode_compressed_block::<PREFIX>(
                     block_src, dst, out_pos, hdr, history, &mut rep, scratch,
                 ) {
+                    // A prefix decode filled `dst` inside this block.
+                    Err(Error::OutputTooSmall)
+                        if PREFIX && limit - block_start < hdr.block_max_size =>
+                    {
+                        return Ok((pos, limit));
+                    }
                     Err(Error::OutputTooSmall)
                         if output.limit() - block_start >= hdr.block_max_size =>
                     {
@@ -1207,7 +1402,13 @@ enum LiteralsSource<'a> {
     Direct(usize),
 }
 
-fn decode_compressed_block(
+/// Decode one compressed block into `dst[out_pos..]`, returning the output position after it.
+///
+/// With `PREFIX` (prefix decoding), a block that runs past the end of `dst` is decoded up to
+/// that end and then fails with [`Error::OutputTooSmall`]. Without it, that error leaves
+/// `dst` unspecified. Each instance has a single caller, so the full decoder's code is not
+/// affected by the prefix decoder.
+fn decode_compressed_block<const PREFIX: bool>(
     block_src: &[u8],
     dst: &mut [u8],
     out_pos: usize,
@@ -1221,12 +1422,12 @@ fn decode_compressed_block(
         return Err(Error::Malformed);
     }
     let (lits_src, seq_offset) =
-        decode_literals(block_src, block_max_size, &mut dst[out_pos..], scratch)?;
+        decode_literals::<PREFIX>(block_src, block_max_size, &mut dst[out_pos..], scratch)?;
     if let LiteralsSource::Direct(lit_len) = lits_src {
         return Ok(out_pos + lit_len);
     }
     let seq_src = &block_src[seq_offset..];
-    let (num_seq, bitstream_offset) = parse_sequences_header(seq_src, &mut scratch.seq)?;
+    let (num_seq, bitstream_offset) = parse_sequences_header::<PREFIX>(seq_src, &mut scratch.seq)?;
 
     if num_seq == 0 {
         // Literals only: copy them straight to the output.
@@ -1236,6 +1437,10 @@ fn decode_compressed_block(
             LiteralsSource::Direct(_) => unreachable!(),
         };
         let Some(out) = dst.get_mut(out_pos..out_pos + lits.len()) else {
+            if PREFIX {
+                let fill = &mut dst[out_pos..];
+                fill.copy_from_slice(&lits[..fill.len()]);
+            }
             return Err(Error::OutputTooSmall);
         };
         out.copy_from_slice(lits);
@@ -1248,6 +1453,31 @@ fn decode_compressed_block(
     let check_window = max_offset < dst.len();
     let block_limit = out_pos.saturating_add(block_max_size).min(dst.len());
 
+    if PREFIX && block_limit < out_pos.saturating_add(block_max_size) {
+        // The block may run past the end of `dst`.
+        let (lits, lits_len) = match lits_src {
+            LiteralsSource::Raw(lits, len) => (lits, len),
+            LiteralsSource::Scratch(len) => (&scratch.literals_buf[..], len),
+            LiteralsSource::Direct(_) => unreachable!(),
+        };
+        let limits = SeqLimits {
+            lits_len,
+            block_limit,
+            max_offset,
+            history,
+        };
+        let bitstream = &seq_src[bitstream_offset..];
+        return execute_sequences_to_end(
+            bitstream,
+            num_seq,
+            lits,
+            dst,
+            out_pos,
+            limits,
+            rep,
+            &scratch.seq,
+        );
+    }
     match lits_src {
         LiteralsSource::Raw(lits, lits_len) => {
             let limits = SeqLimits {
@@ -1315,7 +1545,9 @@ fn decode_compressed_block(
     }
 }
 
-fn decode_literals<'a>(
+/// With `PREFIX`, a zero-sequence block's literals bypass the literals buffer only if they
+/// fit in `dst_rem`.
+fn decode_literals<'a, const PREFIX: bool>(
     src: &'a [u8],
     block_max_size: usize,
     dst_rem: &mut [u8],
@@ -1354,7 +1586,8 @@ fn decode_literals<'a>(
                 if end > src.len() {
                     return Err(Error::Malformed);
                 }
-                if src.len() == end + 1 && src[end] == 0 {
+                if src.len() == end + 1 && src[end] == 0 && (!PREFIX || regen_size <= dst_rem.len())
+                {
                     let Some(out_slice) = dst_rem.get_mut(..regen_size) else {
                         return Err(Error::OutputTooSmall);
                     };
@@ -1441,7 +1674,8 @@ fn decode_literals<'a>(
                 ensure_huf_table2(scratch);
             }
 
-            let is_zero_seq = src.len() == end + 1 && src[end] == 0;
+            let is_zero_seq =
+                src.len() == end + 1 && src[end] == 0 && (!PREFIX || regen_size <= dst_rem.len());
             let out_buf: &mut [u8] = if is_zero_seq {
                 let Some(out_slice) = dst_rem.get_mut(..regen_size) else {
                     return Err(Error::OutputTooSmall);
@@ -2621,7 +2855,12 @@ fn read_seq_fse_table(
 
 /// Parse the sequences section header and apply its table modes to `tables`.
 /// Returns `(Number_of_Sequences, offset of the sequence bitstream)`.
-fn parse_sequences_header(src: &[u8], tables: &mut SeqTables) -> Result<(usize, usize), Error> {
+///
+/// `PREFIX` only gives each [`decode_compressed_block`] instance its own copy to inline.
+fn parse_sequences_header<const PREFIX: bool>(
+    src: &[u8],
+    tables: &mut SeqTables,
+) -> Result<(usize, usize), Error> {
     let Some(&b0) = src.first() else {
         return Err(Error::Malformed);
     };
@@ -2846,6 +3085,136 @@ fn execute_sequence_exact(
         crate::lz4::copy_match_general(dst, pos, seq.offset, seq_end - pos);
     }
     Ok((seq_end, lit_end))
+}
+
+/// Prefix decoding: write the part of a sequence (whose literal count is valid) that runs
+/// past the end of `dst` up to that end, so `dst` holds every output byte before it. Returns
+/// [`Error::OutputTooSmall`], or [`Error::Malformed`] for a match offset that
+/// [`execute_sequence_exact`] rejects.
+#[cold]
+#[inline(never)]
+fn execute_sequence_to_end(
+    dst: &mut [u8],
+    out_pos: usize,
+    lits: &[u8],
+    lit_pos: usize,
+    seq: Sequence,
+    limits: SeqLimits<'_>,
+) -> Error {
+    let end = dst.len();
+    let match_start = out_pos + seq.lit_len;
+    if match_start >= end {
+        dst[out_pos..].copy_from_slice(&lits[lit_pos..lit_pos + (end - out_pos)]);
+        return Error::OutputTooSmall;
+    }
+    let head = Sequence {
+        match_len: end - match_start,
+        ..seq
+    };
+    let limits = SeqLimits {
+        block_limit: end,
+        ..limits
+    };
+    match execute_sequence_exact(dst, out_pos, lits, lit_pos, head, limits) {
+        Ok(_) => Error::OutputTooSmall,
+        Err(e) => e,
+    }
+}
+
+/// Prefix decoding: [`execute_sequences`] for a block that may run past the end of `dst`.
+/// It writes the block up to that end and then fails with [`Error::OutputTooSmall`], without
+/// decoding anything after it except the current sequence's bits. Every sequence takes the
+/// exactly checked path, as the last ones of a block do in [`execute_sequences`], whose
+/// checked loop this mirrors.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn execute_sequences_to_end(
+    bitstream: &[u8],
+    num_seq: usize,
+    lits: &[u8],
+    dst: &mut [u8],
+    mut out_pos: usize,
+    limits: SeqLimits<'_>,
+    rep: &mut [usize; 3],
+    t: &SeqTables,
+) -> Result<usize, Error> {
+    assert!(limits.lits_len <= lits.len());
+    let mut br = BackBitReader::new(bitstream)?;
+    if br.bits_remaining() < isize::from(t.ll.log) + isize::from(t.of.log) + isize::from(t.ml.log) {
+        return Err(Error::Malformed);
+    }
+    let mut ll_state = br.read_bits_unchecked(t.ll.log) as usize;
+    let mut of_state = br.read_bits_unchecked(t.of.log) as usize;
+    let mut ml_state = br.read_bits_unchecked(t.ml.log) as usize;
+    let mut reps = *rep;
+    let mut lit_pos = 0usize;
+    let mut seqs_left = num_seq;
+    while seqs_left > 0 {
+        if out_pos == dst.len() {
+            return Err(Error::OutputTooSmall);
+        }
+        let ll_e = t.ll.entries[ll_state & ((1 << LL_MAX_LOG) - 1)];
+        let of_e = t.of.entries[of_state & ((1 << OF_MAX_LOG) - 1)];
+        let ml_e = t.ml.entries[ml_state & ((1 << ML_MAX_LOG) - 1)];
+        if !br.reload() {
+            return Err(Error::Malformed);
+        }
+        let of_extra = br.read_bits_unchecked(of_e.nb_add_bits);
+        if of_e.nb_add_bits + ml_e.nb_add_bits + ll_e.nb_add_bits > 56 && !br.reload() {
+            return Err(Error::Malformed);
+        }
+        let ml_extra = br.read_bits_unchecked(ml_e.nb_add_bits);
+        let ll_extra = br.read_bits_unchecked(ll_e.nb_add_bits);
+        // Decoding may stop inside this sequence, before the end-of-bitstream check, so
+        // its bits must all exist.
+        if br.bits_remaining() < 0 {
+            return Err(Error::Malformed);
+        }
+        seqs_left -= 1;
+        if seqs_left > 0 {
+            if !br.reload() {
+                return Err(Error::Malformed);
+            }
+            ll_state = ll_e.next_state as usize + br.read_bits_unchecked(ll_e.nb_bits) as usize;
+            ml_state = ml_e.next_state as usize + br.read_bits_unchecked(ml_e.nb_bits) as usize;
+            of_state = of_e.next_state as usize + br.read_bits_unchecked(of_e.nb_bits) as usize;
+        }
+        let lit_len = (ll_e.base_value + ll_extra) as usize;
+        let seq = Sequence {
+            lit_len,
+            match_len: (ml_e.base_value + ml_extra) as usize,
+            offset: resolve_offset(
+                of_e.nb_add_bits,
+                of_e.base_value + of_extra,
+                lit_len,
+                &mut reps,
+            ),
+        };
+        if out_pos + seq.lit_len + seq.match_len > dst.len() {
+            if lit_pos + seq.lit_len > limits.lits_len {
+                return Err(Error::Malformed);
+            }
+            return Err(execute_sequence_to_end(
+                dst, out_pos, lits, lit_pos, seq, limits,
+            ));
+        }
+        (out_pos, lit_pos) = execute_sequence_exact(dst, out_pos, lits, lit_pos, seq, limits)?;
+    }
+    // Trailing literals after the last sequence: stop inside them before the block's end
+    // checks.
+    let rest = &lits[lit_pos..limits.lits_len];
+    let end = out_pos + rest.len();
+    if end > dst.len() {
+        let fill = &mut dst[out_pos..];
+        fill.copy_from_slice(&rest[..fill.len()]);
+        return Err(Error::OutputTooSmall);
+    }
+    if !br.is_exact_end() {
+        return Err(Error::Malformed);
+    }
+    dst[out_pos..end].copy_from_slice(rest);
+    *rep = reps;
+    Ok(end)
 }
 
 /// Decode and execute a block's sequences, writing literals and matches straight into
