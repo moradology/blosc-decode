@@ -11,6 +11,11 @@
 //!   explicitly rejects without a dictionary).
 //! * `decompress_into` never accepts any input that C `libzstd` rejects, and on success always
 //!   produces byte-identical output.
+//! * `decompress_prefix_into` never writes outside `dst`. When `decompress_into` decodes `n`
+//!   bytes, a prefix decode of `k` bytes returns `min(k, n)` bytes equal to the start of that
+//!   output, and from a truncated input either does the same or fails with `Malformed`.
+//! * When `decompress_frames_into` decodes `n` bytes, `decompress_frames_capped` returns them
+//!   with a cap of `n` and fails with `OutputTooSmall` with a cap of `n - 1`.
 #![no_main]
 
 use std::cell::RefCell;
@@ -284,6 +289,54 @@ fuzz_target!(|data: &[u8]| {
                 panic!(
                     "mode={mode} wlog={wlog} cap={cap}: blosc-decode REJECTED ({e:?}) input that BOTH C libzstd and ruzstd decoded to {m} B! src_len={}",
                     src.len()
+                );
+            }
+        }
+
+        // Prefix decodes: `k` and the truncation are derived from otherwise unused bits.
+        let k = (params.dst_capacity as usize / 7) % (cap + 2);
+        let cut = src.len().saturating_sub(usize::from(params.mode >> 2));
+        let mut prefix = vec![GUARD_BYTE; 2 * GUARD + k];
+        for (src, whole) in [(src, true), (&src[..cut], cut == src.len())] {
+            let res = zstd::decompress_prefix_into(
+                src,
+                &mut prefix[GUARD..GUARD + k],
+                max_window,
+                &mut ctx.scratch,
+            );
+            assert!(
+                prefix[..GUARD].iter().all(|&b| b == GUARD_BYTE)
+                    && prefix[GUARD + k..].iter().all(|&b| b == GUARD_BYTE),
+                "decompress_prefix_into wrote outside destination bounds"
+            );
+            if let (0, Ok(n)) = (mode, got) {
+                let want = k.min(n);
+                match res {
+                    Ok(m) => {
+                        assert_eq!(m, want, "prefix k={k} cut={cut} of {n} B");
+                        assert_eq!(
+                            prefix[GUARD..GUARD + m],
+                            ours[GUARD..GUARD + m],
+                            "prefix k={k} cut={cut} bytes differ from decompress_into"
+                        );
+                    }
+                    Err(e) => assert!(
+                        !whole && e == Error::Malformed,
+                        "prefix k={k} cut={cut} of {n} B failed: {e:?}"
+                    ),
+                }
+            }
+        }
+        if let (1, Ok(n)) = (mode, got) {
+            assert_eq!(
+                zstd::decompress_frames_capped(src, n).as_deref(),
+                Ok(&ours[GUARD..GUARD + n]),
+                "decompress_frames_capped differs from decompress_frames_into"
+            );
+            if n > 0 {
+                assert_eq!(
+                    zstd::decompress_frames_capped(src, n - 1),
+                    Err(Error::OutputTooSmall)
                 );
             }
         }

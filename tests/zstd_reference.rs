@@ -81,6 +81,18 @@ fn differential_against_ruzstd_on_blosc_reference_zstd_frames() {
                     .unwrap();
                     assert_eq!(n, slen_uncomp);
                     assert_eq!(our_out, ref_out, "mismatch on {fname} block {b}");
+                    // Prefixes of these libzstd-encoded blocks stop inside literals and matches.
+                    for len in (0..slen_uncomp).step_by(7) {
+                        let mut prefix = vec![0u8; len];
+                        let got = blosc_decode::zstd::decompress_prefix_into(
+                            frame,
+                            &mut prefix,
+                            1 << 20,
+                            &mut scratch,
+                        );
+                        assert_eq!(got, Ok(len), "{fname} block {b} prefix {len}");
+                        assert_eq!(prefix, ref_out[..len], "{fname} block {b} prefix {len}");
+                    }
                     frames_checked += 1;
                 }
                 pos += csize;
