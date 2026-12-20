@@ -1890,6 +1890,20 @@ fn prefix_decode_frame_ends_multi_frames_and_headers() {
         );
         assert_eq!(dst[..4], *b"AAAA");
     }
+    // ... but a sequence whose own bits are missing (here its two offset bits) is rejected
+    // even when `dst` fills inside it.
+    let mut blocks = Vec::new();
+    let block = [1 << 3, b'A', 1, 0x54, 1, 2, 0, 1];
+    push_block_header(&mut blocks, true, 2, block.len());
+    blocks.extend_from_slice(&block);
+    let frame = make_unsized_frame(&blocks);
+    for n in [16, 1, 2, 3] {
+        assert_eq!(
+            decompress_prefix_into(&frame, &mut dst[..n], 1 << 20, &mut scratch),
+            Err(Error::Malformed),
+            "n {n}"
+        );
+    }
 
     // Header errors as in `decompress_into`.
     assert_eq!(

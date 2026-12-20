@@ -3366,6 +3366,10 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
                 match_len,
                 offset,
             };
+            if limits.truncate && br.bits_remaining() < 0 {
+                // As in the checked loop below (only the long-bits path can over-read here).
+                return Err(Error::Malformed);
+            }
             (out_pos, lit_pos) = execute_sequence_exact(dst, out_pos, lits, lit_pos, seq, limits)?;
             continue;
         }
@@ -3479,6 +3483,11 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
         }
         let ml_extra = br.read_bits_unchecked(ml_e.nb_add_bits);
         let ll_extra = br.read_bits_unchecked(ll_e.nb_add_bits);
+        if limits.truncate && br.bits_remaining() < 0 {
+            // A prefix decode may stop inside this sequence, before the end-of-bitstream
+            // check: every bit of the sequence must exist.
+            return Err(Error::Malformed);
+        }
         seqs_left -= 1;
         if seqs_left > 0 {
             if !br.reload() {
