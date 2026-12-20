@@ -1869,12 +1869,15 @@ fn prefix_decode_frame_ends_multi_frames_and_headers() {
         decompress_prefix_into(&empty_header, &mut [], 1 << 20, &mut scratch),
         Ok(0)
     );
-    // `dst` fills exactly at the end of a sequence, so what follows is not decoded: a
-    // sequence needing a literal that does not exist, or trailing literals and bitstream
+    // `dst` fills at or after the end of a sequence, so what follows is not decoded: a
+    // sequence needing a literal that does not exist, or trailing literals with bitstream
     // bits left over.
-    for block in [
-        &[1 << 3, b'A', 2, 0x54, 1, 0, 0, 1][..], // 2 x (LL 1, rep0, ML 3)
-        &[2 << 3, b'A', b'B', 1, 0x54, 1, 0, 0, 3][..],
+    for (block, prefix) in [
+        (&[1 << 3, b'A', 2, 0x54, 1, 0, 0, 1][..], &b"AAAA"[..]), // 2 x (LL 1, rep0, ML 3)
+        (
+            &[3 << 3, b'A', b'B', b'C', 1, 0x54, 1, 0, 0, 3][..],
+            &b"AAAAB"[..],
+        ),
     ] {
         let mut blocks = Vec::new();
         push_block_header(&mut blocks, true, 2, block.len());
@@ -1884,11 +1887,13 @@ fn prefix_decode_frame_ends_multi_frames_and_headers() {
             decompress_into(&frame, &mut dst, 1 << 20, &mut scratch),
             Err(Error::Malformed)
         );
-        assert_eq!(
-            decompress_prefix_into(&frame, &mut dst[..4], 1 << 20, &mut scratch),
-            Ok(4)
-        );
-        assert_eq!(dst[..4], *b"AAAA");
+        for n in 4..=prefix.len() {
+            assert_eq!(
+                decompress_prefix_into(&frame, &mut dst[..n], 1 << 20, &mut scratch),
+                Ok(n)
+            );
+            assert_eq!(dst[..n], prefix[..n]);
+        }
     }
     // ... but a sequence whose own bits are missing (here its two offset bits) is rejected
     // even when `dst` fills inside it.

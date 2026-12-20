@@ -3510,25 +3510,25 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
         };
         (out_pos, lit_pos) = execute_sequence_exact(dst, out_pos, lits, lit_pos, seq, limits)?;
     }
-    if limits.truncate && out_pos == dst.len() && lit_pos < limits.lits_len {
+
+    // Trailing literals after the last sequence.
+    let rest = &lits[lit_pos..limits.lits_len];
+    let end = out_pos + rest.len();
+    if limits.truncate && end > dst.len() {
+        // A prefix decode stops inside them, so the block's end is not checked.
+        let fill = &mut dst[out_pos..];
+        fill.copy_from_slice(&rest[..fill.len()]);
         return Err(Error::OutputTooSmall);
     }
     if !br.is_exact_end() {
         return Err(Error::Malformed);
     }
-
-    // Trailing literals after the last sequence.
-    let rest = &lits[lit_pos..limits.lits_len];
-    let end = out_pos + rest.len();
     if end > limits.block_limit {
-        if end <= dst.len() {
-            return Err(Error::Malformed);
-        }
-        if limits.truncate {
-            let fill = &mut dst[out_pos..];
-            fill.copy_from_slice(&rest[..fill.len()]);
-        }
-        return Err(Error::OutputTooSmall);
+        return Err(if end > dst.len() {
+            Error::OutputTooSmall
+        } else {
+            Error::Malformed
+        });
     }
     dst[out_pos..end].copy_from_slice(rest);
     *rep = reps;
