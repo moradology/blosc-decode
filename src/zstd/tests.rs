@@ -1979,6 +1979,15 @@ fn frames_capped_matches_frames_into_and_reports_limits() {
         decompress_frames_capped(&huge, usize::MAX),
         Err(Error::WindowTooLarge)
     );
+    // Also when the declared size does not fit in a 32-bit `usize`.
+    let mut huge = vec![0x28, 0xB5, 0x2F, 0xFD, 0xE0];
+    huge.extend_from_slice(&(8u64 << 30).to_le_bytes());
+    huge.extend_from_slice(&[1, 0, 0]);
+    assert_eq!(decompress_capped(&huge, 1024), Err(Error::OutputTooSmall));
+    assert_eq!(
+        decompress_frames_capped(&huge, 1024),
+        Err(Error::OutputTooSmall)
+    );
     let empty = make_unsized_frame(&[1, 0, 0]);
     let both = [&empty[..], &skippable, &empty].concat();
     assert_eq!(decompress_frames_capped(&both, 0), Ok(Vec::new()));

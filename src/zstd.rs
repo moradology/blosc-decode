@@ -668,12 +668,12 @@ const PREDEFINED_ML_TABLE: [SeqFseEntry; 64] =
 /// # Ok::<(), blosc_decode::zstd::Error>(())
 /// ```
 pub fn validate_frame_header(src: &[u8], max_window: usize) -> Result<FrameHeader, Error> {
-    parse_header(src, max_window, None)
+    parse_header(src, max_window as u64, None)
 }
 
 fn parse_header(
     src: &[u8],
-    max_window: usize,
+    max_window: u64,
     dict: Option<&ZstdDictionary>,
 ) -> Result<FrameHeader, Error> {
     let Some((&magic_bytes, mut rest)) = src.split_first_chunk::<4>() else {
@@ -754,7 +754,7 @@ fn parse_header(
         }
     }
 
-    if window_size > max_window as u64 {
+    if window_size > max_window {
         return Err(Error::WindowTooLarge);
     }
 
@@ -919,8 +919,13 @@ pub fn decompress_frames_capped(src: &[u8], max_output: usize) -> Result<Vec<u8>
             decode_frame::<false>(rest, Output::Growing(buf, room), &hdr, &mut scratch, None)?;
         buf.truncate(written);
         if !frame_out.is_empty() {
-            out.try_reserve_exact(written)
-                .map_err(|_| Error::AllocationFailed)?;
+            let end = out.len() + written;
+            if end > out.capacity() {
+                // Grow geometrically, as `Output::prepare` does, up to the cap.
+                let target = end.max(out.capacity().saturating_mul(2).min(max_output));
+                out.try_reserve_exact(target - out.len())
+                    .map_err(|_| Error::AllocationFailed)?;
+            }
             out.extend_from_slice(&frame_out);
             frame_out.clear();
         }
@@ -961,7 +966,7 @@ pub fn decompress_with_dict_into(
     max_window: usize,
     scratch: &mut ZstdScratch,
 ) -> Result<usize, Error> {
-    let hdr = parse_header(src, max_window, Some(dict))?;
+    let hdr = parse_header(src, max_window as u64, Some(dict))?;
     let (used, n) = decode_frame::<false>(src, Output::Fixed(dst), &hdr, scratch, Some(dict))?;
     if used != src.len() {
         return Err(Error::TrailingData);
@@ -979,7 +984,7 @@ fn capped_header(
     dict: Option<&ZstdDictionary>,
     room: usize,
 ) -> Result<FrameHeader, Error> {
-    let hdr = parse_header(src, usize::MAX, dict)?;
+    let hdr = parse_header(src, u64::MAX, dict)?;
     if hdr.content_size.is_some_and(|fcs| fcs > room as u64) {
         return Err(Error::OutputTooSmall);
     }
