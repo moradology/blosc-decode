@@ -1863,6 +1863,34 @@ fn prefix_decode_frame_ends_multi_frames_and_headers() {
         decompress_prefix_into(&short, &mut dst[..5], 1 << 20, &mut scratch),
         Ok(5)
     );
+    // Even an empty frame's blocks are not read for n = 0.
+    let empty_header = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0];
+    assert_eq!(
+        decompress_prefix_into(&empty_header, &mut [], 1 << 20, &mut scratch),
+        Ok(0)
+    );
+    // `dst` fills exactly at the end of a sequence, so what follows is not decoded: a
+    // sequence needing a literal that does not exist, or trailing literals and bitstream
+    // bits left over.
+    for block in [
+        &[1 << 3, b'A', 2, 0x54, 1, 0, 0, 1][..], // 2 x (LL 1, rep0, ML 3)
+        &[2 << 3, b'A', b'B', 1, 0x54, 1, 0, 0, 3][..],
+    ] {
+        let mut blocks = Vec::new();
+        push_block_header(&mut blocks, true, 2, block.len());
+        blocks.extend_from_slice(block);
+        let frame = make_unsized_frame(&blocks);
+        assert_eq!(
+            decompress_into(&frame, &mut dst, 1 << 20, &mut scratch),
+            Err(Error::Malformed)
+        );
+        assert_eq!(
+            decompress_prefix_into(&frame, &mut dst[..4], 1 << 20, &mut scratch),
+            Ok(4)
+        );
+        assert_eq!(dst[..4], *b"AAAA");
+    }
+
     // Header errors as in `decompress_into`.
     assert_eq!(
         decompress_prefix_into(&no_size, &mut dst, 1 << 19, &mut scratch),

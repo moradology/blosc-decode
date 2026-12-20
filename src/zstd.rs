@@ -1171,7 +1171,8 @@ fn decode_frames(
 ///   it is checked like [`decompress_into`]: `Frame_Content_Size` and the content checksum
 ///   are verified, which needs the whole frame in `src`. Bytes after the frame are ignored.
 /// * A frame whose declared `Frame_Content_Size` fits in `dst` is decoded whole, as above.
-/// * `dst.len() == 0` returns 0 after validating the header, without reading any block.
+/// * An empty `dst` returns 0 after validating the header, without reading any block (even
+///   for an empty frame).
 ///
 /// `max_window` is checked as by [`decompress_into`]; like there, the window costs no memory
 /// beyond `dst`, and a warm `scratch` makes the call allocation-free. The bytes written are
@@ -1217,6 +1218,9 @@ pub fn decompress_prefix_into(
     scratch: &mut ZstdScratch,
 ) -> Result<usize, Error> {
     let hdr = validate_frame_header(src, max_window)?;
+    if dst.is_empty() {
+        return Ok(0);
+    }
     let output = if hdr.content_size.is_some_and(|fcs| fcs <= dst.len() as u64) {
         Output::Fixed(dst)
     } else {
@@ -3459,6 +3463,10 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
 
     // Remaining sequences (at least the last one) with fully checked bitstream reads.
     while seqs_left > 0 {
+        if limits.truncate && out_pos == dst.len() {
+            // A prefix decode stops once `dst` is full.
+            return Err(Error::OutputTooSmall);
+        }
         let ll_e = t.ll.entries[ll_state & ((1 << LL_MAX_LOG) - 1)];
         let of_e = t.of.entries[of_state & ((1 << OF_MAX_LOG) - 1)];
         let ml_e = t.ml.entries[ml_state & ((1 << ML_MAX_LOG) - 1)];
@@ -3492,6 +3500,9 @@ fn execute_sequences<const HAS_LIT_SLACK: bool, const CHECK_WINDOW: bool>(
             ),
         };
         (out_pos, lit_pos) = execute_sequence_exact(dst, out_pos, lits, lit_pos, seq, limits)?;
+    }
+    if limits.truncate && out_pos == dst.len() && lit_pos < limits.lits_len {
+        return Err(Error::OutputTooSmall);
     }
     if !br.is_exact_end() {
         return Err(Error::Malformed);
