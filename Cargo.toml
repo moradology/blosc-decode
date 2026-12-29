@@ -70,7 +70,7 @@ simd = []
 [dependencies]
 
 [dev-dependencies]
-lz4_flex = { version = "1.0", default-features = false, features = ["std", "safe-encode"] }
+lz4_flex = { version = "1.0", default-features = false, features = ["std"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
 
